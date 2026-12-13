@@ -34,7 +34,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter, OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -47,7 +47,7 @@ except ImportError:
     from ..mesh._mesh_self_heal import is_ble_mesh_gateway_model, is_valid_gateway_ip, is_valid_miio_token
     from ..mesh._mibeacon import is_placeholder_beaconkey
 
-CLOUD_REGIONS: tuple[str, ...] = ("cn", "de", "us", "ru", "sg", "in", "tw")
+CLOUD_REGIONS: tuple[str, ...] = ("cn", "de", "us", "ru", "sg", "in", "i2", "tw")
 SID = "xiaomiio"
 STS_CALLBACK = "https://sts.api.io.mi.com/sts"
 _ACCOUNT_BASE = "https://account.xiaomi.com"
@@ -376,7 +376,7 @@ def _is_mesh_device(row: dict[str, Any]) -> bool:
         if pid in ("16", "21"):
             return True
         if pid == "17":
-            return did.startswith("blt.") or has_mesh_urn
+            return False
         if has_mesh_urn:
             return True
         return pid == "8" and "mesh" in model_low
@@ -458,6 +458,7 @@ class MiCloudQrSession:
     lp: str
     deadline: float
     home_id: str | None = None
+    known_bindkeys: dict[str, str] = field(default_factory=dict, repr=False)
     cookie_jar: http.cookiejar.CookieJar = field(default_factory=http.cookiejar.CookieJar, repr=False)
     ready_event: threading.Event = field(default_factory=threading.Event, repr=False)
     stop_event: threading.Event = field(default_factory=threading.Event, repr=False)
@@ -640,13 +641,16 @@ class _KeepAliveHostPool:
     @staticmethod
     def _urllib_post(url: str, body: bytes, headers: dict[str, str], *, err_label: str, timeout: float) -> bytes:
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            if resp.status != 200:
-                raise MiCloudError(f"{err_label}: HTTP {resp.status}", status=int(resp.status))
-            raw = resp.read(_MAX_RESP_BYTES + 1)
-            if len(raw) > _MAX_RESP_BYTES:
-                raise MiCloudError(f"{err_label}: 响应体积超过上限")
-            return raw
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.status != 200:
+                    raise MiCloudError(f"{err_label}: HTTP {resp.status}", status=int(resp.status))
+                raw = resp.read(_MAX_RESP_BYTES + 1)
+                if len(raw) > _MAX_RESP_BYTES:
+                    raise MiCloudError(f"{err_label}: 响应体积超过上限")
+                return raw
+        except urllib.error.HTTPError as exc:
+            raise MiCloudError(f"{err_label}: HTTP {exc.code}", status=int(exc.code)) from exc
 
     def post(self, path: str, body: bytes, headers: dict[str, str], *, timeout: float = 12.0) -> bytes:
         if self._use_urllib:
@@ -705,6 +709,7 @@ class MiCloudQrManager:
         sess.stop_event.set()
         sess.qr_data_uri = ""
         sess.cookie_jar.clear()
+        sess.known_bindkeys.clear()
         sess.done_result = None
         sess.ready_event.set()
 
@@ -782,6 +787,7 @@ class MiCloudQrManager:
         api_base: str | None = None,
         auto_poll: bool = True,
         home_id: str | None = None,
+        known_bindkeys: Mapping[str, str] | None = None,
     ) -> MiCloudQrSession:
         """Request a fresh Mi Home QR login session and immediately start background LP polling."""
         endpoints = CloudRegionEndpoints.for_region(region, account_base=account_base, api_base=api_base)
@@ -833,6 +839,17 @@ class MiCloudQrManager:
         raw_login = str(body["loginUrl"])
         if urllib.parse.urlsplit(raw_lp).scheme.lower() not in ("http", "https"):
             raise MiCloudError("小米扫码轮询地址协议无效")
+        clean_bindkeys: dict[str, str] = {}
+        if isinstance(known_bindkeys, Mapping):
+            for k, v in known_bindkeys.items():
+                bk = _parse_hex_key(v, _HEX24_OR_32_RE)
+                if not bk or is_placeholder_beaconkey(bk):
+                    continue
+                ks = str(k or "").strip()
+                if not ks:
+                    continue
+                nmac = normalize_mac(ks)
+                clean_bindkeys[nmac or ks] = bk
         sess = MiCloudQrSession(
             flow_id=secrets.token_urlsafe(12),
             region=endpoints.region,
@@ -844,6 +861,7 @@ class MiCloudQrManager:
             lp=raw_lp,
             deadline=time.monotonic() + self._ttl_s,
             home_id=clean_home_id,
+            known_bindkeys=clean_bindkeys,
             cookie_jar=cj,
             bg_active=bool(auto_poll),
         )
@@ -1008,7 +1026,17 @@ class MiCloudQrManager:
         ssecurity: str,
         service_token: str,
         home_id: str | None = None,
+        known_bindkeys: Mapping[str, str] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
+        norm_known_bk: dict[str, str] = {}
+        if isinstance(known_bindkeys, Mapping):
+            for k, v in known_bindkeys.items():
+                bk = _parse_hex_key(v, _HEX24_OR_32_RE)
+                if not bk or is_placeholder_beaconkey(bk):
+                    continue
+                ks = str(k or "").strip()
+                if ks:
+                    norm_known_bk[normalize_mac(ks) or ks] = bk
         conn_pool = _KeepAliveHostPool(endpoints.api_base)
 
         def _call(path: str, payload: dict[str, Any]) -> Any:
@@ -1034,6 +1062,7 @@ class MiCloudQrManager:
                         "getVirtualModel": True,
                         "getHuamiDevices": 1,
                         "get_split_device": True,
+                        "get_third_device": True,
                         "support_smart_home": True,
                     },
                 )
@@ -1268,6 +1297,8 @@ class MiCloudQrManager:
                         if is_placeholder_beaconkey(bkey):
                             placeholder_bkey_idx.add(idx)
                             bkey = ""
+                        if not bkey and norm_known_bk:
+                            bkey = norm_known_bk.get(mac) or norm_known_bk.get(did) or ""
                         mibeacon_work.append((idx, r, did, bkey))
 
                 qdev_futs: dict[int, concurrent.futures.Future[Any]] = {
@@ -1301,7 +1332,7 @@ class MiCloudQrManager:
                         bk0 = _call("/v2/device/blt_get_beaconkey", {"did": first_did, "pdid": first_pdid})
                         bkey_results[first_idx] = _ingest_bkey_resp(first_idx, bk0)
                     except MiCloudError as exc:
-                        if exc.status in (401, 403) or exc.code in (401, 403):
+                        if exc.status in (401, 403, 404) or exc.code in (401, 403, 404):
                             bkey_aborted = True
                         else:
                             bkey_results[first_idx] = ""
@@ -1456,8 +1487,13 @@ class MiCloudQrManager:
 
                 for idx, bf in bkey_futs.items():
                     fetched = ""
-                    with contextlib.suppress(Exception):
+                    try:
                         fetched = _ingest_bkey_resp(idx, bf.result())
+                    except MiCloudError as exc:
+                        if exc.status in (401, 403, 404) or exc.code in (401, 403, 404):
+                            bkey_aborted = True
+                    except Exception:
+                        pass
                     bkey_results[idx] = fetched
 
                 retry_bkey_futs: dict[int, concurrent.futures.Future[Any]] = {}
@@ -1612,10 +1648,36 @@ class MiCloudQrManager:
                         s_names = split_names_by_did.get(did)
                         if s_names:
                             mesh_rec["split_names"] = dict(sorted(s_names.items(), key=lambda kv: int(kv[0])))
+                        extra_obj = r.get("extra") if isinstance(r.get("extra"), dict) else {}
+                        raw_members = (
+                            qdev.get("members")
+                            or qdev.get("group_members")
+                            or r.get("members")
+                            or r.get("group_members")
+                            or r.get("child_dids")
+                            or extra_obj.get("members")
+                            or extra_obj.get("group_members")
+                        )
+                        if isinstance(raw_members, (list, tuple)):
+                            member_list: list[str] = []
+                            seen_m: set[str] = set()
+                            for item in raw_members:
+                                mdid = (
+                                    str(item.get("did") or "").strip()
+                                    if isinstance(item, dict)
+                                    else str(item or "").strip()
+                                )
+                                if mdid and mdid != did and mdid not in seen_m:
+                                    seen_m.add(mdid)
+                                    member_list.append(mdid)
+                            if member_list:
+                                mesh_rec["members"] = member_list
                         mesh_devices.append(mesh_rec)
                         imported_mesh_dids.add(did)
                         # Dual-mode Mesh + MiBeacon sensor (if non-placeholder beaconkey returned)
                         bkey = _parse_hex_key(qdev.get("beaconkey") or r.get("beaconkey"), _HEX24_OR_32_RE)
+                        if not bkey and norm_known_bk and mac:
+                            bkey = norm_known_bk.get(mac) or norm_known_bk.get(did) or ""
                         if bkey and not is_placeholder_beaconkey(bkey) and mac and len(mibeacon_devices) < _MAX_DEVICES_DETAIL:
                             mibeacon_devices.append(_make_mibeacon_entry(mac, name, bkey, model, room=row_room))
                             imported_mb_cloud_dids.add(did)
@@ -1766,7 +1828,7 @@ class MiCloudQrManager:
             )
 
         if bkey_aborted:
-            warnings.append("MiBeacon 密钥接口返回 401/403，已中止其余设备 BeaconKey 并发拉取")
+            warnings.append("MiBeacon 密钥接口返回 401/403/404，已中止其余设备 BeaconKey 并发拉取")
 
         if placeholder_bkey_labels:
             summary["placeholder_beaconkey_devices"] = placeholder_bkey_labels
@@ -1823,6 +1885,7 @@ class MiCloudQrManager:
                 ssecurity=ssecurity,
                 service_token=service_token,
                 home_id=sess.home_id,
+                known_bindkeys=sess.known_bindkeys,
             )
             return {"state": "done", "bundle": bundle, "summary": summary}
         except MiCloudError as exc:
@@ -1840,6 +1903,7 @@ class MiCloudQrManager:
             sess.last_error = str(result["error"])
         sess.qr_data_uri = ""
         sess.cookie_jar.clear()
+        sess.known_bindkeys.clear()
         state_val = sess.status
         if state_val in ("done", "error"):
             sess.deadline = time.monotonic() + _DONE_RESULT_TTL_S

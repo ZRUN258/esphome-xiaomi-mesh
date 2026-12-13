@@ -6,16 +6,6 @@ from __future__ import annotations
 
 from .bridge import HaMqttBridge
 from .discovery import (
-    _META,
-    _MIBEACON_DYNAMIC_SPECS,
-    _base_discovery_doc,
-    _climate_specs_for_dev,
-    _curtain_spec_for_dev,
-    _curtain_specs_for_dev,
-    _default_curtain_spec,
-    _light_ranges,
-    _light_specs_for_dev,
-    _mesh_device_obj,
     base_discovery_doc,
     climate_specs_for_dev,
     curtain_spec_for_dev,
@@ -35,18 +25,8 @@ from .wire import (
 )
 
 __all__ = [
-    "_META",
-    "_MIBEACON_DYNAMIC_SPECS",
     "HaMqttBridge",
     "MqttConfig",
-    "_base_discovery_doc",
-    "_climate_specs_for_dev",
-    "_curtain_spec_for_dev",
-    "_curtain_specs_for_dev",
-    "_default_curtain_spec",
-    "_light_ranges",
-    "_light_specs_for_dev",
-    "_mesh_device_obj",
     "base_discovery_doc",
     "build_mqtt_connect",
     "build_mqtt_publish",

@@ -49,6 +49,8 @@ def _format_sse_frame(item: Any) -> bytes | None:
     else:
         data_str = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
+    if "\n" not in data_str and "\r" not in data_str:
+        return f"event: {safe_event}\ndata: {data_str}\n\n".encode()
     lines = data_str.splitlines() or [""]
     data_block = "".join(f"data: {line}\n" for line in lines)
     return f"event: {safe_event}\n{data_block}\n".encode()

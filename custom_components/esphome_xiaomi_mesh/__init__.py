@@ -214,12 +214,14 @@ def _resolve_coordinator(hass: HomeAssistant, entry_id: str | None) -> XiaomiMes
     loaded = hass.config_entries.async_loaded_entries(DOMAIN)
     if entry_id:
         for loaded_entry in loaded:
-            if loaded_entry.entry_id == entry_id and loaded_entry.runtime_data is not None:
-                return loaded_entry.runtime_data
+            rt = getattr(loaded_entry, "runtime_data", None)
+            if loaded_entry.entry_id == entry_id and rt is not None:
+                return rt
         raise HomeAssistantError(f"ESPHome Xiaomi BLE Mesh entry {entry_id!r} is not loaded")
     for loaded_entry in loaded:
-        if loaded_entry.runtime_data is not None:
-            return loaded_entry.runtime_data
+        rt = getattr(loaded_entry, "runtime_data", None)
+        if rt is not None:
+            return rt
     raise HomeAssistantError("No active ESPHome Xiaomi BLE Mesh integration entry is loaded")
 
 
@@ -288,6 +290,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: XiaomiMeshConfigEntry) -
     except BaseException:
         with contextlib.suppress(BaseException):
             await coordinator.async_stop()
+        if getattr(entry, "runtime_data", None) is coordinator:
+            entry.runtime_data = None
         raise
     _async_register_services(hass)
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
@@ -310,9 +314,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: XiaomiMeshConfigEntry) 
     """Unload a config entry."""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
-        coordinator = entry.runtime_data
+        coordinator = getattr(entry, "runtime_data", None)
         if coordinator is not None:
             await coordinator.async_stop()
+        entry.runtime_data = None
         remaining = [
             loaded_entry
             for loaded_entry in hass.config_entries.async_loaded_entries(DOMAIN)
@@ -337,7 +342,7 @@ async def async_remove_config_entry_device(
 ) -> bool:
     """Remove a Mesh or MiBeacon device cleanly when deleted from the HA Device Registry."""
     idents = {ident for domain, ident in device_entry.identifiers if domain == DOMAIN and ident}
-    coordinator = config_entry.runtime_data
+    coordinator = getattr(config_entry, "runtime_data", None)
     if coordinator is not None:
         if idents:
             await coordinator.async_remove_device_identifiers(idents)

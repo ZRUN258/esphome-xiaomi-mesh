@@ -766,25 +766,3 @@ def event_group_device_class(grp: object) -> str:
 def encode_discovery_doc(doc: dict[str, object]) -> bytes:
     """Serialize an MQTT discovery JSON payload compactly as UTF-8 bytes."""
     return json.dumps(doc, separators=(",", ":")).encode("utf-8")
-
-
-# Compatibility aliases for internal underscore names
-_ble_action_trigger_meta = ble_action_trigger_meta
-_coerce_int_label_pairs = coerce_int_label_pairs
-_lookup_label_for_val = lookup_label_for_val
-_lookup_val_for_label = lookup_val_for_label
-_default_curtain_spec = default_curtain_spec
-_normalize_curtain_obj = normalize_curtain_obj
-_curtain_spec_for_dev = curtain_spec_for_dev
-_curtain_specs_for_dev = curtain_specs_for_dev
-_mqtt_brightness_range = mqtt_brightness_range
-_light_ranges = light_ranges
-_light_specs_for_dev = light_specs_for_dev
-_climate_specs_for_dev = climate_specs_for_dev
-_mesh_device_obj = mesh_device_obj
-_base_discovery_doc = base_discovery_doc
-_prop_state_class = prop_state_class
-_prop_entity_category = prop_entity_category
-_prop_number_mode = prop_number_mode
-_prop_binary_device_class = prop_binary_device_class
-_event_group_device_class = event_group_device_class

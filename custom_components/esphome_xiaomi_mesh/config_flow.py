@@ -36,10 +36,8 @@ from .const import (
 from .core import XiaomiMeshConfigEntry, XiaomiMeshCoordinator
 from .core._bundle import (
     HEX24_OR_32_RE as _HEX24_OR_32_RE,
-    HEX32_RE as _HEX32_RE,
     VALID_CATEGORIES as _VALID_CATEGORIES,
     VALID_PROTOS as _VALID_PROTOS,
-    collect_used_unicast as _collect_used_unicast,
     fmt_unicast as _fmt_unicast,
     has_addr_conflict as _has_addr_conflict,
     is_group_address as _is_group_address,
@@ -50,7 +48,6 @@ from .core._bundle import (
     parse_bundle_dict as _parse_bundle_dict,
     parse_hex32 as _parse_hex32,
     parse_json_bundle as _parse_json_bundle,
-    parse_mesh_address as _parse_mesh_address,
     parse_proxy_host_port as _parse_proxy_host_port,
     parse_unicast as _parse_unicast,
     pick_rotated_controller_addr as _pick_rotated_controller_addr,
@@ -75,13 +72,11 @@ _NONE_DISPLAY = "—"
 
 __all__ = [
     "_HEX24_OR_32_RE",
-    "_HEX32_RE",
     "_QR_MANAGER",
     "_VALID_CATEGORIES",
     "_VALID_PROTOS",
     "EspHomeXiaomiMeshConfigFlow",
     "EspHomeXiaomiMeshOptionsFlow",
-    "_collect_used_unicast",
     "_fmt_unicast",
     "_has_addr_conflict",
     "_is_group_address",
@@ -92,7 +87,6 @@ __all__ = [
     "_parse_bundle_dict",
     "_parse_hex32",
     "_parse_json_bundle",
-    "_parse_mesh_address",
     "_parse_proxy_host_port",
     "_parse_unicast",
     "_pick_rotated_controller_addr",
@@ -147,10 +141,19 @@ async def _try_start_qr_session(
     region: str,
     *,
     replace_flow_id: str = "",
+    known_bindkeys: Mapping[str, str] | None = None,
 ) -> tuple[MiCloudQrSession | None, str]:
     _prune_and_drop_qr_session(replace_flow_id)
     try:
-        return await _run_blocking(hass, _QR_MANAGER.start_session, region), ""
+        return (
+            await _run_blocking(
+                hass,
+                _QR_MANAGER.start_session,
+                region,
+                known_bindkeys=known_bindkeys,
+            ),
+            "",
+        )
     except Exception as exc:
         _LOGGER.warning("Failed to start Mi Cloud QR session (%s): %s", region, exc)
         return None, str(exc)
@@ -366,6 +369,7 @@ async def _handle_qr_step(
     allow_region_switch: bool,
     log_prefix: str,
     require_mesh_keys_when_devices_present: bool = False,
+    known_bindkeys: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, Any] | None, str, str, MiCloudQrSession | None, dict[str, str], str, dict[str, str] | None]:
     """Shared QR start/refresh/poll state machine for ConfigFlow and OptionsFlow."""
     errors: dict[str, str] = {}
@@ -375,7 +379,7 @@ async def _handle_qr_step(
 
     if user_input is None:
         if sess is None:
-            sess, start_err = await _try_start_qr_session(hass, region)
+            sess, start_err = await _try_start_qr_session(hass, region, known_bindkeys=known_bindkeys)
             if sess is not None:
                 flow_id = sess.flow_id
             else:
@@ -394,7 +398,9 @@ async def _handle_qr_step(
     if rescan or region_changed or sess is None:
         was_expired = not rescan and not region_changed and sess is None
         region = req_region
-        sess, start_err = await _try_start_qr_session(hass, region, replace_flow_id=flow_id)
+        sess, start_err = await _try_start_qr_session(
+            hass, region, replace_flow_id=flow_id, known_bindkeys=known_bindkeys
+        )
         if sess is not None:
             flow_id = sess.flow_id
             if was_expired:
@@ -698,7 +704,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
         self._generated_yaml: dict[str, Any] = {}
 
     def _coordinator(self) -> XiaomiMeshCoordinator | None:
-        return self.config_entry.runtime_data
+        return getattr(self.config_entry, "runtime_data", None)
 
     def _current(self) -> dict[str, Any]:
         entry = self.config_entry
@@ -734,6 +740,13 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
     async def async_step_cloud_qr_sync(self, user_input: dict[str, Any] | None = None):
         cur = self._current()
         coord = self._coordinator()
+        known_bindkeys = {
+            k: bk
+            for d in cur.get(CONF_MIBEACON_DEVICES, [])
+            if isinstance(d, dict) and (bk := str(d.get("bindkey") or ""))
+            for k in (str(d.get("mac") or ""), str(d.get("did") or ""))
+            if k
+        }
         parsed, self._qr_flow_id, self._qr_region, sess, errors, detail, qr_summary = await _handle_qr_step(
             self.hass,
             flow_id=self._qr_flow_id,
@@ -741,6 +754,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
             user_input=user_input,
             allow_region_switch=True,
             log_prefix="Mi Cloud QR options sync",
+            known_bindkeys=known_bindkeys,
         )
         if parsed is not None:
             updated = _merge_parsed_bundle(cur, parsed)
@@ -990,10 +1004,17 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
         suggested_addr = f"0x{discovered[0].pri_address:04X}" if discovered else ""
         disc_by_did = {d.did: d for d in discovered}
         disc_choices: dict[str, str] = {"": _NONE_DISPLAY}
+        room_ctx = coord._collect_room_context() if coord is not None else None
         for d in discovered[:12]:
             pred_d = (
-                coord.predict_nearest_room(did=d.did, mac=d.mac, fallback_proxy=d.last_proxy, fallback_rssi=d.last_rssi)
-                if (coord is not None and not d.room and not d.is_group)
+                coord._predict_with_ctx(
+                    room_ctx,
+                    did=d.did,
+                    mac=d.mac,
+                    fallback_proxy=d.last_proxy,
+                    fallback_rssi=d.last_rssi,
+                )
+                if (coord is not None and room_ctx is not None and not d.room and not d.is_group)
                 else None
             )
             room_label = d.room or (pred_d[0] if pred_d else "")
@@ -1537,6 +1558,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
         nearby_by_mac: dict[str, dict[str, Any]] = {}
         nearby_options: list[selector.SelectOptionDict] = []
         nearby_summary_parts: list[str] = []
+        room_ctx_mb = coord._collect_room_context() if coord is not None else None
         for b in nearby[:25]:
             b_mac = str(b.get("mac") or "").strip().upper()
             if not b_mac:
@@ -1553,8 +1575,9 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
             )
             title_part = b_name or (f"PDID {b_pdid}" if b_pdid else b_proto)
             pred_room = ""
-            if coord is not None:
-                pred_mb = coord.predict_nearest_room(
+            if coord is not None and room_ctx_mb is not None:
+                pred_mb = coord._predict_with_ctx(
+                    room_ctx_mb,
                     did=f"ble_{b_mac.replace(':', '').lower()}",
                     mac=b_mac,
                     fallback_rssi=b_rssi,

@@ -33,8 +33,8 @@ from .esphome_pool import (
 from .ha_mqtt import (
     HaMqttBridge,
     climate_specs_for_dev,
-    curtain_spec_for_dev,
     curtain_specs_for_dev,
+    default_curtain_spec,
     light_ranges,
     light_specs_for_dev,
 )
@@ -63,6 +63,7 @@ from .mesh_self_heal import (
     build_restore_writes,
     find_default_power_on_prop,
     find_switch_flex_prop,
+    maybe_update_restore_prefs,
     redact_gateway_list,
     update_device_restore_prefs,
 )
@@ -77,16 +78,16 @@ from .mibeacon import (
     parse_mibeacon,
     parse_mibeacon_objects,
 )
-from .miot_spec import MiotSpecRegistry, query_props_for_device
+from .miot_spec import MiotSpecRegistry, is_sleepy_mesh_device, query_props_for_device
 from .proximity_room import (
     PeerRoomSample,
     canonicalize_room_name,
     infer_nearest_room,
+    infer_proxy_room_from_peers,
 )
 from .web_ui import create_web_server, start_web_thread
 
 _LOGGER = logging.getLogger(__name__)
-_SEQ_PERSIST_STEP = 32
 _SEQ_STARTUP_STRIDE = 64
 _SEQ_BLOCK_RESERVE = 256
 _MISSING = object()
@@ -187,6 +188,7 @@ class BridgeApp:
         self._cmd_verify_stats = self._cmd_verifier.stats
         self._unreachable_dids: set[str] = set()
         self._restoring_dids: set[str] = set()
+        self._self_heal_run_lock = asyncio.Lock()
         self._last_tx_meta: collections.OrderedDict[str, tuple[float, str, str]] = collections.OrderedDict()
 
         # Crash-safe startup SEQ stride bump so an abrupt reboot never triggers SIG Mesh replay drops
@@ -675,6 +677,17 @@ class BridgeApp:
                 proxy = sess.proxy_key
         if proxy and not evt.get("proxy"):
             evt["proxy"] = proxy
+        if proxy == "local_ble":
+            waiters = getattr(self.pool, "_event_waiters", None)
+            if waiters:
+                w_src_val = evt.get("src")
+                for waiter in list(waiters):
+                    w_kind, w_src, fut = waiter
+                    if fut.done():
+                        waiters.discard(waiter)
+                    elif (not w_kind or w_kind == kind) and (w_src == 0 or w_src == w_src_val):
+                        fut.set_result(evt)
+                        waiters.discard(waiter)
         if kind in ("mesh_beacon", "proxy_filter_status"):
             self._maybe_persist_mesh_state()
             self._log_event("mesh", f"{kind} via {proxy}: {evt}")
@@ -866,32 +879,20 @@ class BridgeApp:
                 self.mqtt.publish_mesh_state(dev, p_siid, p_piid, p_val)
             prop_parts.append(f"{p_siid}:{p_piid}={p_val}")
         if prop_parts:
-            if (
-                dev.saved
-                and not dev.is_group
-                and not dev.factory_reset_pending
-                and not self.self_healer.has_pending_restore(dev.did)
-            ):
-                new_rprefs = update_device_restore_prefs(
-                    dev.spec,
-                    dev.last_values,
-                    model=dev.model,
-                    prev_prefs=dev.restore_prefs,
-                    frozen=False,
-                )
-                if new_rprefs != dev.restore_prefs:
-                    dev.restore_prefs = new_rprefs
-                    with contextlib.suppress(Exception):
-                        self.store.upsert_mesh_device(
-                            {
-                                "did": dev.did,
-                                "name": dev.name,
-                                "mac": dev.mac,
-                                "pri_address": dev.pri_address,
-                                "restore_prefs": new_rprefs,
-                            },
-                            fsync=False,
-                        )
+            if dev.saved and maybe_update_restore_prefs(dev, self.self_healer):
+                with contextlib.suppress(Exception):
+                    self.store.upsert_mesh_device(
+                        {
+                            "did": dev.did,
+                            "name": dev.name,
+                            "mac": dev.mac,
+                            "pri_address": dev.pri_address,
+                            "restore_prefs": dev.restore_prefs,
+                        },
+                        fsync=False,
+                    )
+            if not dev.is_group and any(int(p.get("siid", 0)) == 2 and int(p.get("piid", 0)) == 1 for p in props):
+                self._sync_group_state_from_member(dev.did, now)
             self._log_event(
                 bearer,
                 f"{dev.name} ({dev.mac or f'0x{dev.pri_address:04X}'}) {', '.join(prop_parts)} via {proxy}",
@@ -919,6 +920,40 @@ class BridgeApp:
                 + f" via {proxy}",
             )
 
+    def _sync_group_state_from_member(self, member_did: str, now: float) -> None:
+        if not member_did:
+            return
+        for grp in list(self.mesh.devices_by_did.values()):
+            if not grp.is_group or not grp.member_dids or member_did not in grp.member_dids:
+                continue
+            any_on = any(
+                bool(m.last_values.get((2, 1)))
+                for mdid in grp.member_dids
+                if (m := self.mesh.devices_by_did.get(mdid)) is not None
+            )
+            if grp.last_values.get((2, 1)) != any_on:
+                grp.last_values[(2, 1)] = any_on
+                grp.last_seen = now
+                if grp.saved:
+                    self.mqtt.publish_mesh_state(grp, 2, 1, any_on)
+
+    def _evict_passive_lru_if_needed(self, exclude_mac: str) -> None:
+        if len(self._mb_meta) <= 512 and len(self._mb_readings) <= 512:
+            return
+        for store_map in (self._mb_meta, self._mb_readings):
+            if len(store_map) <= 512:
+                continue
+            for cand_mac in list(store_map.keys()):
+                if len(store_map) <= 512:
+                    break
+                if cand_mac != exclude_mac and self.store.mibeacon_entry_for_mac(cand_mac) is None:
+                    self._mb_meta.pop(cand_mac, None)
+                    self._mb_readings.pop(cand_mac, None)
+            while len(store_map) > 512:
+                ev_mac, _ = store_map.popitem(last=False)
+                self._mb_meta.pop(ev_mac, None)
+                self._mb_readings.pop(ev_mac, None)
+
     def discard_mibeacon_state(self, mac: str) -> None:
         self._mb_readings.pop(mac, None)
         self._mb_meta.pop(mac, None)
@@ -944,17 +979,7 @@ class BridgeApp:
             meta_rec = {}
             self._mb_meta[mac] = meta_rec
         self._mb_meta.move_to_end(mac)
-        if len(self._mb_meta) > 512:
-            # Prefer evicting unsaved passive MACs before saved ones
-            for cand_mac in list(self._mb_meta.keys()):
-                if len(self._mb_meta) <= 512:
-                    break
-                if cand_mac != mac and self.store.mibeacon_entry_for_mac(cand_mac) is None:
-                    self._mb_meta.pop(cand_mac, None)
-                    self._mb_readings.pop(cand_mac, None)
-            while len(self._mb_meta) > 512:
-                ev_mac, _ = self._mb_meta.popitem(last=False)
-                self._mb_readings.pop(ev_mac, None)
+        self._evict_passive_lru_if_needed(mac)
         if did:
             meta_rec["did"] = did
         if name:
@@ -1058,6 +1083,18 @@ class BridgeApp:
             if combined_mb:
                 peers.append(PeerRoomSample(key=mac or did, room=r, proxy_rssi=combined_mb))
 
+        for p in proxies_list:
+            if not isinstance(p, dict):
+                continue
+            pkey = str(p.get("key") or "")
+            if not pkey or pkey in proxy_rooms:
+                continue
+            aliases = [pkey, str(p.get("name") or ""), str(p.get("host") or "")]
+            inferred_p = infer_proxy_room_from_peers(aliases, peers, known_rooms=known_rooms)
+            if inferred_p is not None:
+                proxy_rooms[pkey] = inferred_p[0]
+                known_rooms.append(inferred_p[0])
+
         return proxy_rooms, dev_rssi, peers, known_rooms
 
     def _predict_room_with_ctx(
@@ -1120,7 +1157,6 @@ class BridgeApp:
         ctx = self._build_room_context()
         _, _, _, known_rooms = ctx
         assigned = 0
-        mesh_assigned_dids: set[str] = set()
         mesh_updates: dict[str, str] = {}
         mb_updates: dict[str, str] = {}
 
@@ -1132,7 +1168,6 @@ class BridgeApp:
                 room_name = canonicalize_room_name(pred[0], known_rooms) or pred[0]
                 if room_name:
                     mesh_updates[dev.did] = room_name
-                    mesh_assigned_dids.add(dev.did)
 
         for mb in self.store.config.get("mibeacon", {}).get("devices", []):
             if not isinstance(mb, dict) or str(mb.get("room") or "").strip():
@@ -1200,8 +1235,7 @@ class BridgeApp:
         nmac = normalize_mac(mac)
         if not nmac:
             return ""
-        suppressed = {normalize_mac(str(x)) for x in mb_cfg.get("suppressed_macs", [])}
-        if nmac in suppressed or self.store.mibeacon_entry_for_mac(nmac) is not None:
+        if nmac in self.store.suppressed_mibeacon_macs() or self.store.mibeacon_entry_for_mac(nmac) is not None:
             return ""
         pred_room = ""
         if bool(self.store.config.get("mesh", {}).get("auto_assign_room", True)):
@@ -1241,9 +1275,7 @@ class BridgeApp:
             bucket = {}
             self._mb_readings[mac] = bucket
         self._mb_readings.move_to_end(mac)
-        while len(self._mb_readings) > 512:
-            evicted_mac, _ = self._mb_readings.popitem(last=False)
-            self._mb_meta.pop(evicted_mac, None)
+        self._evict_passive_lru_if_needed(mac)
 
         meta_rec = self._update_mb_meta(
             mac,
@@ -1293,6 +1325,8 @@ class BridgeApp:
         if adv.mibeacon_raw is not None:
             frame = parse_mibeacon(adv.mibeacon_raw, rssi=adv.rssi, fallback_mac=adv.mac)
             if frame is not None:
+                if frame.is_mesh and frame.is_registered:
+                    self.mesh.note_registered_seen(frame.mac, now=now)
                 if frame.is_mesh and frame.is_unprov:
                     self._observe_known_device_reset(
                         frame.mac,
@@ -1428,12 +1462,20 @@ class BridgeApp:
         home_id: str | None = None,
     ) -> dict:
         """Start a one-time Mi Home QR login flow (tokens stay in RAM only)."""
+        known_bindkeys: dict[str, str] = {}
+        for mac, meta in self.store.mibeacon_keys_by_mac().items():
+            bk = str(meta.get("beaconkey") or "")
+            if bk:
+                known_bindkeys[mac] = bk
+                if meta.get("did"):
+                    known_bindkeys[str(meta["did"])] = bk
         sess = await asyncio.to_thread(
             self.cloud_qr.start_session,
             region,
             account_base=account_base,
             api_base=api_base,
             home_id=home_id,
+            known_bindkeys=known_bindkeys or None,
         )
         return {
             "flow_id": sess.flow_id,
@@ -1542,8 +1584,12 @@ class BridgeApp:
         if sent:
             self._maybe_persist_mesh_state()
             now_mono = time.monotonic()
+            member_dids: set[str] = set()
+            for dev in self.mesh.devices_by_did.values():
+                if dev.pri_address == addr and dev.is_group and dev.member_dids:
+                    member_dids.update(dev.member_dids)
             for dev in list(self.mesh.devices_by_did.values()):
-                if dev.pri_address != addr:
+                if dev.pri_address != addr and dev.did not in member_dids:
                     continue
                 color_piid: int | None = None
                 if rgb_u32 is not None and dev.spec is not None:
@@ -1769,9 +1815,20 @@ class BridgeApp:
                     if dev.saved:
                         for u_siid, u_piid, u_val in updates:
                             self.mqtt.publish_mesh_state(dev, u_siid, u_piid, u_val)
+                    if dev.member_dids:
+                        now_grp = time.monotonic()
+                        for mdid in dev.member_dids:
+                            mdev = self.mesh.devices_by_did.get(mdid)
+                            if mdev is not None and not mdev.is_group:
+                                mdev.last_values[(siid, piid)] = value
+                                mdev.last_seen = now_grp
+                                if mdev.saved:
+                                    self.mqtt.publish_mesh_state(mdev, siid, piid, value)
                 else:
                     dev.last_values[(siid, piid)] = value
                     self.mqtt.publish_mesh_state(dev, siid, piid, value)
+                    if siid == 2 and piid == 1:
+                        self._sync_group_state_from_member(dev.did, time.monotonic())
             if pending is not None:
                 def _dev_active() -> MeshDevice | None:
                     d = self.mesh.devices_by_did.get(did)
@@ -1891,7 +1948,13 @@ class BridgeApp:
     async def query_device_state(self, did: str) -> bool:
         """Send SIG Mesh / MIoT `GET` requests for a registered unicast device's queryable properties."""
         dev = self.mesh.devices_by_did.get(did)
-        if dev is None or not self.mesh.keys_ready or dev.pri_address <= 0 or dev.is_group:
+        if (
+            dev is None
+            or not self.mesh.keys_ready
+            or dev.pri_address <= 0
+            or dev.is_group
+            or is_sleepy_mesh_device(dev.model, dev.category, dev.urn)
+        ):
             return False
         props_to_get = query_props_for_device(dev)
 
@@ -1981,12 +2044,38 @@ class BridgeApp:
             return chosen
 
         self._log_event("prov", f"开始 PB-GATT 离线配网 {mac} -> 分配单播地址 0x{addr:04X}")
-        res = await self.pool.provision_pb_gatt(
-            mac,
-            pri_address=addr,
-            proxy_key=proxy_key,
-            resolve_address=_resolve_addr,
-        )
+        used_local_ble = False
+        if not self.pool.connected_proxy_keys and self.local_ble is not None and self.local_ble._running:
+            res = await self.local_ble.provision_pb_gatt(
+                mac,
+                net_key=self.mesh.net_key,
+                iv_index=self.mesh.iv_index,
+                flags=0x02 if self.mesh.iv_update_in_progress else 0x00,
+                pri_address=addr,
+                resolve_address=_resolve_addr,
+            )
+            used_local_ble = True
+        else:
+            try:
+                res = await self.pool.provision_pb_gatt(
+                    mac,
+                    pri_address=addr,
+                    proxy_key=proxy_key,
+                    resolve_address=_resolve_addr,
+                )
+            except ProvisioningError:
+                if self.local_ble is not None and self.local_ble._running and not proxy_key:
+                    res = await self.local_ble.provision_pb_gatt(
+                        mac,
+                        net_key=self.mesh.net_key,
+                        iv_index=self.mesh.iv_index,
+                        flags=0x02 if self.mesh.iv_update_in_progress else 0x00,
+                        pri_address=addr,
+                        resolve_address=_resolve_addr,
+                    )
+                    used_local_ble = True
+                else:
+                    raise
         dev_key_hex = res.device_key.hex()
         did = existing_saved.did if existing_saved is not None else f"mesh_{res.pri_address:04x}"
         dev_name = (
@@ -2043,7 +2132,21 @@ class BridgeApp:
             "steps": [],
         }
         if auto_configure:
-            gatt_ok = await self.pool.wait_for_gatt_ready(timeout=config_wait_s, prefer_mac=mac)
+            gatt_ok = await self.pool.wait_for_gatt_ready(
+                timeout=config_wait_s,
+                prefer_mac=mac,
+                fail_fast_if_empty=bool(used_local_ble and not self.pool.connected_proxy_keys),
+            )
+            if not gatt_ok and used_local_ble and self.local_ble is not None:
+                deadline_lb = time.monotonic() + min(4.0, config_wait_s)
+                while time.monotonic() < deadline_lb and not self.local_ble.connected:
+                    await asyncio.sleep(0.25)
+                gatt_ok = self.local_ble.connected
+            send_cfg_fn = (
+                self.pool.send_mesh_pdus
+                if self.pool.has_active_gatt or not (self.local_ble and self.local_ble.connected)
+                else self.local_ble.send_mesh_pdus
+            )
             if gatt_ok:
                 cfg_res = await configure_provisioned_node(
                     self.mesh,
@@ -2051,7 +2154,7 @@ class BridgeApp:
                     dev_key=res.device_key,
                     ele_num=res.ele_num,
                     category=cat,
-                    send_pdus=self.pool.send_mesh_pdus,
+                    send_pdus=send_cfg_fn,
                     wait_event=self.pool.wait_mesh_event,
                 )
                 self._maybe_persist_mesh_state(force=True)
@@ -2572,7 +2675,7 @@ class BridgeApp:
                 mismatched_set.add(nid_s)
         pool_snap["mismatched_network_ids"] = sorted(mismatched_set)
 
-        redacted = self.store.redacted_config()
+        redacted = self.store.redacted_config(include_devices=False, include_mibeacon_devices=True)
         saved_mb = self.store.mibeacon_keys_by_mac()
         room_ctx = self._build_room_context(pool_snap)
         now_mono = time.monotonic()
@@ -2772,8 +2875,8 @@ class BridgeApp:
                     )
                     spec_obj.setdefault("color_temp_range", [ct_lo, ct_hi])
             if dev.category == "curtain":
-                curtain_summary = curtain_spec_for_dev(dev)
                 curtains_summary = curtain_specs_for_dev(dev)
+                curtain_summary = curtains_summary[0] if curtains_summary else default_curtain_spec()
                 if spec_obj is None:
                     spec_obj = {}
                     d_dict["spec"] = spec_obj
@@ -2919,7 +3022,6 @@ class BridgeApp:
 
         saved_mesh = 0
         saved_mibeacon = 0
-        saved_mb_macs: list[str] = []
         auto_assign = bool(self.store.config.get("mesh", {}).get("auto_assign_room", True))
         room_ctx = self._build_room_context(pool_snap) if auto_assign else None
 
@@ -3016,7 +3118,6 @@ class BridgeApp:
                     }
                 )
                 existing_mb_macs.add(nmac)
-                saved_mb_macs.append(nmac)
                 saved_mibeacon += 1
 
             if saved_mesh > 0 or saved_mibeacon > 0:
@@ -3089,6 +3190,7 @@ class BridgeApp:
             self.store.upsert_mesh_device(save_rec, fsync=False)
         self.mqtt.register_mesh_device(dev, force=True)
         self.pool.recheck_node_identity_matches()
+        self.self_healer.reset_mac_backoff(dev.mac)
         self.self_healer.record_recovery(
             did=dev.did,
             mac=dev.mac,
@@ -3110,9 +3212,14 @@ class BridgeApp:
         pb_gatt: bool,
         proxy_key: str = "",
     ) -> None:
+        if self.mesh.has_fresh_registered(mac):
+            return
+        self.mesh.note_unprovisioned_seen(mac)
         dev, newly_marked = self.mesh.mark_device_factory_reset(mac)
         if dev is None:
             return
+        if newly_marked:
+            self.self_healer.reset_mac_backoff(dev.mac)
         snap_prefs = update_device_restore_prefs(
             dev.spec,
             dev.last_values,
@@ -3278,110 +3385,115 @@ class BridgeApp:
         force: bool = False,
     ) -> dict[str, Any]:
         """Execute dual-path BLE Mesh self-healing (`0x1827` PB-GATT + LAN gateway `miIO` UDP)."""
-        norm_target = normalize_mac(target_mac) if target_mac else ""
-        pb_healed: list[dict[str, Any]] = []
+        async with self._self_heal_run_lock:
+            norm_target = normalize_mac(target_mac) if target_mac else ""
+            pb_healed: list[dict[str, Any]] = []
 
-        # Path 1: Standard SIG 0x1827 PB-GATT in-place re-provisioning (zero Xiaomi gateway required)
-        nearby_sig = list(self.pool.get_nearby_unprov_sig().values())
-        if self.local_ble is not None:
-            nearby_sig = _merge_nearby_lists(nearby_sig, self.local_ble.get_nearby_unprovisioned())
-        sig_by_mac = {
-            normalize_mac(str(u.get("mac") or "")): u
-            for u in nearby_sig
-            if isinstance(u, dict) and u.get("mac")
-        }
-        pb_targets = [
-            dev
-            for dev in list(self.mesh.devices_by_did.values())
-            if dev.saved
-            and not dev.is_group
-            and dev.mac
-            and (dev.factory_reset_pending or (norm_target and dev.mac == norm_target and pb_gatt))
-            and (not norm_target or dev.mac == norm_target)
-            and dev.mac in sig_by_mac
-        ]
-        for dev in pb_targets:
-            old_pri = dev.pri_address
-            self.self_healer.freeze_device_prefs(
-                dev.did,
-                update_device_restore_prefs(
-                    dev.spec,
-                    dev.last_values,
-                    model=dev.model,
-                    prev_prefs=dev.restore_prefs,
-                    frozen=False,
-                ),
-            )
-            try:
-                prov_res = await self.provision_sig_device(
-                    dev.mac,
-                    name=dev.name,
-                    pri_address=dev.pri_address if dev.pri_address > 0 else None,
-                    category=dev.category,
-                    config_wait_s=8.0,
+            # Path 1: Standard SIG 0x1827 PB-GATT in-place re-provisioning (zero Xiaomi gateway required)
+            nearby_sig = list(self.pool.get_nearby_unprov_sig().values())
+            if self.local_ble is not None:
+                nearby_sig = _merge_nearby_lists(nearby_sig, self.local_ble.get_nearby_unprovisioned())
+            sig_by_mac = {
+                normalize_mac(str(u.get("mac") or "")): u
+                for u in nearby_sig
+                if isinstance(u, dict) and u.get("mac")
+            }
+            pb_targets = [
+                dev
+                for dev in list(self.mesh.devices_by_did.values())
+                if dev.saved
+                and not dev.is_group
+                and dev.mac
+                and (dev.factory_reset_pending or (norm_target and dev.mac == norm_target and pb_gatt))
+                and (not norm_target or dev.mac == norm_target)
+                and dev.mac in sig_by_mac
+                and not self.mesh.has_fresh_registered(dev.mac)
+                and self.self_healer.can_attempt_mac(dev.mac, kind="pb", force=force)
+            ]
+            for dev in pb_targets:
+                old_pri = dev.pri_address
+                self.self_healer.record_mac_attempt(dev.mac, kind="pb")
+                self.self_healer.freeze_device_prefs(
+                    dev.did,
+                    update_device_restore_prefs(
+                        dev.spec,
+                        dev.last_values,
+                        model=dev.model,
+                        prev_prefs=dev.restore_prefs,
+                        frozen=False,
+                    ),
                 )
-                live_dev = self.mesh.devices_by_did.get(dev.did)
-                new_pri = int(prov_res.get("device", {}).get("pri_address") or dev.pri_address)
-                self.self_healer.record_recovery(
-                    did=dev.did,
-                    mac=dev.mac,
-                    name=dev.name,
-                    path="pb_gatt",
-                    gateway="esphome_pb_gatt",
-                    old_pri=old_pri,
-                    new_pri=new_pri,
-                )
-                self._log_event("heal", f"PB-GATT 自动自愈完成：{dev.name} ({dev.mac} -> 0x{new_pri:04X})")
-                await self._restore_switch_settings(live_dev.did if live_dev is not None else dev.did)
-                pb_healed.append({"did": dev.did, "mac": dev.mac, "pri_address": new_pri})
-            except Exception as exc:
-                _LOGGER.debug("PB-GATT self-heal failed for %s: %s", dev.mac, exc)
+                try:
+                    prov_res = await self.provision_sig_device(
+                        dev.mac,
+                        name=dev.name,
+                        pri_address=dev.pri_address if dev.pri_address > 0 else None,
+                        category=dev.category,
+                        config_wait_s=8.0,
+                    )
+                    live_dev = self.mesh.devices_by_did.get(dev.did)
+                    self.self_healer.reset_mac_backoff(dev.mac)
+                    new_pri = int(prov_res.get("device", {}).get("pri_address") or dev.pri_address)
+                    self.self_healer.record_recovery(
+                        did=dev.did,
+                        mac=dev.mac,
+                        name=dev.name,
+                        path="pb_gatt",
+                        gateway="esphome_pb_gatt",
+                        old_pri=old_pri,
+                        new_pri=new_pri,
+                    )
+                    self._log_event("heal", f"PB-GATT 自动自愈完成：{dev.name} ({dev.mac} -> 0x{new_pri:04X})")
+                    await self._restore_switch_settings(live_dev.did if live_dev is not None else dev.did)
+                    pb_healed.append({"did": dev.did, "mac": dev.mac, "pri_address": new_pri})
+                except Exception as exc:
+                    _LOGGER.debug("PB-GATT self-heal failed for %s: %s", dev.mac, exc)
 
-        # Path 2: LAN Xiaomi BLE Mesh Gateway miIO UDP :54321 re-bind (0xFE95 / Mesh 2.0)
-        gateways = self.store.config.get("mesh_gateways", [])
-        gw_res: dict[str, Any] = {"ok": True, "scanned_gateways": 0, "matched_macs": [], "bound": []}
-        if gateways:
-            known_by_mac: dict[str, MeshDevice] = {}
-            for dev in self.mesh.devices_by_did.values():
-                if not dev.saved or dev.is_group or not dev.mac:
-                    continue
-                if norm_target and dev.mac != norm_target:
-                    continue
-                if force or dev.factory_reset_pending or self.store.config["mesh"].get("auto_self_heal", True):
-                    known_by_mac[dev.mac] = dev
-            if known_by_mac:
-                gw_res = await self.self_healer.async_scan_and_bind(
-                    gateways,
-                    known_by_mac,
-                    target_mac=norm_target,
-                    force=force,
-                )
-                for b in gw_res.get("bound", []):
-                    bmac = str(b.get("mac") or "")
-                    bdev, _ = self.mesh.mark_device_factory_reset(bmac)
-                    if bdev is not None:
-                        snap_p = update_device_restore_prefs(
-                            bdev.spec,
-                            bdev.last_values,
-                            model=bdev.model,
-                            prev_prefs=bdev.restore_prefs,
-                            frozen=False,
-                        )
-                        if snap_p:
-                            bdev.restore_prefs = snap_p
-                        self.self_healer.freeze_device_prefs(bdev.did, snap_p)
-                        self._log_event(
-                            "heal",
-                            f"已通过局域网小米网关「{b.get('gateway_name') or b.get('gateway_ip')}」重绑误重置开关 {bdev.name} ({bmac})，等待新单播地址上线",
-                        )
-        self.bump_rev()
-        return {
-            "ok": True,
-            "pb_gatt_healed": pb_healed,
-            "gateway_bound": gw_res.get("bound", []),
-            "scanned_gateways": int(gw_res.get("scanned_gateways", 0)),
-            "history": list(self.self_healer.history),
-        }
+            # Path 2: LAN Xiaomi BLE Mesh Gateway miIO UDP :54321 re-bind (0xFE95 / Mesh 2.0)
+            gateways = self.store.config.get("mesh_gateways", [])
+            gw_res: dict[str, Any] = {"ok": True, "scanned_gateways": 0, "matched_macs": [], "bound": []}
+            if gateways:
+                known_by_mac: dict[str, MeshDevice] = {}
+                for dev in self.mesh.devices_by_did.values():
+                    if not dev.saved or dev.is_group or not dev.mac:
+                        continue
+                    if norm_target and dev.mac != norm_target:
+                        continue
+                    if force or dev.factory_reset_pending or self.store.config["mesh"].get("auto_self_heal", True):
+                        known_by_mac[dev.mac] = dev
+                if known_by_mac:
+                    gw_res = await self.self_healer.async_scan_and_bind(
+                        gateways,
+                        known_by_mac,
+                        target_mac=norm_target,
+                        force=force,
+                    )
+                    for b in gw_res.get("bound", []):
+                        bmac = str(b.get("mac") or "")
+                        bdev, _ = self.mesh.mark_device_factory_reset(bmac)
+                        if bdev is not None:
+                            snap_p = update_device_restore_prefs(
+                                bdev.spec,
+                                bdev.last_values,
+                                model=bdev.model,
+                                prev_prefs=bdev.restore_prefs,
+                                frozen=False,
+                            )
+                            if snap_p:
+                                bdev.restore_prefs = snap_p
+                            self.self_healer.freeze_device_prefs(bdev.did, snap_p)
+                            self._log_event(
+                                "heal",
+                                f"已通过局域网小米网关「{b.get('gateway_name') or b.get('gateway_ip')}」重绑误重置开关 {bdev.name} ({bmac})，等待新单播地址上线",
+                            )
+            self.bump_rev()
+            return {
+                "ok": True,
+                "pb_gatt_healed": pb_healed,
+                "gateway_bound": gw_res.get("bound", []),
+                "scanned_gateways": int(gw_res.get("scanned_gateways", 0)),
+                "history": list(self.self_healer.history),
+            }
 
     def upsert_mesh_gateway(
         self,
@@ -3436,6 +3548,14 @@ class BridgeApp:
                 if not self.store.config.get("mesh_gateways") and not self._has_pending_reset_devices():
                     continue
                 if not any(d.saved and not d.is_group and d.mac for d in self.mesh.devices_by_did.values()):
+                    continue
+                if (
+                    not self._has_pending_reset_devices()
+                    and not self.pool.get_nearby_unprov_xiaomi()
+                    and not self.pool.get_nearby_unprov_sig()
+                    and not self._unreachable_dids
+                    and not (self.local_ble is not None and self.local_ble.get_nearby_unprovisioned())
+                ):
                     continue
                 with contextlib.suppress(Exception):
                     await self.async_run_self_heal(force=False)

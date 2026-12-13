@@ -339,6 +339,21 @@ def _norm_restore_prefs(raw: object) -> dict[str, Any]:
     return out
 
 
+def _norm_member_dids(raw: object) -> list[str]:
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    seen: list[str] = []
+    seen_set: set[str] = set()
+    for item in raw:
+        s = str(item or "").strip()[:64]
+        if s and s not in seen_set:
+            seen_set.add(s)
+            seen.append(s)
+            if len(seen) >= 64:
+                break
+    return seen
+
+
 def _parse_iv_index(raw: object) -> int:
     if isinstance(raw, bool):
         raise ValueError(f"invalid iv_index: {raw!r}")
@@ -523,6 +538,10 @@ def parse_import_bundle(payload: dict) -> dict:
         r_prefs = _norm_restore_prefs(item.get("restore_prefs"))
         if r_prefs:
             rec["restore_prefs"] = r_prefs
+        if is_grp:
+            members = _norm_member_dids(item.get("members") or item.get("member_dids"))
+            if members:
+                rec["members"] = members
         parsed_mesh_devs.append(rec)
     if parsed_mesh_devs:
         mesh_out["devices"] = parsed_mesh_devs
@@ -582,6 +601,7 @@ class KeyStore:
         self._last_saved_fsynced: bool = False
         self.config: dict = default_config()
         self._mb_cache: dict[str, tuple[dict, bytes]] | None = None
+        self._suppressed_macs_cache: frozenset[str] | None = None
         self.load()
 
     def _backup_path(self) -> Path:
@@ -627,6 +647,7 @@ class KeyStore:
                     _LOGGER.warning("Config file %s could not be parsed and backup failed: %s", self.path, exc)
             self.config = base
             self._mb_cache = None
+            self._suppressed_macs_cache = None
             self._last_saved_raw = None
             self._last_saved_fsynced = False
             return self.config
@@ -681,6 +702,7 @@ class KeyStore:
                 _atomic_write_bytes(self._backup_path(), bak_bytes, mode=0o600, fsync=True)
             _atomic_write_bytes(self.path, raw_bytes, mode=0o600, fsync=True)
             self._last_saved_raw = raw_bytes
+            self._last_saved_fsynced = True
             return keys
 
     def set_mesh_keys(
@@ -743,9 +765,10 @@ class KeyStore:
                 }
             if bak_bytes is not None:
                 _atomic_write_bytes(self._backup_path(), bak_bytes, mode=0o600, fsync=True)
-            if self._last_saved_raw != raw_bytes or not self.path.exists():
+            if self._last_saved_raw != raw_bytes or not self._last_saved_fsynced or not self.path.exists():
                 _atomic_write_bytes(self.path, raw_bytes, mode=0o600, fsync=True)
                 self._last_saved_raw = raw_bytes
+                self._last_saved_fsynced = True
             return result
 
     def persist_seq_iv(self, seq: int, iv_index: int, *, fsync: bool = False) -> None:
@@ -861,6 +884,12 @@ class KeyStore:
                                 merged_rp = {**prev_rp, **new_rp}
                                 if merged_rp:
                                     dev_copy["restore_prefs"] = merged_rp
+                                if is_group_address(int(dev_copy.get("pri_address") or 0)):
+                                    m_list = _norm_member_dids(
+                                        dev_copy.get("members") or dev_copy.get("member_dids") or prev.get("members")
+                                    )
+                                    if m_list:
+                                        dev_copy["members"] = m_list
                                 old_mac = normalize_mac(str(prev.get("mac") or ""))
                                 if old_mac and did_by_mac.get(old_mac) == prev["did"]:
                                     did_by_mac.pop(old_mac, None)
@@ -929,9 +958,10 @@ class KeyStore:
                 raw_bytes = _serialize_json_bytes(self.config)
             if bak_bytes is not None:
                 _atomic_write_bytes(self._backup_path(), bak_bytes, mode=0o600, fsync=True)
-            if self._last_saved_raw != raw_bytes or not self.path.exists():
+            if self._last_saved_raw != raw_bytes or not self._last_saved_fsynced or not self.path.exists():
                 _atomic_write_bytes(self.path, raw_bytes, mode=0o600, fsync=True)
                 self._last_saved_raw = raw_bytes
+                self._last_saved_fsynced = True
             return parsed
 
     def upsert_proxy(
@@ -1244,6 +1274,19 @@ class KeyStore:
             )
             if r_prefs:
                 rec["restore_prefs"] = r_prefs
+            if is_grp:
+                m_raw = (
+                    dev.get("members")
+                    if dev.get("members") is not None
+                    else (
+                        dev.get("member_dids")
+                        if dev.get("member_dids") is not None
+                        else (existing.get("members") if existing else None)
+                    )
+                )
+                members = _norm_member_dids(m_raw)
+                if members:
+                    rec["members"] = members
             devs = [
                 d
                 for d in self.config["mesh"].get("devices", [])
@@ -1312,6 +1355,10 @@ class KeyStore:
                 r_prefs = _norm_restore_prefs(d.get("restore_prefs"))
                 if r_prefs:
                     item["restore_prefs"] = r_prefs
+                if is_group_address(int(d.get("pri_address") or 0)):
+                    members = _norm_member_dids(d.get("members") or d.get("member_dids"))
+                    if members:
+                        item["members"] = members
                 if include_secrets and d.get("dev_key"):
                     item["dev_key"] = d["dev_key"]
                 mesh_devs.append(item)
@@ -1398,8 +1445,11 @@ class KeyStore:
                 devs.append(rec)
             self.config["mibeacon"]["devices"] = devs
             supp = self.config["mibeacon"].get("suppressed_macs")
-            if isinstance(supp, list) and norm in supp:
-                self.config["mibeacon"]["suppressed_macs"] = [m for m in supp if normalize_mac(str(m)) != norm]
+            if isinstance(supp, list):
+                filtered_supp = [m for m in supp if normalize_mac(str(m)) != norm]
+                if len(filtered_supp) != len(supp):
+                    self.config["mibeacon"]["suppressed_macs"] = filtered_supp
+            self._suppressed_macs_cache = None
             self._mb_cache = None
         self.save()
         return rec
@@ -1426,6 +1476,7 @@ class KeyStore:
                         dev_key=str(d.get("dev_key") or "").strip().lower(),
                         room=str(d.get("room") or "").strip()[:64],
                         restore_prefs=_norm_restore_prefs(d.get("restore_prefs")),
+                        member_dids=tuple(_norm_member_dids(d.get("members") or d.get("member_dids"))),
                         saved=True,
                     )
                 )
@@ -1462,12 +1513,52 @@ class KeyStore:
         with self._lock:
             return {mac: dict(meta) for mac, (meta, _bkey) in self._ensure_mb_cache_locked().items()}
 
-    def redacted_config(self) -> dict:
+    def redacted_config(
+        self,
+        *,
+        include_devices: bool = True,
+        include_mibeacon_devices: bool | None = None,
+    ) -> dict:
         """Return safe UI/API view of config with all cryptographic secrets redacted."""
         with self._lock:
             cfg = self.config
             mesh = cfg["mesh"]
             mqtt = cfg["mqtt"]
+            mesh_out: dict[str, Any] = {
+                "has_net_key": bool(mesh.get("net_key")),
+                "has_app_key": bool(mesh.get("app_key")),
+                "iv_index": int(mesh.get("iv_index", 0)),
+                "unicast_address": int(mesh.get("unicast_address", 1)),
+                "auto_assign_room": bool(mesh.get("auto_assign_room", True)),
+                "auto_self_heal": bool(mesh.get("auto_self_heal", True)),
+            }
+            if include_devices:
+                mesh_out["devices"] = [
+                    {
+                        **{k: v for k, v in d.items() if k != "dev_key"},
+                        "has_dev_key": bool(d.get("dev_key")),
+                        "is_group": is_group_address(int(d.get("pri_address") or 0)),
+                    }
+                    for d in mesh.get("devices", [])
+                    if isinstance(d, dict)
+                ]
+            mb_out: dict[str, Any] = {
+                "auto_discover_ble": bool(cfg.get("mibeacon", {}).get("auto_discover_ble", False)),
+            }
+            if include_devices if include_mibeacon_devices is None else include_mibeacon_devices:
+                mb_out["devices"] = [
+                    {
+                        "mac": d.get("mac", ""),
+                        "did": d.get("did", ""),
+                        "name": d.get("name", ""),
+                        "model": d.get("model", ""),
+                        "room": d.get("room", ""),
+                        "has_beaconkey": bool(d.get("beaconkey")) and not is_placeholder_beaconkey(d.get("beaconkey")),
+                        "placeholder_beaconkey": is_placeholder_beaconkey(d.get("beaconkey")),
+                    }
+                    for d in cfg["mibeacon"].get("devices", [])
+                    if isinstance(d, dict)
+                ]
             return {
                 "proxies": [
                     {
@@ -1482,39 +1573,8 @@ class KeyStore:
                     if isinstance(p, dict)
                 ],
                 "local_ble": dict(cfg.get("local_ble", {})),
-                "mesh": {
-                    "has_net_key": bool(mesh.get("net_key")),
-                    "has_app_key": bool(mesh.get("app_key")),
-                    "iv_index": int(mesh.get("iv_index", 0)),
-                    "unicast_address": int(mesh.get("unicast_address", 1)),
-                    "auto_assign_room": bool(mesh.get("auto_assign_room", True)),
-                    "auto_self_heal": bool(mesh.get("auto_self_heal", True)),
-                    "devices": [
-                        {
-                            **{k: v for k, v in d.items() if k != "dev_key"},
-                            "has_dev_key": bool(d.get("dev_key")),
-                            "is_group": is_group_address(int(d.get("pri_address") or 0)),
-                        }
-                        for d in mesh.get("devices", [])
-                        if isinstance(d, dict)
-                    ],
-                },
-                "mibeacon": {
-                    "auto_discover_ble": bool(cfg.get("mibeacon", {}).get("auto_discover_ble", False)),
-                    "devices": [
-                        {
-                            "mac": d.get("mac", ""),
-                            "did": d.get("did", ""),
-                            "name": d.get("name", ""),
-                            "model": d.get("model", ""),
-                            "room": d.get("room", ""),
-                            "has_beaconkey": bool(d.get("beaconkey")) and not is_placeholder_beaconkey(d.get("beaconkey")),
-                            "placeholder_beaconkey": is_placeholder_beaconkey(d.get("beaconkey")),
-                        }
-                        for d in cfg["mibeacon"].get("devices", [])
-                        if isinstance(d, dict)
-                    ]
-                },
+                "mesh": mesh_out,
+                "mibeacon": mb_out,
                 "mqtt": {
                     "enabled": bool(mqtt.get("enabled", False)),
                     "host": mqtt.get("host", ""),
@@ -1528,6 +1588,19 @@ class KeyStore:
                 "web": dict(cfg.get("web", {})),
                 "mesh_gateways": redact_gateway_list(cfg.get("mesh_gateways", [])),
             }
+
+    def suppressed_mibeacon_macs(self) -> frozenset[str]:
+        """Return cached normalized frozenset of user-suppressed MiBeacon MACs."""
+        cached = self._suppressed_macs_cache
+        if cached is not None:
+            return cached
+        with self._lock:
+            supp = self.config["mibeacon"].get("suppressed_macs")
+            out = frozenset(
+                n for x in supp if (n := normalize_mac(str(x)))
+            ) if isinstance(supp, list) else frozenset()
+            self._suppressed_macs_cache = out
+            return out
 
     def set_local_ble(self, *, enabled: bool, adapter: str = "") -> dict[str, Any]:
         """Update and persist local host Bluetooth configuration."""
@@ -1552,6 +1625,7 @@ class KeyStore:
             if norm not in items:
                 items.append(norm)
             self.config["mibeacon"]["suppressed_macs"] = items[-128:]
+            self._suppressed_macs_cache = None
         self.save()
 
     def set_discovery_options(

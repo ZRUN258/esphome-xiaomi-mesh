@@ -43,7 +43,9 @@ class XiaomiMeshAdvComponent : public Component
   void on_shutdown() override;
   float get_setup_priority() const override { return setup_priority::AFTER_BLUETOOTH; }
 
-  void set_tx_duration_ms(uint16_t ms) { this->tx_duration_ms_ = ms; }
+  void set_tx_duration_ms(uint16_t ms) {
+    this->tx_duration_ms_ = (ms < 20) ? 20 : (ms > 500 ? 500 : ms);
+  }
   void set_repeat_count(uint8_t repeats) {
     this->repeat_count_ = (repeats < 1) ? 1 : (repeats > 5 ? 5 : repeats);
   }
@@ -76,7 +78,7 @@ class XiaomiMeshAdvComponent : public Component
   static constexpr size_t MAX_MESH_PDU_LEN = 29;  // 31-byte BLE ADV cap minus [len][0x2A]
 
   struct PduEntry {
-    uint8_t data[MAX_MESH_PDU_LEN];
+    uint8_t data[MAX_MESH_PDU_LEN]{};
     uint8_t len{0};
     uint16_t duration_ms{0};  // 0 = use tx_duration_ms_
   };

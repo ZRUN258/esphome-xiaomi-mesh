@@ -129,7 +129,7 @@ def build_mqtt_publish(topic: str, payload: bytes, *, retain: bool = False) -> b
 
 
 def build_mqtt_subscribe(packet_id: int, topic_filter: str) -> bytes:
-    """Build a QoS 0 MQTT SUBSCRIBE packet for a single topic filter."""
+    """Build an MQTT SUBSCRIBE packet (QoS 1 header, QoS 0 topic filter)."""
     body = _ST_U16_BE.pack(packet_id & 0xFFFF) + _enc_utf8(topic_filter) + b"\x00"
     return b"\x82" + _enc_varlen(len(body)) + body
 
@@ -137,14 +137,16 @@ def build_mqtt_subscribe(packet_id: int, topic_filter: str) -> bytes:
 def parse_mqtt_packets(buf: bytearray) -> list[tuple[int, int, bytes]]:
     """Parse complete MQTT frames from `buf`, consuming parsed bytes in place."""
     frames: list[tuple[int, int, bytes]] = []
-    while len(buf) >= 2:
-        first = buf[0]
+    offset = 0
+    buf_len = len(buf)
+    while buf_len - offset >= 2:
+        first = buf[offset]
         mult = 1
         rem_len = 0
-        idx = 1
+        idx = offset + 1
         complete = True
         while True:
-            if idx >= len(buf):
+            if idx >= buf_len:
                 complete = False
                 break
             encoded = buf[idx]
@@ -162,11 +164,13 @@ def parse_mqtt_packets(buf: bytearray) -> list[tuple[int, int, bytes]]:
             buf.clear()
             raise ValueError(f"MQTT packet too large: {rem_len}")
         total = idx + rem_len
-        if len(buf) < total:
+        if buf_len < total:
             break
         body = bytes(buf[idx:total])
-        del buf[:total]
+        offset = total
         frames.append(((first >> 4) & 0x0F, first & 0x0F, body))
+    if offset:
+        del buf[:offset]
     if not buf and sys.getsizeof(buf) > 65536:
         buf.clear()
     return frames

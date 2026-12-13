@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import base64
 import io
-import os
 import re
 import secrets
 import zipfile
@@ -13,6 +12,8 @@ from typing import Any
 
 _NODE_NAME_RE = re.compile(r"[^a-z0-9-]+")
 _B64_32_RE = re.compile(r"^[A-Za-z0-9+/]{43}=$")
+_SECRET_REF_RE = re.compile(r"^!secret[ \t]+[A-Za-z0-9_.-]+$")
+_SAFE_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,7 +199,9 @@ class XiaomiMeshAdvComponent : public Component
   void on_shutdown() override;
   float get_setup_priority() const override { return setup_priority::AFTER_BLUETOOTH; }
 
-  void set_tx_duration_ms(uint16_t ms) { this->tx_duration_ms_ = ms; }
+  void set_tx_duration_ms(uint16_t ms) {
+    this->tx_duration_ms_ = (ms < 20) ? 20 : (ms > 500 ? 500 : ms);
+  }
   void set_repeat_count(uint8_t repeats) {
     this->repeat_count_ = (repeats < 1) ? 1 : (repeats > 5 ? 5 : repeats);
   }
@@ -231,7 +234,7 @@ class XiaomiMeshAdvComponent : public Component
   static constexpr size_t MAX_MESH_PDU_LEN = 29;  // 31-byte BLE ADV cap minus [len][0x2A]
 
   struct PduEntry {
-    uint8_t data[MAX_MESH_PDU_LEN];
+    uint8_t data[MAX_MESH_PDU_LEN]{};
     uint8_t len{0};
     uint16_t duration_ms{0};  // 0 = use tx_duration_ms_
   };
@@ -259,8 +262,8 @@ class XiaomiMeshAdvComponent : public Component
 }  // namespace xiaomi_mesh_adv
 }  // namespace esphome
 '''
-
 _EMBEDDED_CPP = r'''#include "xiaomi_mesh_adv.h"
+#include <algorithm>
 #include <cinttypes>
 #include <cstring>
 #include "esphome/core/hal.h"
@@ -273,7 +276,7 @@ static const char *const TAG = "xiaomi_mesh_adv";
 #if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
 static constexpr uint32_t GAP_OP_WATCHDOG_MS = 300;
 
-static esp_ble_adv_params_t make_adv_params() {
+static constexpr esp_ble_adv_params_t make_adv_params() {
   esp_ble_adv_params_t params{};
   params.adv_int_min = 0x0020;  // 20 ms
   params.adv_int_max = 0x0020;  // 20 ms
@@ -284,7 +287,7 @@ static esp_ble_adv_params_t make_adv_params() {
   return params;
 }
 
-static const esp_ble_adv_params_t ADV_PARAMS = make_adv_params();
+static constexpr esp_ble_adv_params_t ADV_PARAMS = make_adv_params();
 #endif
 
 static int hex_nibble(char c) {
@@ -353,8 +356,11 @@ bool XiaomiMeshAdvComponent::send_mesh_pdu_hex(const char *pdu_hex, size_t n, ui
     ESP_LOGW(TAG, "Null Mesh PDU hex input");
     return false;
   }
+  uint8_t decoded_data[MAX_QUEUE_LEN][MAX_MESH_PDU_LEN]{};
+  uint8_t decoded_len[MAX_QUEUE_LEN]{};
   size_t pos = 0;
   size_t token_count = 0;
+  bool truncated_tokens = false;
   while (pos < n) {
     while (pos < n && is_pdu_sep(pdu_hex[pos]))
       pos++;
@@ -373,7 +379,21 @@ bool XiaomiMeshAdvComponent::send_mesh_pdu_hex(const char *pdu_hex, size_t n, ui
       ESP_LOGW(TAG, "Invalid Mesh PDU hex length: %u", static_cast<unsigned>(tok_len));
       return false;
     }
+    if (token_count >= MAX_QUEUE_LEN) {
+      truncated_tokens = true;
+      continue;
+    }
+    const size_t raw_len = tok_len / 2;
+    for (size_t i = 0; i < raw_len; i++) {
+      const int hi = hex_nibble(pdu_hex[start + i * 2]);
+      const int lo = hex_nibble(pdu_hex[start + i * 2 + 1]);
+      decoded_data[token_count][i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    decoded_len[token_count] = static_cast<uint8_t>(raw_len);
     token_count++;
+  }
+  if (truncated_tokens) {
+    ESP_LOGW(TAG, "Batch exceeded %u PDUs; truncated extra tokens", static_cast<unsigned>(MAX_QUEUE_LEN));
   }
   if (token_count == 0) {
     ESP_LOGW(TAG, "Empty Mesh PDU hex input");
@@ -382,34 +402,29 @@ bool XiaomiMeshAdvComponent::send_mesh_pdu_hex(const char *pdu_hex, size_t n, ui
 
   const uint16_t eff_duration =
       (duration_ms == 0) ? 0 : (duration_ms < 20 ? 20 : (duration_ms > 500 ? 500 : duration_ms));
-  const uint8_t eff_repeats = (repeats == 0) ? this->repeat_count_ : (repeats > 5 ? 5 : repeats);
+  uint8_t eff_repeats = (repeats == 0) ? this->repeat_count_ : (repeats > 5 ? 5 : repeats);
+  const size_t max_reps = std::max<size_t>(1, MAX_QUEUE_LEN / token_count);
+  if (eff_repeats > max_reps) {
+    eff_repeats = static_cast<uint8_t>(max_reps);
+    ESP_LOGW(TAG, "Capped repeats to %u so batch fits %u-slot queue", static_cast<unsigned>(eff_repeats),
+             static_cast<unsigned>(MAX_QUEUE_LEN));
+  }
 
-  uint8_t raw[MAX_MESH_PDU_LEN];
   for (uint8_t rep = 0; rep < eff_repeats; rep++) {
-    pos = 0;
-    while (pos < n) {
-      while (pos < n && is_pdu_sep(pdu_hex[pos]))
-        pos++;
-      if (pos >= n)
-        break;
-      const size_t start = pos;
-      while (pos < n && !is_pdu_sep(pdu_hex[pos]))
-        pos++;
-      const size_t raw_len = (pos - start) / 2;
-      for (size_t i = 0; i < raw_len; i++) {
-        const int hi = hex_nibble(pdu_hex[start + i * 2]);
-        const int lo = hex_nibble(pdu_hex[start + i * 2 + 1]);
-        raw[i] = static_cast<uint8_t>((hi << 4) | lo);
-      }
-      if (!this->enqueue_pdu_(raw, raw_len, eff_duration)) {
+    for (size_t idx = 0; idx < token_count; idx++) {
+      if (!this->enqueue_pdu_(decoded_data[idx], decoded_len[idx], eff_duration)) {
         return false;
       }
     }
   }
+#if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
   if (this->state_ == AdvTxState::IDLE && this->queue_count_ > 0) {
     this->start_next_tx_();
   }
   return true;
+#else
+  return this->start_next_tx_();
+#endif
 }
 
 #if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
@@ -454,6 +469,9 @@ void XiaomiMeshAdvComponent::gap_event_handler(esp_gap_ble_cb_event_t event, esp
     case ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT: {
       if (this->state_ != AdvTxState::STOPPING)
         return;
+      if (param != nullptr && param->adv_stop_cmpl.status != ESP_BT_STATUS_SUCCESS) {
+        ESP_LOGW(TAG, "GAP adv stop completed with status=%d", static_cast<int>(param->adv_stop_cmpl.status));
+      }
       this->state_ = AdvTxState::IDLE;
       // Chain the next queued PDU immediately instead of waiting for the next loop() tick
       if (this->queue_count_ > 0) {
@@ -566,6 +584,7 @@ void XiaomiMeshAdvComponent::stop_current_tx_() {
   this->state_deadline_ms_ = millis() + GAP_OP_WATCHDOG_MS;
   esp_err_t err = esp_ble_gap_stop_advertising();
   if (err != ESP_OK) {
+    ESP_LOGW(TAG, "esp_ble_gap_stop_advertising failed: %d", static_cast<int>(err));
     this->state_ = AdvTxState::IDLE;
   }
 #else
@@ -576,7 +595,6 @@ void XiaomiMeshAdvComponent::stop_current_tx_() {
 }  // namespace xiaomi_mesh_adv
 }  // namespace esphome
 '''
-
 _EMBEDDED_COMPONENT_FILES: dict[str, str] = {
     "__init__.py": _EMBEDDED_INIT_PY,
     "xiaomi_mesh_adv.h": _EMBEDDED_HEADER_H,
@@ -596,9 +614,53 @@ def _sanitize_node_name(raw: str) -> str:
     return cleaned[:31].rstrip("-") or "xiaomi-mesh-adv-proxy"
 
 
-def _yaml_scalar(value: str) -> str:
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
-    return f'"{escaped}"'
+def _yaml_scalar(value: str, *, escape_esphome_dollar: bool = False) -> str:
+    """Format a safe single-line double-quoted YAML scalar."""
+    out: list[str] = ['"']
+    for ch in value:
+        code = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif code < 0x20 or code == 0x7F:
+            out.append(f"\\x{code:02x}")
+        elif escape_esphome_dollar and ch == "$":
+            out.append("$$")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def _yaml_secret_or_scalar(value: str, default_secret: str) -> str:
+    stripped = (value or "").strip()
+    if not stripped:
+        return default_secret
+    if _SECRET_REF_RE.fullmatch(stripped):
+        return stripped
+    return _yaml_scalar(stripped, escape_esphome_dollar=True)
+
+
+def _safe_int(value: Any, default: int, lo: int, hi: int) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return default
+        value = stripped
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, parsed))
 
 
 def _load_component_files() -> dict[str, str]:
@@ -637,11 +699,11 @@ def generate_esphome_adv_yaml(
     eff_mode = "snippet" if str(mode).strip().lower() == "snippet" else "full"
     eff_source = "offline_local" if str(source_mode).strip().lower() in ("offline_local", "local", "offline") else "github"
     eff_syntax = "services" if str(api_syntax).strip().lower() == "services" else "actions"
-    dur = max(20, min(500, int(tx_duration_ms)))
-    reps = max(1, min(5, int(repeat_count)))
+    dur = _safe_int(tx_duration_ms, 120, 20, 500)
+    reps = _safe_int(repeat_count, 1, 1, 5)
 
     resolved_key = (api_key or "").strip()
-    if resolved_key and not _B64_32_RE.fullmatch(resolved_key) and not resolved_key.startswith("!secret "):
+    if resolved_key and not _B64_32_RE.fullmatch(resolved_key) and not _SECRET_REF_RE.fullmatch(resolved_key):
         resolved_key = ""
     if eff_mode == "full" and not resolved_key:
         resolved_key = generate_noise_psk()
@@ -658,7 +720,6 @@ def generate_esphome_adv_yaml(
         ext_block = (
             "external_components:\n"
             "  - source: github://elvin-li/esphome-xiaomi-mesh@main\n"
-            "    path: esphome/components\n"
             "    components: [xiaomi_mesh_adv]\n"
         )
 
@@ -715,17 +776,17 @@ def generate_esphome_adv_yaml(
         if prof.network == "ethernet" and prof.ethernet_block:
             net_block = prof.ethernet_block
         else:
-            ssid_val = _yaml_scalar(wifi_ssid.strip()) if wifi_ssid.strip() else "!secret wifi_ssid"
-            pwd_val = _yaml_scalar(wifi_password.strip()) if wifi_password.strip() else "!secret wifi_password"
+            ssid_val = _yaml_secret_or_scalar(wifi_ssid, "!secret wifi_ssid")
+            pwd_val = _yaml_secret_or_scalar(wifi_password, "!secret wifi_password")
             net_block = f"wifi:\n  ssid: {ssid_val}\n  password: {pwd_val}\n"
-        key_val = resolved_key if resolved_key.startswith("!secret ") else _yaml_scalar(resolved_key)
-        ota_val = _yaml_scalar(ota_password.strip()) if ota_password.strip() else "!secret ota_password"
+        key_val = resolved_key if _SECRET_REF_RE.fullmatch(resolved_key) else _yaml_scalar(resolved_key)
+        ota_val = _yaml_secret_or_scalar(ota_password, "!secret ota_password")
 
         yaml_text = (
             "# ESPHome Xiaomi BLE Mesh 发射代理固件（支持 0x2A 广播直发与标准 bluetooth_proxy）\n"
             "substitutions:\n"
             f"  name: {safe_name}\n"
-            f"  friendly_name: {_yaml_scalar(safe_friendly)}\n\n"
+            f"  friendly_name: {_yaml_scalar(safe_friendly, escape_esphome_dollar=True)}\n\n"
             "esphome:\n"
             "  name: ${name}\n"
             "  friendly_name: ${friendly_name}\n\n"
@@ -808,20 +869,30 @@ def generate_docker_proxy_compose(
     image: str = "ghcr.io/elvin-li/esphome-xiaomi-mesh:ble",
 ) -> dict[str, Any]:
     """Generate a ready-to-run `docker-compose.proxy.yml` snippet for Linux/N1 hosts."""
-    safe_port = max(1, min(65535, int(port)))
-    safe_tx = max(20, min(500, int(tx_duration_ms)))
-    eff_psk = (psk or "").strip() or generate_noise_psk()
+    safe_port = _safe_int(port, 6053, 1, 65535)
+    safe_tx = _safe_int(tx_duration_ms, 120, 20, 500)
+    raw_psk = (psk or "").strip()
+    if raw_psk and not _B64_32_RE.fullmatch(raw_psk):
+        eff_psk = generate_noise_psk()
+    else:
+        eff_psk = raw_psk or generate_noise_psk()
     safe_adapter = (adapter or "hci0").strip() or "hci0"
     safe_name = (proxy_name or "Linux-BLE-Proxy").strip() or "Linux-BLE-Proxy"
-    eff_image = (image or "ghcr.io/elvin-li/esphome-xiaomi-mesh:ble").strip()
-    if os.name == "nt":
-        eff_image = eff_image.replace("\\", "/")
+    slug_name = _NODE_NAME_RE.sub("-", safe_name.lower()).strip("-")[:32].rstrip("-")
+    container_name = (
+        f"xiaomi-mesh-ble-proxy-{slug_name}"
+        if slug_name and slug_name not in ("linux-ble-proxy", "n1-ble-proxy", "ble-proxy", "xiaomi-mesh-ble-proxy")
+        else "xiaomi-mesh-ble-proxy"
+    )
+    eff_image = (image or "ghcr.io/elvin-li/esphome-xiaomi-mesh:ble").strip() or "ghcr.io/elvin-li/esphome-xiaomi-mesh:ble"
+    if not _SAFE_IMAGE_RE.fullmatch(eff_image):
+        eff_image = "ghcr.io/elvin-li/esphome-xiaomi-mesh:ble"
 
     compose_yaml = (
         "services:\n"
         "  xiaomi-mesh-ble-proxy:\n"
         f"    image: {eff_image}\n"
-        "    container_name: xiaomi-mesh-ble-proxy\n"
+        f"    container_name: {container_name}\n"
         "    restart: unless-stopped\n"
         "    network_mode: host\n"
         "    cap_add:\n"
@@ -833,9 +904,9 @@ def generate_docker_proxy_compose(
         "      EXM_MODE: proxy\n"
         f"      EXM_PROXY_HOST: 0.0.0.0\n"
         f"      EXM_PROXY_PORT: \"{safe_port}\"\n"
-        f"      EXM_PROXY_NAME: {_yaml_scalar(safe_name)}\n"
-        f"      EXM_PROXY_PSK: {_yaml_scalar(eff_psk)}\n"
-        f"      EXM_BLE_ADAPTER: {_yaml_scalar(safe_adapter)}\n"
+        f"      EXM_PROXY_NAME: {_yaml_scalar(safe_name, escape_esphome_dollar=True)}\n"
+        f"      EXM_PROXY_PSK: {_yaml_scalar(eff_psk, escape_esphome_dollar=True)}\n"
+        f"      EXM_BLE_ADAPTER: {_yaml_scalar(safe_adapter, escape_esphome_dollar=True)}\n"
         f"      EXM_PROXY_TX_MS: \"{safe_tx}\"\n"
         "      EXM_PROXY_MDNS: \"true\"\n"
     )

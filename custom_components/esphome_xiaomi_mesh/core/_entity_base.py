@@ -139,11 +139,6 @@ def update_config_entry_data(
     hass.config_entries.async_update_entry(entry, data=data, options=options)
 
 
-def config_entity_category(is_config: bool) -> EntityCategory | None:
-    """Return `EntityCategory.CONFIG` for configuration settings."""
-    return EntityCategory.CONFIG if is_config else None
-
-
 def entity_category_from_spec(prop: MiotSpecProperty) -> EntityCategory | None:
     """Map a `MiotSpecProperty`'s category metadata to Home Assistant `EntityCategory`."""
     cat = getattr(prop, "entity_category", "")

@@ -37,6 +37,8 @@ _LOGGER = logging.getLogger(__name__)
 
 GATEWAY_BAD_TTL_S = 3600.0
 HEAL_MAC_COOLDOWN_S = 60.0
+_MAC_COOLDOWN_SCHEDULE_S: tuple[float, ...] = (60.0, 120.0, 300.0, 900.0, 1800.0)
+_MAX_PB_GATT_RETRIES = 5
 WATCHDOG_INTERVAL_S = 90.0
 PENDING_WATCHDOG_INTERVAL_S = 25.0
 MIIO_UDP_PORT = 54321
@@ -541,11 +543,14 @@ class MeshSelfHealCoordinator:
     __slots__ = (
         "_bad_gateways",
         "_cooldown_by_mac",
+        "_cooldown_step_by_mac",
         "_frozen_prefs",
         "_lock",
         "_max_rescans",
+        "_pb_attempts_by_mac",
         "_rescan_delay_s",
         "_rpc_fn",
+        "_warn_cache",
         "history",
     )
 
@@ -561,9 +566,67 @@ class MeshSelfHealCoordinator:
         self._max_rescans = max(0, int(max_rescans))
         self._bad_gateways: dict[str, float] = {}
         self._cooldown_by_mac: dict[str, float] = {}
+        self._cooldown_step_by_mac: dict[str, int] = {}
+        self._pb_attempts_by_mac: dict[str, int] = {}
+        self._warn_cache: dict[str, str] = {}
         self._frozen_prefs: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()
         self._lock = asyncio.Lock()
         self.history: collections.deque[dict[str, Any]] = collections.deque(maxlen=20)
+
+    def _cooldown_duration_for(self, mac: str) -> float:
+        step = self._cooldown_step_by_mac.get(mac, 0)
+        idx = max(0, min(len(_MAC_COOLDOWN_SCHEDULE_S) - 1, step))
+        return _MAC_COOLDOWN_SCHEDULE_S[idx]
+
+    def can_attempt_mac(
+        self,
+        mac: str,
+        *,
+        kind: str = "gw",
+        force: bool = False,
+        now: float | None = None,
+    ) -> bool:
+        """Return True if *mac* is not cooling down (and under PB-GATT retry cap when `kind == 'pb'`)."""
+        norm = normalize_mac(mac) if mac else ""
+        if not norm or force:
+            return True
+        if kind == "pb" and self._pb_attempts_by_mac.get(norm, 0) >= _MAX_PB_GATT_RETRIES:
+            return False
+        last = self._cooldown_by_mac.get(norm)
+        if last is None:
+            return True
+        cur = time.monotonic() if now is None else float(now)
+        return (cur - last) >= self._cooldown_duration_for(norm)
+
+    def record_mac_attempt(self, mac: str, *, kind: str = "gw", now: float | None = None) -> None:
+        """Record a gateway or PB-GATT self-heal attempt and advance escalating cooldown."""
+        norm = normalize_mac(mac) if mac else ""
+        if not norm:
+            return
+        cur = time.monotonic() if now is None else float(now)
+        self._cooldown_by_mac[norm] = cur
+        prev_step = self._cooldown_step_by_mac.get(norm, -1)
+        self._cooldown_step_by_mac[norm] = min(len(_MAC_COOLDOWN_SCHEDULE_S) - 1, prev_step + 1)
+        if kind == "pb":
+            self._pb_attempts_by_mac[norm] = self._pb_attempts_by_mac.get(norm, 0) + 1
+
+    def reset_mac_backoff(self, mac: str) -> None:
+        """Clear cooldown and retry counters when a fresh reset beacon arrives or recovery completes."""
+        norm = normalize_mac(mac) if mac else ""
+        if not norm:
+            return
+        self._cooldown_by_mac.pop(norm, None)
+        self._cooldown_step_by_mac.pop(norm, None)
+        self._pb_attempts_by_mac.pop(norm, None)
+
+    def warn_once_per_change(self, key: str, state: str, log_fn: Callable[[], None]) -> None:
+        """Invoke *log_fn* only when *state* changes for *key* to avoid watchdog log spam."""
+        if self._warn_cache.get(key) == state:
+            return
+        self._warn_cache[key] = state
+        if len(self._warn_cache) > 256:
+            self._warn_cache.pop(next(iter(self._warn_cache)))
+        log_fn()
 
     def freeze_device_prefs(self, did: str, prefs: Mapping[str, Any] | None) -> dict[str, Any]:
         """Freeze a device's pre-reset settings snapshot so post-reset defaults cannot overwrite it."""
@@ -600,7 +663,9 @@ class MeshSelfHealCoordinator:
             self._frozen_prefs.pop(did, None)
         norm = normalize_mac(mac) if mac else ""
         if norm:
-            self._cooldown_by_mac.pop(norm, None)
+            self.reset_mac_backoff(norm)
+            for wk in [k for k in self._warn_cache if norm in k]:
+                self._warn_cache.pop(wk, None)
 
     def export_state(self) -> dict[str, Any]:
         """Serialize secret-free frozen prefs and bounded recovery history for restart persistence."""
@@ -734,8 +799,10 @@ class MeshSelfHealCoordinator:
             else:
                 for bg_ip in [k for k, ts in self._bad_gateways.items() if (now - ts) >= GATEWAY_BAD_TTL_S]:
                     self._bad_gateways.pop(bg_ip, None)
-            for cd_mac in [k for k, ts in self._cooldown_by_mac.items() if (now - ts) >= HEAL_MAC_COOLDOWN_S]:
+            max_cd = _MAC_COOLDOWN_SCHEDULE_S[-1]
+            for cd_mac in [k for k, ts in self._cooldown_by_mac.items() if (now - ts) >= max_cd]:
                 self._cooldown_by_mac.pop(cd_mac, None)
+                self._cooldown_step_by_mac.pop(cd_mac, None)
             eligible_gws = [
                 gw
                 for gw in normalize_gateway_list(gateways)
@@ -770,7 +837,7 @@ class MeshSelfHealCoordinator:
                 if not hits:
                     continue
                 cur_now = time.monotonic()
-                if not force and (cur_now - self._cooldown_by_mac.get(mac, -99999.0)) < HEAL_MAC_COOLDOWN_S:
+                if not self.can_attempt_mac(mac, kind="gw", force=force, now=cur_now):
                     continue
                 chosen: GatewayScanHit | None = None
                 for cand in hits[:2]:
@@ -789,11 +856,26 @@ class MeshSelfHealCoordinator:
                         _LOGGER.debug("miIO bind to %s via %s failed: %s", mac, cand.gw_ip, exc)
                         continue
                     if isinstance(bind_reply, Mapping) and not bind_reply.get("error"):
+                        res_obj = bind_reply.get("result")
+                        unknown_raw = res_obj.get("unknown_dev") if isinstance(res_obj, Mapping) else None
+                        unknown_set = (
+                            {str(x).strip() for x in unknown_raw if str(x).strip()}
+                            if isinstance(unknown_raw, (list, tuple, set))
+                            else set()
+                        )
+                        if cand.scan_did in unknown_set:
+                            _LOGGER.debug(
+                                "Gateway %s returned unknown_dev for %s (%s); skipping",
+                                cand.gw_ip,
+                                cand.scan_did,
+                                mac,
+                            )
+                            continue
                         chosen = cand
                         break
+                self.record_mac_attempt(mac, kind="gw")
                 if chosen is None:
                     continue
-                self._cooldown_by_mac[mac] = time.monotonic()
                 dev_obj = norm_known.get(mac)
                 dev_did = str(getattr(dev_obj, "did", "") or (dev_obj.get("did") if isinstance(dev_obj, Mapping) else "") or "")
                 bound.append(
@@ -814,6 +896,23 @@ class MeshSelfHealCoordinator:
                 "matched_macs": sorted(hits_by_mac.keys()),
                 "bound": bound,
             }
+
+
+def maybe_update_restore_prefs(dev: Any, self_healer: MeshSelfHealCoordinator) -> bool:
+    """Update *dev.restore_prefs* from live *last_values* when the device is healthy and not pending restore."""
+    if dev is None or dev.factory_reset_pending or dev.is_group or self_healer.has_pending_restore(dev.did):
+        return False
+    merged = update_device_restore_prefs(
+        dev.spec,
+        dev.last_values,
+        model=dev.model,
+        prev_prefs=dev.restore_prefs,
+        frozen=False,
+    )
+    if merged == dev.restore_prefs:
+        return False
+    dev.restore_prefs = merged
+    return True
 
 
 async def _default_async_rpc(
@@ -843,6 +942,7 @@ __all__ = [
     "is_unsupported_miio_error",
     "is_valid_gateway_ip",
     "is_valid_miio_token",
+    "maybe_update_restore_prefs",
     "merge_gateway_lists",
     "normalize_gateway_list",
     "redact_gateway_list",

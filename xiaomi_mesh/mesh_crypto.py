@@ -17,6 +17,7 @@ import math
 import os
 import re
 import struct
+import threading
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
@@ -250,6 +251,26 @@ def mesh_values_match(
     return reported == target
 
 
+_ECB_TLS = threading.local()
+
+
+def _ecb_encryptor(key: bytes):
+    """Return a cached thread-local AES-ECB encryptor for *key* (max 64 keys per thread)."""
+    cache: dict[bytes, Any] | None = getattr(_ECB_TLS, "cache", None)
+    if cache is None:
+        cache = {}
+        _ECB_TLS.cache = cache
+    enc = cache.get(key)
+    if enc is None:
+        if len(cache) >= 64:
+            old_enc = cache.pop(next(iter(cache)))
+            with contextlib.suppress(Exception):
+                old_enc.finalize()
+        enc = _ecb_cipher(key).encryptor()
+        cache[key] = enc
+    return enc
+
+
 @functools.lru_cache(maxsize=64)
 def _ecb_cipher(key: bytes):
     mod = _CRYPTO_CACHE or _crypto()
@@ -351,10 +372,11 @@ def match_proxy_service_data(
         and known_addresses
         and (id_enc is not None or id_ecb is not None or len(identity_key) == 16)
     ):
-        adv_hash = service_data[1:9]
+        mv = memoryview(service_data)
+        adv_hash = mv[1:9]
         blk = scratch_in if scratch_in is not None else bytearray(16)
         blk[:6] = b"\x00\x00\x00\x00\x00\x00"
-        blk[6:14] = service_data[9:17]
+        blk[6:14] = mv[9:17]
         out = scratch_out if scratch_out is not None else bytearray(32)
         out_tail = memoryview(out)[8:16]
         if id_enc is not None:
@@ -364,7 +386,7 @@ def match_proxy_service_data(
                 if out_tail == adv_hash:
                     return True, addr
             return False, None
-        enc = (id_ecb if id_ecb is not None else _ecb_cipher(identity_key)).encryptor()
+        enc = id_ecb.encryptor() if id_ecb is not None else _ecb_encryptor(identity_key)
         try:
             for addr in known_addresses:
                 _ST_U16_BE.pack_into(blk, 14, addr & 0xFFFF)
@@ -372,7 +394,8 @@ def match_proxy_service_data(
                 if out_tail == adv_hash:
                     return True, addr
         finally:
-            enc.finalize()
+            if id_ecb is not None:
+                enc.finalize()
     return False, None
 
 
@@ -412,7 +435,7 @@ def sar_encode(msg_type: int, payload: bytes, mtu: int = 23) -> list[bytes]:
     body_max = max_chunk - 1
     mtype = msg_type & 0x3F
     if len(payload) <= body_max:
-        return [bytes([(0b00 << 6) | mtype]) + payload]
+        return [bytes(((0b00 << 6) | mtype,)) + payload]
     chunks: list[bytes] = []
     pos = 0
     total = len(payload)
@@ -424,7 +447,7 @@ def sar_encode(msg_type: int, payload: bytes, mtu: int = 23) -> list[bytes]:
             sar = 0b11
         else:
             sar = 0b10
-        chunks.append(bytes([(sar << 6) | mtype]) + payload[pos:end])
+        chunks.append(bytes(((sar << 6) | mtype,)) + payload[pos:end])
         pos = end
     return chunks
 
@@ -482,7 +505,7 @@ class ProxySarAssembler:
 
 
 def _pack_u24(val: int) -> bytes:
-    return bytes([(val >> 16) & 0xFF, (val >> 8) & 0xFF, val & 0xFF])
+    return bytes(((val >> 16) & 0xFF, (val >> 8) & 0xFF, val & 0xFF))
 
 
 def _unpack_u24(raw: bytes | memoryview) -> int:
@@ -546,12 +569,14 @@ def encrypt_network_pdu(
         in_buf[9 : 9 + len(enc_payload)] = enc_payload
     if priv_enc is not None:
         priv_enc.update_into(in_buf, out_buf)
-    else:
-        ecb = (priv_ecb if priv_ecb is not None else _ecb_cipher(priv_key)).encryptor()
+    elif priv_ecb is not None:
+        ecb = priv_ecb.encryptor()
         try:
             ecb.update_into(in_buf, out_buf)
         finally:
             ecb.finalize()
+    else:
+        _ecb_encryptor(priv_key).update_into(in_buf, out_buf)
     p_hi, p_lo = _ST_IH_BE.unpack_from(out_buf, 0)
     hdr_hi = ((ctl_ttl << 24) | seq24) ^ p_hi
     obf_src = src16 ^ p_lo
@@ -610,12 +635,14 @@ def decrypt_network_pdu(
     in_buf[9:16] = memoryview(pdu)[7:14]
     if priv_enc is not None:
         priv_enc.update_into(in_buf, out_buf)
-    else:
-        ecb = (priv_ecb if priv_ecb is not None else _ecb_cipher(priv_key)).encryptor()
+    elif priv_ecb is not None:
+        ecb = priv_ecb.encryptor()
         try:
             ecb.update_into(in_buf, out_buf)
         finally:
             ecb.finalize()
+    else:
+        _ecb_encryptor(priv_key).update_into(in_buf, out_buf)
     obf_hi, obf_src = _ST_IH_BE.unpack_from(pdu, 1)
     p_hi, p_lo = _ST_IH_BE.unpack_from(out_buf, 0)
     hdr_hi = obf_hi ^ p_hi
@@ -785,6 +812,7 @@ class MeshDevice:
     restore_prefs: dict[str, Any] = field(default_factory=dict)
     factory_reset_pending: bool = False
     factory_reset_at: float = 0.0
+    member_dids: tuple[str, ...] = ()
     spec: Any = field(default=None, repr=False, compare=False)
 
     @property
@@ -1045,7 +1073,7 @@ def encode_hsl_set(lightness: int, hue: int, saturation: int, tid: int, *, ack: 
 
 
 def encode_miot_get_property(siid: int, piid: int) -> bytes:
-    return OP_MIOT_GET + bytes([siid & 0xFF, piid & 0xFF])
+    return OP_MIOT_GET + bytes((siid & 0xFF, piid & 0xFF))
 
 
 def encode_miot_set_property(
@@ -1061,9 +1089,9 @@ def encode_miot_set_property(
     op = OP_MIOT_SET if ack else OP_MIOT_SET_UNACK
     val4 = value.ljust(4, b"\x00") if len(value) < 4 else value
     if tid is None and len(val4) == 4:
-        return op + bytes([siid & 0xFF, piid & 0xFF]) + val4
+        return op + bytes((siid & 0xFF, piid & 0xFF)) + val4
     t = 0 if tid is None else (tid & 0xFF)
-    return op + bytes([siid & 0xFF, piid & 0xFF]) + val4 + bytes([t, miot_type & 0x03])
+    return op + bytes((siid & 0xFF, piid & 0xFF)) + val4 + bytes((t, miot_type & 0x03))
 
 
 def encode_property_get(rule: MeshSpecRule | None, siid: int, piid: int) -> bytes:
@@ -1098,7 +1126,7 @@ def encode_property_set(
     try:
         if notify == "8204":
             op = OP_GEN_ONOFF_SET if ack else OP_GEN_ONOFF_SET_UNACK
-            return op + bytes([1 if _parse_bool(value) else 0, t])
+            return op + bytes((1 if _parse_bool(value) else 0, t))
         if notify == "8208":
             op = OP_GEN_LEVEL_SET if ack else OP_GEN_LEVEL_SET_UNACK
             lvl = max(-32768, min(32767, int(value)))  # type: ignore[arg-type]
@@ -1131,12 +1159,12 @@ def pack_two_key_indexes(first: int, second: int) -> bytes:
     """Pack two 12-bit SIG Mesh key indexes into 3 octets (Section 4.3.1.1)."""
     a = first & 0x0FFF
     b = second & 0x0FFF
-    return bytes([a & 0xFF, ((a >> 8) & 0x0F) | ((b & 0x0F) << 4), (b >> 4) & 0xFF])
+    return bytes((a & 0xFF, ((a >> 8) & 0x0F) | ((b & 0x0F) << 4), (b >> 4) & 0xFF))
 
 
 def encode_config_composition_data_get(page: int = 0) -> bytes:
     """Encode `Config Composition Data Get` (`0x8008`, page 0)."""
-    return OP_CFG_COMPOSITION_DATA_GET + bytes([page & 0xFF])
+    return OP_CFG_COMPOSITION_DATA_GET + bytes((page & 0xFF,))
 
 
 def encode_config_appkey_add(app_key: bytes, *, net_key_idx: int = 0, app_key_idx: int = 0) -> bytes:
@@ -1210,55 +1238,61 @@ def decode_access_message(src: int, dst: int, access: bytes) -> dict | None:
     if not access:
         return None
     b0 = access[0]
-    if (b0 & 0xC0) == 0xC0 and len(access) >= 3:
-        op3 = access[:3]
-        params = access[3:]
-        if op3[1:3] == XIAOMI_COMPANY_LE:
-            if op3 in (OP_MIOT_STATUS, OP_MIOT_INDICATION) and len(params) >= 2:
-                is_typed8 = len(params) == 8 and params[7] in (MIOT_TYPE_NUMBER, MIOT_TYPE_BOOL, MIOT_TYPE_FLOAT)
-                out_msg: dict[str, object] = {
-                    "kind": "miot_status",
-                    "notify": "C5",
-                    "src": src,
-                    "dst": dst,
-                    "siid": params[0],
-                    "piid": params[1],
-                    "_raw_data": params[2:6] if is_typed8 else params[2:],
-                }
-                if is_typed8:
-                    out_msg["tid"] = params[6]
-                    out_msg["miot_type"] = params[7]
-                if op3 == OP_MIOT_INDICATION:
-                    out_msg["indication"] = True
-                    out_msg["_raw_params"] = params[:8]
-                return out_msg
-            if op3 in (OP_MIOT_EVENT, OP_MIOT_EVENT_IND) and len(params) >= 2:
-                return {
-                    "kind": "miot_event",
-                    "notify": f"{op3[0]:02X}",
-                    "src": src,
-                    "dst": dst,
-                    "siid": params[0],
-                    "eiid": params[1],
-                    "data_hex": params[2:].hex(),
-                }
-            if op3 == OP_MIOT_ACTION_ACK and len(params) >= 2:
-                return {
-                    "kind": "miot_action_ack",
-                    "notify": "C6",
-                    "src": src,
-                    "dst": dst,
-                    "siid": params[0],
-                    "aiid": params[1],
-                    "data_hex": params[2:].hex(),
-                }
-            return {
-                "kind": "miot_vendor",
+    if (b0 & 0xC0) == 0xC0 and len(access) >= 3 and access[1] == 0x8F and access[2] == 0x03:
+        params = memoryview(access)[3:]
+        if b0 in (OP_MIOT_STATUS[0], OP_MIOT_INDICATION[0]) and len(params) >= 2:
+            is_typed8 = len(params) == 8 and params[7] in (MIOT_TYPE_NUMBER, MIOT_TYPE_BOOL, MIOT_TYPE_FLOAT)
+            out_msg: dict[str, object] = {
+                "kind": "miot_status",
+                "notify": "C5",
                 "src": src,
                 "dst": dst,
-                "opcode": op3.hex(),
-                "data_hex": params.hex(),
+                "siid": params[0],
+                "piid": params[1],
+                "_raw_data": bytes(params[2:6] if is_typed8 else params[2:]),
             }
+            if is_typed8:
+                out_msg["tid"] = params[6]
+                out_msg["miot_type"] = params[7]
+            if b0 == OP_MIOT_INDICATION[0]:
+                out_msg["indication"] = True
+                out_msg["_raw_params"] = bytes(params[:8])
+            return out_msg
+        if b0 in (OP_MIOT_EVENT[0], OP_MIOT_EVENT_IND[0]) and len(params) >= 2:
+            return {
+                "kind": "miot_event",
+                "notify": f"{b0:02X}",
+                "src": src,
+                "dst": dst,
+                "siid": params[0],
+                "eiid": params[1],
+                "data_hex": bytes(params[2:]).hex(),
+            }
+        if b0 == OP_MIOT_ACTION_ACK[0] and len(params) >= 2:
+            return {
+                "kind": "miot_action_ack",
+                "notify": "C6",
+                "src": src,
+                "dst": dst,
+                "siid": params[0],
+                "aiid": params[1],
+                "data_hex": bytes(params[2:]).hex(),
+            }
+        return {
+            "kind": "miot_vendor",
+            "src": src,
+            "dst": dst,
+            "opcode": access[:3].hex(),
+            "data_hex": bytes(params).hex(),
+        }
+    if (b0 & 0xC0) == 0xC0 and len(access) >= 3:
+        return {
+            "kind": "vendor_3b",
+            "src": src,
+            "dst": dst,
+            "opcode": access[:3].hex(),
+            "data_hex": access[3:].hex(),
+        }
     if (b0 & 0xC0) == 0x80 and len(access) >= 2:
         op2 = access[:2]
         params = access[2:]
@@ -1312,16 +1346,20 @@ def decode_access_message(src: int, dst: int, access: bytes) -> dict | None:
                 "present_level": _ST_I16_LE.unpack_from(params, 0)[0],
             }
         if op2 == OP_LIGHTNESS_STATUS and len(params) >= 2:
-            return {
+            out_light: dict[str, object] = {
                 "kind": "lightness_status",
                 "notify": "824E",
                 "src": src,
                 "dst": dst,
                 "present_lightness": _ST_U16_LE.unpack_from(params, 0)[0],
             }
+            if len(params) >= 5:
+                out_light["target_lightness"] = _ST_U16_LE.unpack_from(params, 2)[0]
+                out_light["remaining_time"] = params[4]
+            return out_light
         if op2 == OP_CTL_STATUS and len(params) >= 4:
             lightness, temp = _ST_2H_LE.unpack_from(params, 0)
-            return {
+            out_ctl: dict[str, object] = {
                 "kind": "ctl_status",
                 "notify": "8260",
                 "src": src,
@@ -1329,14 +1367,27 @@ def decode_access_message(src: int, dst: int, access: bytes) -> dict | None:
                 "present_lightness": lightness,
                 "present_temperature": temp,
             }
+            if len(params) >= 9:
+                t_lightness, t_temp = _ST_2H_LE.unpack_from(params, 4)
+                out_ctl["target_lightness"] = t_lightness
+                out_ctl["target_temperature"] = t_temp
+                out_ctl["remaining_time"] = params[8]
+            return out_ctl
         if op2 == OP_CTL_TEMP_STATUS and len(params) >= 2:
-            return {
+            out_temp: dict[str, object] = {
                 "kind": "ctl_temp_status",
                 "notify": "8266",
                 "src": src,
                 "dst": dst,
                 "present_temperature": _ST_U16_LE.unpack_from(params, 0)[0],
             }
+            if len(params) >= 4:
+                out_temp["delta_uv"] = _ST_I16_LE.unpack_from(params, 2)[0]
+            if len(params) >= 9:
+                out_temp["target_temperature"] = _ST_U16_LE.unpack_from(params, 4)[0]
+                out_temp["target_delta_uv"] = _ST_I16_LE.unpack_from(params, 6)[0]
+                out_temp["remaining_time"] = params[8]
+            return out_temp
         if op2 == OP_LIGHT_HSL_STATUS and len(params) >= 6:
             lightness, hue, sat = _ST_3H_LE.unpack_from(params, 0)
             rgb24 = hsl16_to_rgb24(hue, sat, lightness if 0 < lightness < 65535 else 32768)
@@ -1597,6 +1648,7 @@ class MeshEngine:
         "_last_beacon22",
         "_last_iv_probe_ts",
         "_net_dedup",
+        "_node_id_miss_cache",
         "_node_id_probe_ts",
         "_pending_rebinds",
         "_pending_seg_acks",
@@ -1604,12 +1656,15 @@ class MeshEngine:
         "_priv_in",
         "_priv_out",
         "_raw_adv_dedup",
+        "_registered_seen_ts",
         "_registered_spans",
         "_replay",
         "_sar",
         "_segs",
         "_tid",
         "_tx_segs",
+        "_unprov_seen_ts",
+        "last_adv_dedup_hit",
         "addr_to_dev",
         "aid",
         "app_key",
@@ -1687,6 +1742,7 @@ class MeshEngine:
         self._last_beacon22: bytes = b""
         self.tx_pdus: int = 0
         self.last_error: str = ""
+        self.last_adv_dedup_hit: tuple[int, int] | None = None
         self._sar = ProxySarAssembler()
         self._segs: collections.OrderedDict[tuple[int, int], _SegBuffer] = collections.OrderedDict()
         self._tx_segs: collections.OrderedDict[tuple[int, int], _TxSegSession] = collections.OrderedDict()
@@ -1694,7 +1750,10 @@ class MeshEngine:
         self._pending_seg_acks: collections.deque[bytes] = collections.deque(maxlen=64)
         self._net_dedup: collections.OrderedDict[tuple[int, int, int, bytes], None] = collections.OrderedDict()
         self._node_id_probe_ts: collections.OrderedDict[str, float] = collections.OrderedDict()
-        self._raw_adv_dedup: collections.OrderedDict[bytes, None] = collections.OrderedDict()
+        self._node_id_miss_cache: collections.OrderedDict[bytes, None] = collections.OrderedDict()
+        self._raw_adv_dedup: collections.OrderedDict[bytes, tuple[int, int]] = collections.OrderedDict()
+        self._registered_seen_ts: collections.OrderedDict[str, float] = collections.OrderedDict()
+        self._unprov_seen_ts: collections.OrderedDict[str, float] = collections.OrderedDict()
         self._replay: collections.OrderedDict[int, tuple[int, int]] = collections.OrderedDict()  # src -> (iv_index, max_seq_auth)
         self._registered_spans: dict[str, tuple[int, int, str]] = {}  # did -> (pri_address, ele_num, mac)
         self.topology_version: int = 0
@@ -1761,6 +1820,12 @@ class MeshEngine:
         self.identity_key = derive_identity_key(nk)
         self.beacon_key = derive_beacon_key(nk)
         self.aid = k4(ak)
+        if self._priv_enc is not None:
+            with contextlib.suppress(Exception):
+                self._priv_enc.finalize()
+        if self._id_enc is not None:
+            with contextlib.suppress(Exception):
+                self._id_enc.finalize()
         self._priv_enc = _ecb_cipher(priv_k).encryptor()
         self._id_enc = _ecb_cipher(self.identity_key).encryptor()
         self._enc_ccm4 = _aesccm_cipher(enc_k, 4)
@@ -1788,7 +1853,9 @@ class MeshEngine:
             self.seq = new_seq
         self._replay.clear()
         self._net_dedup.clear()
+        self._node_id_miss_cache.clear()
         self._raw_adv_dedup.clear()
+        self.last_adv_dedup_hit = None
         self._segs.clear()
         self._tx_segs.clear()
         self._pending_rebinds.clear()
@@ -2000,6 +2067,7 @@ class MeshEngine:
             elif preserved_dev_key:
                 self.dev_keys_by_addr[dev.pri_address] = preserved_dev_key
         self._registered_spans[dev.did] = (dev.pri_address, eff_ele, dev.mac)
+        self._node_id_miss_cache.clear()
         self.topology_version += 1
         if dev.saved and 1 <= dev.pri_address <= 0x7FFF:
             for off in range(eff_ele):
@@ -2070,6 +2138,40 @@ class MeshEngine:
             return True
         return False
 
+    def note_registered_seen(self, mac: str, *, now: float | None = None) -> None:
+        norm = normalize_mac(mac)
+        if not norm:
+            return
+        ts = time.monotonic() if now is None else float(now)
+        self._registered_seen_ts[norm] = ts
+        self._registered_seen_ts.move_to_end(norm)
+        while len(self._registered_seen_ts) > 512:
+            self._registered_seen_ts.popitem(last=False)
+
+    def note_unprovisioned_seen(self, mac: str, *, now: float | None = None) -> None:
+        norm = normalize_mac(mac)
+        if not norm:
+            return
+        ts = time.monotonic() if now is None else float(now)
+        self._unprov_seen_ts[norm] = ts
+        self._unprov_seen_ts.move_to_end(norm)
+        while len(self._unprov_seen_ts) > 512:
+            self._unprov_seen_ts.popitem(last=False)
+
+    def has_fresh_registered(self, mac: str, *, max_age_s: float = 120.0, now: float | None = None) -> bool:
+        """Return True if *mac* emitted a registered `0xFE95`/`0x1828` beacon more recently than unprov."""
+        norm = normalize_mac(mac)
+        if not norm:
+            return False
+        reg_ts = self._registered_seen_ts.get(norm)
+        if reg_ts is None:
+            return False
+        cur = time.monotonic() if now is None else float(now)
+        if (cur - reg_ts) > max_age_s:
+            return False
+        unprov_ts = self._unprov_seen_ts.get(norm)
+        return unprov_ts is None or reg_ts >= unprov_ts
+
     def match_proxy_adv(
         self,
         service_data: bytes,
@@ -2082,28 +2184,44 @@ class MeshEngine:
         id_type = service_data[0]
         if id_type == 0x00:
             return (len(service_data) >= 9 and service_data[1:9] == self.network_id), None
-        if id_type == 0x01:
-            if self.addr_to_dev:
+        if id_type == 0x01 and len(service_data) >= 17:
+            norm_adv = normalize_mac(adv_mac) if adv_mac else ""
+            mac_dev = self.devices_by_mac.get(norm_adv) if norm_adv else None
+            probe_needed = bool(
+                mac_dev is not None
+                and mac_dev.saved
+                and not mac_dev.is_group
+                and (mac_dev.factory_reset_pending or mac_dev.pri_address == 0)
+            )
+            nid_key = bytes(service_data[1:17])
+            if not probe_needed and nid_key in self._node_id_miss_cache:
+                self._node_id_miss_cache.move_to_end(nid_key)
+                return False, None
+
+            # Check advertiser's own primary unicast address first (O(1) single AES block).
+            pri_addrs: list[int] = []
+            seen_addrs: set[int] = set()
+            if mac_dev is not None and 1 <= mac_dev.pri_address <= 0x7FFF:
+                pri_addrs.append(mac_dev.pri_address)
+                seen_addrs.add(mac_dev.pri_address)
+            for d in self.devices_by_did.values():
+                pa = d.pri_address
+                if 1 <= pa <= 0x7FFF and pa not in seen_addrs:
+                    seen_addrs.add(pa)
+                    pri_addrs.append(pa)
+            if pri_addrs:
                 matched, found_addr = match_proxy_service_data(
                     service_data,
                     self.network_id,
                     identity_key=self.identity_key,
-                    known_addresses=self.addr_to_dev.keys(),
+                    known_addresses=pri_addrs,
                     id_enc=self._id_enc,
                     scratch_in=self._id_in,
                     scratch_out=self._id_out,
                 )
                 if matched:
                     return True, found_addr
-            norm_adv = normalize_mac(adv_mac) if adv_mac else ""
-            mac_dev = self.devices_by_mac.get(norm_adv) if norm_adv else None
-            if (
-                mac_dev is not None
-                and mac_dev.saved
-                and not mac_dev.is_group
-                and (mac_dev.factory_reset_pending or mac_dev.pri_address == 0)
-                and len(service_data) >= 17
-            ):
+            if probe_needed and mac_dev is not None:
                 now = time.monotonic()
                 last_probe = self._node_id_probe_ts.get(norm_adv)
                 if last_probe is not None and (now - last_probe) < 3.0:
@@ -2113,7 +2231,7 @@ class MeshEngine:
                 while len(self._node_id_probe_ts) > 128:
                     self._node_id_probe_ts.popitem(last=False)
                 # Probe bounded typical range [2..0x0202) plus known-address neighborhood (<=1024 ops).
-                known_max = max(self.addr_to_dev.keys(), default=0x0020)
+                known_max = max(seen_addrs, default=0x0020)
                 probe_addrs: list[int] = list(range(2, 0x0202))
                 if known_max >= 0x0180:
                     lo = max(0x0202, known_max - 128)
@@ -2132,13 +2250,18 @@ class MeshEngine:
                 if matched and found_addr is not None:
                     self.rebind_device_unicast_in_place(mac_dev, found_addr)
                     return True, found_addr
+            else:
+                self._node_id_miss_cache[nid_key] = None
+                self._node_id_miss_cache.move_to_end(nid_key)
+                while len(self._node_id_miss_cache) > 256:
+                    self._node_id_miss_cache.popitem(last=False)
         return False, None
 
     def _build_proxy_set_filter_net_pdu(self, filter_type: int = PROXY_FILTER_BLACKLIST) -> bytes:
         """Build an encrypted Proxy Configuration Set Filter Type PDU using Proxy Nonce (`0x03`)."""
         if not self.keys_ready:
             return b""
-        cfg_pdu = bytes([PROXY_CFG_SET_FILTER_TYPE, filter_type & 0xFF])
+        cfg_pdu = bytes((PROXY_CFG_SET_FILTER_TYPE, filter_type & 0xFF))
         net_pdu = encrypt_network_pdu(
             nid=self.nid,
             enc_key=self.enc_key,
@@ -2164,7 +2287,7 @@ class MeshEngine:
         net_pdu = self._build_proxy_set_filter_net_pdu(filter_type)
         if not net_pdu:
             return b""
-        return bytes([(0b00 << 6) | PROXY_MSG_CONFIG]) + net_pdu
+        return bytes(((0b00 << 6) | PROXY_MSG_CONFIG,)) + net_pdu
 
     def build_proxy_set_filter_blacklist(self, mtu: int = 23) -> list[bytes]:
         """Build GATT Proxy Config PDU setting filter to Blacklist (receive all traffic)."""
@@ -2206,6 +2329,15 @@ class MeshEngine:
         )
         self.tx_pdus += 1
         return net_pdu
+
+    def has_pending_segment_acks(self) -> bool:
+        """O(1) check whether any inbound segment ACK or partial-ACK timer is ready."""
+        if self._pending_seg_acks:
+            return True
+        if self._segs:
+            now = time.monotonic()
+            return any((now - b.created_at) >= _SEG_PARTIAL_ACK_AFTER_S for b in self._segs.values())
+        return False
 
     def pop_pending_segment_acks(self) -> list[bytes]:
         """Drain queued inbound Segment Acks and any selective TX segment retransmits."""
@@ -2747,6 +2879,9 @@ class MeshEngine:
                 return []
         if source_bearer == "adv_0x2a":
             self.rx_adv_decrypted += 1
+            self._raw_adv_dedup[payload] = (dec.src, dec.ttl)
+            if len(self._raw_adv_dedup) > _MAX_RAW_ADV_DEDUP:
+                self._raw_adv_dedup.popitem(last=False)
         if not dec.transport_pdu or dec.src == self.unicast_address:
             return []
         if dec.ctl:
@@ -2899,6 +3034,7 @@ class MeshEngine:
 
     def ingest_adv_mesh_pdu(self, net_pdu: bytes) -> list[dict]:
         """Decrypt a passive `AD Type 0x2A` Mesh Message broadcast received via ESPHome proxy."""
+        self.last_adv_dedup_hit = None
         if not self.keys_ready or not net_pdu:
             return []
         self.rx_adv_pdus += 1
@@ -2907,12 +3043,11 @@ class MeshEngine:
             self.rx_adv_foreign_nid += 1
             return []
         raw_key = net_pdu if type(net_pdu) is bytes else bytes(net_pdu)
-        if raw_key in self._raw_adv_dedup:
+        hit = self._raw_adv_dedup.get(raw_key)
+        if hit is not None:
             self._raw_adv_dedup.move_to_end(raw_key)
+            self.last_adv_dedup_hit = hit
             return []
-        self._raw_adv_dedup[raw_key] = None
-        if len(self._raw_adv_dedup) > _MAX_RAW_ADV_DEDUP:
-            self._raw_adv_dedup.popitem(last=False)
         return self._process_network_pdu(raw_key, source_bearer="adv_0x2a")
 
     def ingest_adv_beacon(self, beacon: bytes) -> dict | None:
@@ -3297,7 +3432,7 @@ class MeshEngine:
                     elif len(raw) == 4:
                         if prev_learned is not None and prev_learned.fmt == "float" and raw == b"\x00\x00\x00\x00":
                             inferred_fmt = "float"
-                        elif piid == 1 and dev.category != "curtain" and raw[0] in (0, 1) and raw[1:] == b"\x00\x00\x00":
+                        elif piid == 1 and dev.category != "curtain" and raw[0] in (0, 1) and raw[1] == 0 and raw[2] == 0 and raw[3] == 0:
                             inferred_fmt = "bool"
                         elif _looks_like_ieee_float(raw):
                             inferred_fmt = "float"
@@ -3372,23 +3507,30 @@ class MeshEngine:
             if not dev.saved and dev.category == "switch":
                 dev.category = "light"
                 meta_changed = True
-            _apply_sig_prop("824E", 2, "uint8", "brightness", evt.get("present_lightness"), is_lightness=True)
+            has_target = (int(evt.get("remaining_time") or 0) & 0x3F) > 0 and "target_lightness" in evt
+            eff_l = evt["target_lightness"] if has_target else evt.get("present_lightness")
+            _apply_sig_prop("824E", 2, "uint8", "brightness", eff_l, is_lightness=True)
         elif kind == "ctl_temp_status":
             if not dev.saved and dev.category in ("switch", "light"):
                 dev.category = "cct_light"
                 meta_changed = True
-            _apply_sig_prop("8266", 3, "uint16", "color_temp", int(evt.get("present_temperature") or 0))
+            has_target = (int(evt.get("remaining_time") or 0) & 0x3F) > 0 and "target_temperature" in evt
+            eff_ct = int((evt["target_temperature"] if has_target else evt.get("present_temperature")) or 0)
+            _apply_sig_prop("8266", 3, "uint16", "color_temp", eff_ct)
         elif kind == "ctl_status":
             if not dev.saved and dev.category in ("switch", "light"):
                 dev.category = "cct_light"
                 meta_changed = True
-            _apply_sig_prop("824E", 2, "uint8", "brightness", evt.get("present_lightness"), is_lightness=True)
+            has_rem = (int(evt.get("remaining_time") or 0) & 0x3F) > 0
+            eff_l = evt["target_lightness"] if (has_rem and "target_lightness" in evt) else evt.get("present_lightness")
+            eff_ct = int((evt["target_temperature"] if (has_rem and "target_temperature" in evt) else evt.get("present_temperature")) or 0)
+            _apply_sig_prop("824E", 2, "uint8", "brightness", eff_l, is_lightness=True)
             _apply_sig_prop(
                 "8266",
                 3,
                 "uint16",
                 "color_temp",
-                int(evt.get("present_temperature") or 0),
+                eff_ct,
                 alt_notify="8260",
                 preserve_nonzero_index=True,
             )

@@ -69,8 +69,22 @@ def _run_coro_sync(loop: asyncio.AbstractEventLoop, coro: Any, timeout: float = 
         raise
 
 
+def _parse_int_field(raw: object, default: int) -> int:
+    if raw is None or isinstance(raw, bool):
+        return default
+    if isinstance(raw, int):
+        return raw
+    s = str(raw).strip()
+    if not s:
+        return default
+    try:
+        return int(s)
+    except ValueError as exc:
+        raise ValueError(f"invalid integer value: {raw!r}") from exc
+
+
 def _call_in_loop(loop: asyncio.AbstractEventLoop, fn: Callable[[], Any], timeout: float = 10.0) -> Any:
-    """Execute a synchronous callable on the asyncio event loop thread for lock-free thread safety."""
+    """Run a synchronous callable on the asyncio event loop thread when running (else inline)."""
     if not loop.is_running():
         return fn()
     fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
@@ -366,26 +380,8 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                     return
                 if path == "/api/deploy/xiaomi_mesh_adv.zip":
                     qs = parse_qs(urlparse(self.path).query)
-                    node_name = str((qs.get("node_name") or ["xiaomi-mesh-adv-proxy"])[0] or "xiaomi-mesh-adv-proxy")
-                    yaml_content = ""
-                    if _parse_bool((qs.get("include_yaml") or [""])[0], default=False):
-                        yaml_res = deploy_gen.generate_esphome_adv_yaml(
-                            board_profile=str((qs.get("board_profile") or ["esp32dev"])[0]),
-                            node_name=node_name,
-                            friendly_name=str((qs.get("friendly_name") or ["Xiaomi Mesh ADV Proxy"])[0]),
-                            mode=str((qs.get("mode") or ["full"])[0]),
-                            source_mode=str((qs.get("source_mode") or ["offline_local"])[0]),
-                            api_syntax=str((qs.get("api_syntax") or ["actions"])[0]),
-                            api_key=str((qs.get("api_key") or [""])[0]),
-                            tx_duration_ms=int((qs.get("tx_duration_ms") or ["120"])[0]),
-                            repeat_count=int((qs.get("repeat_count") or ["1"])[0]),
-                            active_scan=_parse_bool((qs.get("active_scan") or ["true"])[0], default=True),
-                        )
-                        yaml_content = str(yaml_res.get("yaml") or "")
-                    zip_bytes = deploy_gen.build_offline_component_zip(
-                        yaml_content=yaml_content,
-                        node_name=node_name,
-                    )
+                    params = {k: vals[0] for k, vals in qs.items() if vals}
+                    zip_bytes = self._build_adv_zip(params, allow_secrets=False)
                     self._send_bytes(
                         200,
                         "application/zip",
@@ -401,6 +397,32 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                 _LOGGER.debug("GET %s error: %s", path, exc)
                 self._send_json(500, {"error": str(exc)})
 
+        @staticmethod
+        def _build_adv_zip(params: dict[str, Any], *, allow_secrets: bool) -> bytes:
+            node_name = str(params.get("node_name") or "xiaomi-mesh-adv-proxy") or "xiaomi-mesh-adv-proxy"
+            yaml_content = ""
+            if _parse_bool(params.get("include_yaml"), default=allow_secrets):
+                yaml_res = deploy_gen.generate_esphome_adv_yaml(
+                    board_profile=str(params.get("board_profile") or "esp32dev"),
+                    node_name=node_name,
+                    friendly_name=str(params.get("friendly_name") or "Xiaomi Mesh ADV Proxy"),
+                    mode=str(params.get("mode") or "full"),
+                    source_mode=str(params.get("source_mode") or "local"),
+                    api_syntax=str(params.get("api_syntax") or "actions"),
+                    wifi_ssid=str(params.get("wifi_ssid") or ""),
+                    wifi_password=str(params.get("wifi_password") or "") if allow_secrets else "",
+                    api_key=str(params.get("api_key") or "") if allow_secrets else "",
+                    ota_password=str(params.get("ota_password") or "") if allow_secrets else "",
+                    tx_duration_ms=_parse_int_field(params.get("tx_duration_ms"), 120),
+                    repeat_count=_parse_int_field(params.get("repeat_count"), 1),
+                    active_scan=_parse_bool(params.get("active_scan", True), default=True),
+                )
+                yaml_content = str(yaml_res.get("yaml") or "")
+            return deploy_gen.build_offline_component_zip(
+                yaml_content=yaml_content,
+                node_name=node_name,
+            )
+
         def do_POST(self) -> None:
             if not self._check_mutation_security():
                 return
@@ -411,7 +433,7 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                     def _upsert_proxy() -> dict:
                         return app.store.upsert_proxy(
                             str(body.get("host") or ""),
-                            int(body.get("port") or 6053),
+                            _parse_int_field(body.get("port"), 6053) or 6053,
                             noise_psk=str(body.get("noise_psk") or ""),
                             name=str(body.get("name") or ""),
                             enabled=bool(body.get("enabled", True)),
@@ -505,8 +527,8 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                         wifi_password=str(body.get("wifi_password") or ""),
                         api_key=str(body.get("api_key") or ""),
                         ota_password=str(body.get("ota_password") or ""),
-                        tx_duration_ms=int(body.get("tx_duration_ms", 120)),
-                        repeat_count=int(body.get("repeat_count", 1)),
+                        tx_duration_ms=_parse_int_field(body.get("tx_duration_ms"), 120),
+                        repeat_count=_parse_int_field(body.get("repeat_count"), 1),
                         active_scan=_parse_bool(body.get("active_scan", True), default=True),
                     )
                     self._send_json(200, res)
@@ -515,12 +537,23 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                     res = deploy_gen.generate_docker_proxy_compose(
                         proxy_name=str(body.get("proxy_name") or "N1-BLE-Proxy"),
                         adapter=str(body.get("adapter") or "hci0"),
-                        port=int(body.get("port", 6053)),
+                        port=_parse_int_field(body.get("port"), 6053),
                         psk=str(body.get("psk") or ""),
-                        tx_duration_ms=int(body.get("tx_duration_ms", 120)),
+                        tx_duration_ms=_parse_int_field(body.get("tx_duration_ms"), 120),
                         image=str(body.get("image") or "ghcr.io/elvin-li/esphome-xiaomi-mesh:ble"),
                     )
                     self._send_json(200, res)
+                    return
+                if path == "/api/deploy/xiaomi_mesh_adv.zip":
+                    zip_bytes = self._build_adv_zip(body, allow_secrets=True)
+                    self._send_bytes(
+                        200,
+                        "application/zip",
+                        zip_bytes,
+                        compress=False,
+                        extra_headers={"Content-Disposition": 'attachment; filename="xiaomi_mesh_adv.zip"'},
+                    )
+                    return
                     return
                 if path == "/api/devices/batch-save":
                     raw_mesh = body.get("mesh_dids")
@@ -552,19 +585,16 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                 if path == "/api/cloud/qr/start":
                     region = str(body.get("region") or "cn").strip().lower()
                     home_id = str(body.get("home_id") or "").strip()
-                    kwargs: dict[str, Any] = {}
-                    if home_id and "home_id" in inspect.signature(app.start_cloud_qr).parameters:
-                        kwargs["home_id"] = home_id
-                    res = _run_coro_sync(loop, app.start_cloud_qr(region, **kwargs), timeout=20.0)
+                    res = _run_coro_sync(
+                        loop,
+                        app.start_cloud_qr(region, home_id=home_id or None),
+                        timeout=20.0,
+                    )
                     self._send_json(200, {"ok": True, **res})
                     return
                 if path == "/api/cloud/qr/poll":
                     fid = str(body.get("flow_id") or "").strip()
-                    home_id = str(body.get("home_id") or "").strip()
-                    kwargs = {"poll_timeout": 2.5}
-                    if home_id and "home_id" in inspect.signature(app.poll_cloud_qr).parameters:
-                        kwargs["home_id"] = home_id
-                    res = _run_coro_sync(loop, app.poll_cloud_qr(fid, **kwargs), timeout=30.0)
+                    res = _run_coro_sync(loop, app.poll_cloud_qr(fid, poll_timeout=2.5), timeout=30.0)
                     self._send_json(200, {"ok": True, **res})
                     return
                 if path == "/api/mesh/keys":
@@ -574,7 +604,7 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                         ak = str(body.get("app_key") or "").strip() or str(cur.get("app_key") or "")
                         if not nk or not ak:
                             raise ValueError("net_key 和 app_key 均不能为空")
-                        iv = int(body.get("iv_index", cur.get("iv_index", 0)))
+                        iv = _parse_int_field(body.get("iv_index"), _parse_int_field(cur.get("iv_index"), 0))
                         uni_raw = body.get("unicast_address", cur.get("unicast_address", 1))
                         uni = parse_address(uni_raw)
                         app.store.import_bundle({"net_key": nk, "app_key": ak, "iv_index": iv, "unicast_address": uni})
@@ -646,14 +676,25 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                     return
                 if path == "/api/mesh/control":
                     did = str(body.get("did") or "").strip()
-                    siid = int(body.get("siid", 2))
-                    piid = int(body.get("piid", 1))
-                    val = body.get("value")
-                    dev_ctrl = app.mesh.devices_by_did.get(did)
-                    if dev_ctrl is not None and dev_ctrl.spec is not None and isinstance(val, (int, float)) and not isinstance(val, bool):
-                        sprop = dev_ctrl.spec.get_property(siid, piid)
-                        if sprop is not None and sprop.entity_kind == "number" and sprop.scale != 1.0:
-                            val = sprop.to_wire_value(float(val))
+                    siid = _parse_int_field(body.get("siid"), 2)
+                    piid = _parse_int_field(body.get("piid"), 1)
+                    raw_val = body.get("value")
+
+                    def _resolve_ctrl_val() -> object:
+                        val_out = raw_val
+                        dev_ctrl = app.mesh.devices_by_did.get(did)
+                        if (
+                            dev_ctrl is not None
+                            and dev_ctrl.spec is not None
+                            and isinstance(val_out, (int, float))
+                            and not isinstance(val_out, bool)
+                        ):
+                            sprop = dev_ctrl.spec.get_property(siid, piid)
+                            if sprop is not None and sprop.entity_kind == "number" and sprop.scale != 1.0:
+                                val_out = sprop.to_wire_value(float(val_out))
+                        return val_out
+
+                    val = _call_in_loop(loop, _resolve_ctrl_val)
                     res = _run_coro_sync(loop, app.send_mesh_property_detailed(did, siid, piid, val))
                     self._send_json(200, {"ok": True, **res})
                     return
@@ -666,14 +707,14 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                     if raw_gaddr is None or (isinstance(raw_gaddr, str) and not raw_gaddr.strip()):
                         raise ValueError("group_address is required (0xC000..0xFEFF)")
                     group_addr = parse_address(raw_gaddr)
-                    siid = int(body.get("siid", 2))
-                    piid = int(body.get("piid", 1))
+                    siid = _parse_int_field(body.get("siid"), 2)
+                    piid = _parse_int_field(body.get("piid"), 1)
                     val = body.get("value", True)
                     raw_props = body.get("props")
                     props: list[tuple[int, int, object]] | None = None
                     if isinstance(raw_props, list):
                         props = [
-                            (int(item[0]), int(item[1]), item[2])
+                            (_parse_int_field(item[0], 0), _parse_int_field(item[1], 0), item[2])
                             for item in raw_props
                             if isinstance(item, (list, tuple)) and len(item) >= 3
                         ]
@@ -692,8 +733,10 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                                 raise ValueError(f"invalid boolean value for on/onoff: {onoff_raw!r}")
                         else:
                             onoff = bool(onoff_raw)
-                    bri_pct = int(body["brightness_pct"]) if body.get("brightness_pct") is not None else None
-                    ct_k = int(body["color_temp_k"]) if body.get("color_temp_k") is not None else None
+                    raw_bri = body.get("brightness_pct")
+                    bri_pct = None if raw_bri is None or isinstance(raw_bri, bool) else _parse_int_field(raw_bri, 0)
+                    raw_ct = body.get("color_temp_k")
+                    ct_k = None if raw_ct is None or isinstance(raw_ct, bool) else _parse_int_field(raw_ct, 0)
                     raw_rgb = body.get("rgb_color")
                     rgb_color: tuple[int, int, int] | None = None
                     if raw_rgb is not None:
@@ -791,37 +834,7 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                     self._send_json(200, {"ok": True, "mac": rec["mac"], "room": rec.get("room", "")})
                     return
                 if path == "/api/mqtt":
-                    def _update_mqtt() -> None:
-                        new_mq = dict(app.store.config["mqtt"])
-                        new_mq["enabled"] = bool(body.get("enabled", new_mq.get("enabled", False)))
-                        if "host" in body:
-                            new_mq["host"] = str(body["host"] or "").strip()
-                        if "port" in body:
-                            port_val = int(body["port"] or 1883)
-                            if not (1 <= port_val <= 65535):
-                                raise ValueError("MQTT 端口必须在 1..65535 之间")
-                            new_mq["port"] = port_val
-                        if "tls" in body:
-                            new_mq["tls"] = bool(body["tls"])
-                        if "username" in body:
-                            new_mq["username"] = str(body["username"] or "").strip()
-                        if str(body.get("password") or ""):
-                            new_mq["password"] = str(body["password"])
-                        if "discovery_prefix" in body and str(body["discovery_prefix"]).strip():
-                            new_mq["discovery_prefix"] = str(body["discovery_prefix"]).strip()
-                        if "topic_prefix" in body and str(body["topic_prefix"]).strip():
-                            new_mq["topic_prefix"] = str(body["topic_prefix"]).strip()
-                        if new_mq["enabled"] and not new_mq.get("host"):
-                            raise ValueError("启用 MQTT 时必须填写 Broker 地址")
-                        app.store.config["mqtt"] = new_mq
-                        app.store.save()
-                        app.mqtt.update_config(new_mq)
-                        for dev in list(app.mesh.devices_by_did.values()):
-                            if dev.saved:
-                                app.mqtt.register_mesh_device(dev, force=True)
-                        app.bump_rev()
-
-                    _call_in_loop(loop, _update_mqtt)
+                    _call_in_loop(loop, lambda: app.update_mqtt_config(body))
                     self._send_json(200, {"ok": True})
                     return
                 self._send_json(404, {"error": "not found"})
@@ -839,7 +852,10 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                 if path == "/api/proxies":
                     _call_in_loop(
                         loop,
-                        lambda: app.store.remove_proxy(str(body.get("host") or ""), int(body.get("port") or 6053)),
+                        lambda: app.store.remove_proxy(
+                            str(body.get("host") or ""),
+                            _parse_int_field(body.get("port"), 6053) or 6053,
+                        ),
                     )
                     _run_coro_sync(loop, app.reload_proxies())
                     self._send_json(200, {"ok": True})

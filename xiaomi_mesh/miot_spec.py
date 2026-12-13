@@ -22,7 +22,7 @@ import tempfile
 import threading
 import time
 import zlib
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -532,7 +532,75 @@ def _user_agent() -> str:
                     return f"esphome-xiaomi-mesh/{ver}"
             except (OSError, ValueError):
                 pass
-    return "esphome-xiaomi-mesh/0.12.6"
+    return "esphome-xiaomi-mesh/0.12.7"
+
+
+_SLEEPY_KEYWORDS = (
+    "sensor",
+    "remote",
+    "button",
+    "knob",
+    "wireless",
+    "magnet",
+    "motion",
+    "occupancy",
+    "contact",
+    "water",
+    "leak",
+    "smoke",
+    "gas",
+    "lock",
+    "door",
+    "weather",
+    "temp",
+    "hum",
+)
+_MAINS_KEYWORDS = (
+    "light",
+    "lamp",
+    "bulb",
+    "ceil",
+    "panel",
+    "strip",
+    "wall",
+    "outlet",
+    "plug",
+    "socket",
+    "curtain",
+    "motor",
+    "relay",
+    "switch",
+)
+
+
+def is_sleepy_mesh_device(
+    model: str = "",
+    category: str = "",
+    urn: str = "",
+    prop_types: Iterable[str] = (),
+) -> bool:
+    """Return True for battery/sleepy Mesh devices that ignore unsolicited active RX GETs."""
+    cat = str(category or "").strip().lower()
+    if cat in ("sensor", "binary_sensor", "button", "event", "lock", "remote"):
+        return True
+    if cat in ("light", "dimmer", "cct_light", "rgb_light", "curtain", "climate", "plug"):
+        return False
+    m = str(model or "").strip().lower()
+    u = str(urn or "").strip().lower()
+    if ".remote." in m or ".sensor_" in m or ":remote:" in u:
+        return True
+    if ".wireless" in m or "_wireless" in m or "knob" in m:
+        return True
+    if any(k in m for k in _MAINS_KEYWORDS) or any(k in u for k in _MAINS_KEYWORDS):
+        return False
+    if any(k in m for k in _SLEEPY_KEYWORDS) or any(k in u for k in _SLEEPY_KEYWORDS):
+        return True
+    if prop_types:
+        pt_set = {str(p).strip().lower() for p in prop_types if p}
+        if "battery" in pt_set or "battery-level" in pt_set:
+            if not ({"on", "brightness", "color-temperature", "motor-control"} & pt_set):
+                return True
+    return False
 
 
 def clean_float(

@@ -24,9 +24,9 @@
 
 | 现象 | 排查方向 |
 | --- | --- |
-| 能看状态但点击控制没反应 | ① 无 `0x1828` 节点需部署 `xiaomi_mesh_adv` `0x2A` 发射器；② 与在用小米网关同占 `0x0001` 需切换 `0x7E88` 防重放地址；③ 核对 `NetworkID` 是否匹配当前家庭 |
+| 能看状态但点击控制没反应 | ① 无 `0x1828` 节点需部署 `xiaomi_mesh_adv` `0x2A` 发射器（或 Linux Raw HCI `:6053` 代理）；② 与在用小米网关同占 `0x0001` 需切换 `0x7E88` 防重放地址；③ 核对 `NetworkID` 是否匹配当前家庭 |
 | 两次扫码 `NetworkID` 不同 | 核对多家庭是否选对目标家庭、是否使用家庭创建者账号、是否误点「生成本地离线密钥」 |
-| 「当前 GATT 代理」显示 `adv_0x2a_ready` | 正常状态，表示当前正走 `0x2A` 广播直发通道，无需连接 `0x1828` GATT |
+| 「当前 GATT 代理」/ 状态徽章显示 `0x2A 广播直发就绪`（HACS 为 `adv_0x2a_ready`） | 正常状态，表示当前正走 `0x2A` 广播直发通道，无需连接 `0x1828` GATT |
 | `local_ble` 宿主机蓝牙不可用 | 在加载项配置或 Web UI 关闭 `local_ble`，改用 ESP32 `bluetooth_proxy` 接入即可 |
 
 完整教程与 12+ 排错问答见仓库文档：[安装手册](https://github.com/elvin-li/esphome-xiaomi-mesh/blob/main/docs/INSTALL.md) · [实战教程](https://github.com/elvin-li/esphome-xiaomi-mesh/blob/main/docs/TUTORIAL.md) · [FAQ](https://github.com/elvin-li/esphome-xiaomi-mesh/blob/main/docs/FAQ.md)。

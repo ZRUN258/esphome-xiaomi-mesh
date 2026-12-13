@@ -225,7 +225,6 @@ class XiaomiMeshLight(XiaomiMeshEntityMixin, RestoreEntity, LightEntity):
             self._active_color_mode = ColorMode.BRIGHTNESS
         else:
             self._active_color_mode = ColorMode.ONOFF
-        self._attr_color_mode = self._active_color_mode
 
         self._last_ct_raw: object = (
             dev.last_values.get((self._siid, self._lspec.color_temp_piid))
@@ -298,7 +297,6 @@ class XiaomiMeshLight(XiaomiMeshEntityMixin, RestoreEntity, LightEntity):
         elif cur_ct is not None and cur_ct != self._last_ct_raw:
             self._last_ct_raw = cur_ct
             self._active_color_mode = ColorMode.COLOR_TEMP
-        self._attr_color_mode = self._active_color_mode
 
     @property
     def color_mode(self) -> Any:
@@ -414,7 +412,6 @@ class XiaomiMeshLight(XiaomiMeshEntityMixin, RestoreEntity, LightEntity):
                     last_cm = last.attributes.get(ATTR_COLOR_MODE)
                     if last_cm in self._attr_supported_color_modes:
                         self._active_color_mode = last_cm
-                        self._attr_color_mode = last_cm
                     if need_on and on_piid is not None:
                         dev.last_values[(self._siid, on_piid)] = last.state == STATE_ON
                     if need_bri and bri_piid is not None:
@@ -472,7 +469,6 @@ class XiaomiMeshLight(XiaomiMeshEntityMixin, RestoreEntity, LightEntity):
                 raise HomeAssistantError(f"Failed to set RGB color on {self._label}: {reason}")
             self._last_rgb_raw = rgb_u32
             self._active_color_mode = ColorMode.RGB
-            self._attr_color_mode = ColorMode.RGB
             sent_attr = True
         if ATTR_COLOR_TEMP_KELVIN in kwargs and self._lspec.color_temp_piid is not None:
             raw_ct = self._kelvin_to_raw(float(kwargs[ATTR_COLOR_TEMP_KELVIN]))
@@ -483,7 +479,6 @@ class XiaomiMeshLight(XiaomiMeshEntityMixin, RestoreEntity, LightEntity):
                 raise HomeAssistantError(f"Failed to set color temp on {self._label}: {reason}")
             self._last_ct_raw = raw_ct
             self._active_color_mode = ColorMode.COLOR_TEMP
-            self._attr_color_mode = ColorMode.COLOR_TEMP
             sent_attr = True
         if ATTR_EFFECT in kwargs and self._lspec.mode_piid is not None and self._effect_to_val:
             eff_name = str(kwargs[ATTR_EFFECT])

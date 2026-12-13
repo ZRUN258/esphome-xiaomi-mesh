@@ -62,14 +62,14 @@
         "menu_options": {
           "cloud_qr_sync": "Sync Keys & Devices via Mi Home QR (Zero Gateway)",
           "learn_mesh_switch": "Auto-Learn Mesh Switch (Press Button)",
-          "add_mesh_device": "Add Mesh Device",
+          "add_mesh_device": "Add Mesh Device (or Group)",
           "edit_mesh_device": "Edit Mesh Device",
           "provision_sig_device": "Offline Provision Standard SIG Mesh Device (0x1827 PB-GATT)",
           "remove_mesh_device": "Remove Mesh Device",
           "manage_proxies": "ESPHome Proxies & Auto-Discovery",
           "generate_esphome_yaml": "Generate ESPHome Transmitter YAML (xiaomi_mesh_adv)",
           "add_mibeacon": "Add / Batch-Add Passive BLE & MiBeacon Sensors",
-          "remove_mibeacon": "Remove MiBeacon (0xFE95) Sensor",
+          "remove_mibeacon": "Remove Passive BLE / MiBeacon Sensor",
           "rotate_controller_address": "Rotate Controller Unicast Address (Anti-Replay)",
           "update_keys": "Update Mesh Keys / Import JSON Bundle"
         }
@@ -90,7 +90,7 @@
         }
       },
       "add_mesh_device": {
-        "title": "Add / Edit Mesh Device (MAC-First)",
+        "title": "Add Mesh Device (or Group)",
         "description": "Identify devices easily by Name + BLE MAC address (leave Primary Unicast Address blank if unknown, or pick an auto-discovered address below; press a physical switch or toggle it in Mi Home if none appear yet). For multi-gang switches, set Element Count to 2 or 3. To create a Mesh group entity, enter a group address (0xC000–0xFEFF) with no MAC.\n\nAuto-discovered devices on your network: {discovered}\nSuggested free address (advanced): {suggested_addr}",
         "data": {
           "pick_discovered": "Quick-Pick Auto-Discovered Device (leave — for manual entry)",
@@ -194,7 +194,7 @@
         }
       },
       "remove_mibeacon": {
-        "title": "Remove MiBeacon (0xFE95) Sensor",
+        "title": "Remove Passive BLE / MiBeacon Sensor",
         "data": {
           "mac": "Select Sensor to Remove"
         }

@@ -79,6 +79,8 @@ async def async_setup_entry(
 class XiaomiMeshEventEntity(XiaomiMeshEntityMixin, EventEntity):
     """Home Assistant `event` entity triggered on incoming MIoT `0xC8`/`0xCB` events."""
 
+    _unrecorded_attributes = frozenset({"received_at", "data_hex"})
+
     def __init__(
         self,
         coordinator: XiaomiMeshCoordinator,
@@ -151,6 +153,7 @@ class XiaomiMiBeaconButtonEventEntity(XiaomiMiBeaconEntityMixin, EventEntity):
 
     _attr_device_class = EventDeviceClass.BUTTON
     _attr_translation_key = "button"
+    _unrecorded_attributes = frozenset({"received_at"})
 
     def __init__(
         self,

@@ -90,12 +90,9 @@ MSG_BLE_CLEAR_CACHE_RESP = 88
 MSG_BLE_SCANNER_SET_MODE_REQ = 127
 
 BLE_REQ_CONNECT = 0
-BLE_REQ_PAIR = 2
-BLE_REQ_UNPAIR = 3
 BLE_REQ_CLEAR_CACHE = 6
 
 BLE_PROXY_FEATURE_PASSIVE_SCAN = 1 << 0
-BLE_PROXY_FEATURE_PAIRING = 1 << 3
 BLE_PROXY_FEATURE_CACHE_CLEARING = 1 << 4
 BLE_PROXY_FEATURE_RAW_ADVERTISEMENTS = 1 << 5
 DEFAULT_PROXY_FEATURE_FLAGS = (
@@ -108,7 +105,6 @@ DEFAULT_PROXY_FEATURE_FLAGS = (
 )
 
 SCANNER_STATE_RUNNING = 2
-SCANNER_MODE_PASSIVE = 0
 SCANNER_MODE_ACTIVE = 1
 
 SERVICE_ARG_TYPE_STRING = 3
@@ -124,6 +120,20 @@ _PDU_BATCH_SPLIT_RE = re.compile(r"[\s,;]+")
 _BT_BASE_SUFFIX = "-0000-1000-8000-00805f9b34fb"
 _MAC_PLAIN_RE = re.compile(r"^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")
 _HCI_INDEX_RE = re.compile(r"hci(\d+)$", re.IGNORECASE)
+_PRIORITY_SVC_UUID_PREFIXES = (
+    "0000fe95",
+    "0000fcd2",
+    "0000fdcd",
+    "0000181a",
+    "0000fd3d",
+    "00001828",
+    "00001827",
+)
+_ST_U16_LE = struct.Struct("<H")
+_ST_I8 = struct.Struct("<b")
+_ST_NOISE_HDR = struct.Struct(">HH")
+_ST_HCI_FILTER = struct.Struct("<IIIH2x")
+_ST_HCI_CMD_HDR = struct.Struct("<BHB")
 
 _GATT_PROP_BITS = {
     "broadcast": 0x01,
@@ -145,6 +155,7 @@ _SOL_HCI = 0
 _HCI_FILTER_OPT = 2
 _HCI_PKT_COMMAND = 0x01
 _HCI_PKT_EVENT = 0x04
+_EVT_CMD_COMPLETE = 0x0E
 _EVT_LE_META_EVENT = 0x3E
 _LE_SUBEVT_ADV_REPORT = 0x02
 _LE_SUBEVT_EXT_ADV_REPORT = 0x0D
@@ -152,14 +163,24 @@ _HCI_OGF_LE = 0x08
 _HCI_OCF_LE_SET_ADV_PARAM = 0x0006
 _HCI_OCF_LE_SET_ADV_DATA = 0x0008
 _HCI_OCF_LE_SET_ADV_ENABLE = 0x000A
+_HCI_OCF_LE_SET_EXT_ADV_PARAM = 0x0036
+_HCI_OCF_LE_SET_EXT_ADV_DATA = 0x0037
+_HCI_OCF_LE_SET_EXT_ADV_ENABLE = 0x0039
+_HCI_OCF_LE_REMOVE_ADV_SET = 0x003C
+_HCI_STATUS_COMMAND_DISALLOWED = 0x0C
+_DEFAULT_EXT_ADV_HANDLE = 5
+_DEFAULT_EXT_ADV_INTERVAL_UNITS = 0x000020  # 20 ms (32 * 0.625 ms)
 
 
 def _hci_opcode(ogf: int, ocf: int) -> int:
     return ((ogf & 0x3F) << 10) | (ocf & 0x03FF)
 
 
+_OP_LE_SET_ADV_PARAM = _hci_opcode(_HCI_OGF_LE, _HCI_OCF_LE_SET_ADV_PARAM)
+
+
 def _hci_cmd(ogf: int, ocf: int, params: bytes) -> bytes:
-    return struct.pack("<BHB", _HCI_PKT_COMMAND, _hci_opcode(ogf, ocf), len(params)) + params
+    return _ST_HCI_CMD_HDR.pack(_HCI_PKT_COMMAND, _hci_opcode(ogf, ocf), len(params)) + params
 
 
 @dataclass(slots=True)
@@ -310,28 +331,28 @@ def build_raw_ad_from_bleak(adv_data: object, *, include_empty: bool = False) ->
         out.extend(payload)
 
     sd = getattr(adv_data, "service_data", None)
-    if isinstance(sd, dict):
+    if isinstance(sd, dict) and sd:
         # Prioritize passive telemetry & SIG Mesh service UUIDs before auxiliary data
-        ordered = sorted(
-            sd.items(),
-            key=lambda kv: (
-                0
-                if str(kv[0]).lower().startswith(
-                    ("0000fe95", "0000fcd2", "0000fdcd", "0000181a", "0000fd3d", "00001828", "00001827")
-                )
-                else 1
-            ),
+        ordered = (
+            sorted(
+                sd.items(),
+                key=lambda kv: (0 if str(kv[0]).lower().startswith(_PRIORITY_SVC_UUID_PREFIXES) else 1),
+            )
+            if len(sd) > 1
+            else sd.items()
         )
         for u_str, data_raw in ordered:
-            data = bytes(data_raw or b"")
             u = str(u_str).strip().lower()
+            raw_bytes = data_raw if isinstance(data_raw, (bytes, bytearray)) else bytes(data_raw or b"")
             if len(u) == 4 or (len(u) == 36 and u.endswith(_BT_BASE_SUFFIX) and u.startswith("0000")):
+                if len(out) + 4 + len(raw_bytes) > _MAX_RAW_AD_BYTES:
+                    continue
                 u16 = int(u[:4], 16) if len(u) == 4 else int(u[4:8], 16)
-                _append_ltv(0x16, struct.pack("<H", u16) + data)
-            else:
+                _append_ltv(0x16, _ST_U16_LE.pack(u16) + raw_bytes)
+            elif len(out) + 18 + len(raw_bytes) <= _MAX_RAW_AD_BYTES:
                 with contextlib.suppress(ValueError):
                     u128_le = _uuid_mod.UUID(u).bytes[::-1]
-                    _append_ltv(0x21, u128_le + data)
+                    _append_ltv(0x21, u128_le + raw_bytes)
 
     su = getattr(adv_data, "service_uuids", None)
     if su:
@@ -346,17 +367,24 @@ def build_raw_ad_from_bleak(adv_data: object, *, include_empty: bool = False) ->
                 with contextlib.suppress(ValueError):
                     u128_list.append(_uuid_mod.UUID(u).bytes[::-1])
         if u16_list:
-            _append_ltv(0x03, b"".join(struct.pack("<H", x) for x in u16_list[:8]))
+            _append_ltv(0x03, b"".join(_ST_U16_LE.pack(x) for x in u16_list[:8]))
         if u128_list:
             _append_ltv(0x07, b"".join(u128_list[:2]))
 
     md = getattr(adv_data, "manufacturer_data", None)
-    if isinstance(md, dict):
+    if isinstance(md, dict) and md:
         # Prioritize SwitchBot (0x0969) before other manufacturer frames
-        md_ordered = sorted(md.items(), key=lambda kv: (0 if (int(kv[0]) & 0xFFFF) == 0x0969 else 1))
+        md_ordered = (
+            sorted(md.items(), key=lambda kv: (0 if (int(kv[0]) & 0xFFFF) == 0x0969 else 1))
+            if len(md) > 1
+            else md.items()
+        )
         for cid, mbytes in md_ordered:
+            raw_m = mbytes if isinstance(mbytes, (bytes, bytearray)) else bytes(mbytes or b"")
+            if len(out) + 4 + len(raw_m) > _MAX_RAW_AD_BYTES:
+                continue
             with contextlib.suppress(ValueError, TypeError):
-                _append_ltv(0xFF, struct.pack("<H", int(cid) & 0xFFFF) + bytes(mbytes or b""))
+                _append_ltv(0xFF, _ST_U16_LE.pack(int(cid) & 0xFFFF) + raw_m)
 
     lname = str(getattr(adv_data, "local_name", "") or "").strip()
     if lname:
@@ -373,53 +401,73 @@ def build_raw_ad_from_bleak(adv_data: object, *, include_empty: bool = False) ->
     return bytes(out)
 
 
+def _iter_hci_le_adv_reports(mv: memoryview):
+    """Yield `(mac_le_mv, addr_type_bit, rssi, raw_ad_mv)` from an LE Meta Event packet."""
+    plen = mv[2]
+    if 3 + plen > len(mv) or plen < 2:
+        return
+    subevt = mv[3]
+    num_reports = mv[4]
+    if num_reports == 0:
+        return
+    pos = 5
+    mv_len = len(mv)
+    if subevt == _LE_SUBEVT_ADV_REPORT:
+        for _ in range(num_reports):
+            if pos + 9 > mv_len:
+                break
+            raw_addr_type = mv[pos + 1] & 0xFF
+            mac_mv = mv[pos + 2 : pos + 8]
+            dlen = mv[pos + 8]
+            pos += 9
+            if pos + dlen + 1 > mv_len:
+                break
+            raw_ad_mv = mv[pos : pos + dlen]
+            pos += dlen
+            rssi = _ST_I8.unpack_from(mv, pos)[0]
+            pos += 1
+            if dlen == 0 or rssi == 127:
+                continue
+            yield mac_mv, raw_addr_type & 1, int(rssi), raw_ad_mv
+    elif subevt == _LE_SUBEVT_EXT_ADV_REPORT:
+        for _ in range(num_reports):
+            if pos + 24 > mv_len:
+                break
+            raw_addr_type = mv[pos + 2] & 0xFF
+            mac_mv = mv[pos + 3 : pos + 9]
+            rssi = _ST_I8.unpack_from(mv, pos + 13)[0]
+            dlen = mv[pos + 23]
+            pos += 24
+            if pos + dlen > mv_len:
+                break
+            raw_ad_mv = mv[pos : pos + dlen]
+            pos += dlen
+            # 0xFF = anonymous Extended Advertising report (no valid advertiser address)
+            if raw_addr_type == 0xFF or dlen == 0 or rssi == 127:
+                continue
+            yield mac_mv, raw_addr_type & 1, int(rssi), raw_ad_mv
+
+
 def parse_hci_le_adv_event(pkt: bytes | memoryview) -> list[tuple[str, int, int, bytes]]:
     """Parse Linux raw HCI Event packet into `[(mac, addr_type, rssi, raw_ad), ...]`."""
     mv = pkt if isinstance(pkt, memoryview) else memoryview(pkt)
     if len(mv) < 5 or mv[0] != _HCI_PKT_EVENT or mv[1] != _EVT_LE_META_EVENT:
         return []
-    plen = mv[2]
-    if 3 + plen > len(mv) or plen < 2:
-        return []
-    subevt = mv[3]
-    num_reports = mv[4]
-    pos = 5
     out: list[tuple[str, int, int, bytes]] = []
-
-    if subevt == _LE_SUBEVT_ADV_REPORT:
-        for _ in range(num_reports):
-            if pos + 9 > len(mv):
-                break
-            _evt_type = mv[pos]
-            addr_type = mv[pos + 1] & 0xFF
-            mac_le = bytes(mv[pos + 2 : pos + 8])
-            dlen = mv[pos + 8]
-            pos += 9
-            if pos + dlen + 1 > len(mv):
-                break
-            raw_ad = bytes(mv[pos : pos + dlen])
-            pos += dlen
-            rssi = struct.unpack_from("<b", mv, pos)[0]
-            pos += 1
-            mac = ":".join(f"{b:02X}" for b in reversed(mac_le))
-            out.append((mac, addr_type, int(rssi), raw_ad))
-    elif subevt == _LE_SUBEVT_EXT_ADV_REPORT:
-        for _ in range(num_reports):
-            if pos + 24 > len(mv):
-                break
-            addr_type = mv[pos + 2] & 0xFF
-            mac_le = bytes(mv[pos + 3 : pos + 9])
-            rssi = struct.unpack_from("<b", mv, pos + 13)[0]
-            dlen = mv[pos + 23]
-            pos += 24
-            if pos + dlen > len(mv):
-                break
-            raw_ad = bytes(mv[pos : pos + dlen])
-            pos += dlen
-            mac = ":".join(f"{b:02X}" for b in reversed(mac_le))
-            out.append((mac, addr_type, int(rssi), raw_ad))
-
+    for mac_mv, addr_type, rssi, raw_ad_mv in _iter_hci_le_adv_reports(mv):
+        mac = bytes(mac_mv)[::-1].hex(":").upper()
+        out.append((mac, addr_type, rssi, bytes(raw_ad_mv)))
     return out
+
+
+def build_hci_filter(
+    type_mask: int,
+    event_mask_lo: int,
+    event_mask_hi: int,
+    opcode: int = 0,
+) -> bytes:
+    """Pack Linux `<net/bluetooth/hci.h>` `struct hci_filter` (16 bytes with 2-byte tail alignment)."""
+    return _ST_HCI_FILTER.pack(type_mask, event_mask_lo, event_mask_hi, opcode)
 
 
 def build_hci_le_adv_commands(net_pdu: bytes) -> tuple[bytes, bytes, bytes, bytes]:
@@ -440,6 +488,59 @@ def build_hci_le_adv_commands(net_pdu: bytes) -> tuple[bytes, bytes, bytes, byte
     return params_cmd, data_cmd, enable_on, enable_off
 
 
+def build_hci_le_ext_adv_commands(
+    net_pdu: bytes,
+    *,
+    handle: int = _DEFAULT_EXT_ADV_HANDLE,
+    interval_units: int = _DEFAULT_EXT_ADV_INTERVAL_UNITS,
+) -> tuple[bytes, bytes, bytes, bytes]:
+    """Build 4 BLE 5.x Extended Advertising HCI commands emitting a legacy `ADV_NONCONN_IND` `0x2A` PDU."""
+    if not (14 <= len(net_pdu) <= 29):
+        raise ValueError(f"BLE Mesh Network PDU must be 14..29 bytes (got {len(net_pdu)})")
+    h = int(handle) & 0xFF
+    iv_int = max(0x000020, min(0xFFFFFF, int(interval_units)))
+    iv_bytes = struct.pack("<I", iv_int)[:3]
+    params_cmd = _hci_cmd(
+        _HCI_OGF_LE,
+        _HCI_OCF_LE_SET_EXT_ADV_PARAM,
+        struct.pack(
+            "<BH3s3sBBB6sBbBBBBB",
+            h,
+            0x0010,  # Legacy non-connectable non-scannable (ADV_NONCONN_IND)
+            iv_bytes,
+            iv_bytes,
+            0x07,  # Primary channels 37, 38, 39
+            0x00,  # Public own address
+            0x00,
+            b"\x00" * 6,
+            0x00,  # Filter policy
+            0x7F,  # Controller default TX power
+            0x01,  # LE 1M primary PHY
+            0x00,
+            0x01,  # LE 1M secondary PHY
+            0x00,
+            0x00,
+        ),
+    )
+    ad_struct = bytes((1 + len(net_pdu), 0x2A)) + net_pdu
+    data_cmd = _hci_cmd(
+        _HCI_OGF_LE,
+        _HCI_OCF_LE_SET_EXT_ADV_DATA,
+        struct.pack("<BBBB", h, 0x03, 0x01, len(ad_struct)) + ad_struct,
+    )
+    enable_on = _hci_cmd(
+        _HCI_OGF_LE,
+        _HCI_OCF_LE_SET_EXT_ADV_ENABLE,
+        struct.pack("<BBBHB", 1, 1, h, 0, 0),
+    )
+    enable_off = _hci_cmd(
+        _HCI_OGF_LE,
+        _HCI_OCF_LE_SET_EXT_ADV_ENABLE,
+        struct.pack("<BBBHB", 0, 1, h, 0, 0),
+    )
+    return params_cmd, data_cmd, enable_on, enable_off
+
+
 def _parse_hci_index(adapter: str) -> int:
     m = _HCI_INDEX_RE.search(adapter.strip())
     return int(m.group(1)) if m else 0
@@ -455,6 +556,10 @@ class LinuxRawHciMeshTransport:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._on_raw_adv: Callable[[int, int, int, bytes], None] | None = None
         self._tx_lock = asyncio.Lock()
+        self._use_ext_adv: bool = False
+        self._adv_mode_probed: bool = False
+        self._ext_adv_handle: int = _DEFAULT_EXT_ADV_HANDLE
+        self._cmd_status_waiter: tuple[int, asyncio.Future[int]] | None = None
         self.available: bool = False
 
     def start(self, loop: asyncio.AbstractEventLoop, on_raw_adv: Callable[[int, int, int, bytes], None]) -> bool:
@@ -474,11 +579,10 @@ class LinuxRawHciMeshTransport:
             return False
         try:
             sock.bind((self.hci_index,))
-            # struct hci_filter { uint32_t type_mask; uint32_t event_mask[2]; uint16_t opcode; } (14 bytes on LE Linux)
             type_mask = 1 << _HCI_PKT_EVENT
-            ev_lo = 0
+            ev_lo = 1 << _EVT_CMD_COMPLETE
             ev_hi = 1 << (_EVT_LE_META_EVENT - 32)
-            flt = struct.pack("<IIIH", type_mask, ev_lo, ev_hi, 0)
+            flt = build_hci_filter(type_mask, ev_lo, ev_hi, 0)
             sock.setsockopt(_SOL_HCI, _HCI_FILTER_OPT, flt)
             sock.setblocking(False)
         except Exception as exc:
@@ -519,49 +623,30 @@ class LinuxRawHciMeshTransport:
                 self.stop()
                 return
             mv = memoryview(pkt)
-            if len(mv) < 5 or mv[0] != _HCI_PKT_EVENT or mv[1] != _EVT_LE_META_EVENT:
+            if len(mv) < 5 or mv[0] != _HCI_PKT_EVENT:
                 continue
-            plen = mv[2]
-            if 3 + plen > len(mv) or plen < 2:
+            if mv[1] == _EVT_CMD_COMPLETE:
+                if len(mv) >= 7:
+                    opcode = _ST_U16_LE.unpack_from(mv, 4)[0]
+                    status = mv[6]
+                    if (
+                        opcode == _OP_LE_SET_ADV_PARAM
+                        and status == _HCI_STATUS_COMMAND_DISALLOWED
+                        and not self._use_ext_adv
+                    ):
+                        self._use_ext_adv = True
+                        self._adv_mode_probed = True
+                    waiter = self._cmd_status_waiter
+                    if waiter is not None and waiter[0] == opcode and not waiter[1].done():
+                        waiter[1].set_result(status)
                 continue
-            subevt = mv[3]
-            num_reports = mv[4]
-            pos = 5
-            if subevt == _LE_SUBEVT_ADV_REPORT:
-                for _ in range(num_reports):
-                    if pos + 9 > len(mv):
-                        break
-                    addr_type = mv[pos + 1] & 0xFF
-                    mac_start = pos + 2
-                    dlen = mv[pos + 8]
-                    pos += 9
-                    if pos + dlen + 1 > len(mv):
-                        break
-                    raw_ad_mv = mv[pos : pos + dlen]
-                    pos += dlen
-                    rssi = struct.unpack_from("<b", mv, pos)[0]
-                    pos += 1
-                    if not raw_ad_has_mesh_ad(raw_ad_mv):
-                        continue
-                    addr_int = int.from_bytes(mv[mac_start : mac_start + 6], "little")
-                    cb(addr_int, addr_type, int(rssi), bytes(raw_ad_mv))
-            elif subevt == _LE_SUBEVT_EXT_ADV_REPORT:
-                for _ in range(num_reports):
-                    if pos + 24 > len(mv):
-                        break
-                    addr_type = mv[pos + 2] & 0xFF
-                    mac_start = pos + 3
-                    rssi = struct.unpack_from("<b", mv, pos + 13)[0]
-                    dlen = mv[pos + 23]
-                    pos += 24
-                    if pos + dlen > len(mv):
-                        break
-                    raw_ad_mv = mv[pos : pos + dlen]
-                    pos += dlen
-                    if not raw_ad_has_mesh_ad(raw_ad_mv):
-                        continue
-                    addr_int = int.from_bytes(mv[mac_start : mac_start + 6], "little")
-                    cb(addr_int, addr_type, int(rssi), bytes(raw_ad_mv))
+            if mv[1] != _EVT_LE_META_EVENT:
+                continue
+            for mac_mv, addr_type, rssi, raw_ad_mv in _iter_hci_le_adv_reports(mv):
+                if not raw_ad_has_mesh_ad(raw_ad_mv):
+                    continue
+                addr_int = int.from_bytes(mac_mv, "little")
+                cb(addr_int, addr_type, rssi, bytes(raw_ad_mv))
 
     async def send_mesh_pdu(
         self,
@@ -574,16 +659,44 @@ class LinuxRawHciMeshTransport:
             return False
         eff_ms = self.tx_duration_ms if duration_ms is None else max(20, min(500, int(duration_ms)))
         eff_rep = max(1, min(5, int(repeats or 1)))
-        cmds = build_hci_le_adv_commands(net_pdu)
         async with self._tx_lock:
             sock = self._sock
             loop = self._loop
             if sock is None or loop is None:
                 return False
             for _ in range(eff_rep):
+                use_ext = self._use_ext_adv
+                cmds = (
+                    build_hci_le_ext_adv_commands(net_pdu, handle=self._ext_adv_handle)
+                    if use_ext
+                    else build_hci_le_adv_commands(net_pdu)
+                )
                 adv_enabled = False
                 try:
-                    await loop.sock_sendall(sock, cmds[0])
+                    if not use_ext and not self._adv_mode_probed and self._on_raw_adv is not None:
+                        running_loop = asyncio.get_running_loop()
+                        waiter_fut: asyncio.Future[int] = running_loop.create_future()
+                        self._cmd_status_waiter = (_OP_LE_SET_ADV_PARAM, waiter_fut)
+                        try:
+                            await loop.sock_sendall(sock, cmds[0])
+                            status = await asyncio.wait_for(waiter_fut, timeout=0.05)
+                        except asyncio.TimeoutError:
+                            status = -1
+                        finally:
+                            if self._cmd_status_waiter is not None and self._cmd_status_waiter[1] is waiter_fut:
+                                self._cmd_status_waiter = None
+                        self._adv_mode_probed = True
+                        if status == _HCI_STATUS_COMMAND_DISALLOWED:
+                            self._use_ext_adv = True
+                            _LOGGER.info(
+                                "Raw HCI hci%d rejected legacy LE_SET_ADV_PARAM (0x0C); "
+                                "switching to BLE 5.x Extended Advertising (20ms legacy-PDU TX)",
+                                self.hci_index,
+                            )
+                            cmds = build_hci_le_ext_adv_commands(net_pdu, handle=self._ext_adv_handle)
+                            await loop.sock_sendall(sock, cmds[0])
+                    else:
+                        await loop.sock_sendall(sock, cmds[0])
                     await loop.sock_sendall(sock, cmds[1])
                     await loop.sock_sendall(sock, cmds[2])
                     adv_enabled = True
@@ -604,9 +717,18 @@ class LinuxRawHciMeshTransport:
         self.available = False
         sock = self._sock
         loop = self._loop
+        use_ext = self._use_ext_adv
+        handle = self._ext_adv_handle
+        waiter = self._cmd_status_waiter
+        self._cmd_status_waiter = None
+        if waiter is not None and not waiter[1].done():
+            waiter[1].set_result(-1)
         self._sock = None
         self._loop = None
         if sock is not None:
+            if use_ext:
+                with contextlib.suppress(OSError):
+                    sock.send(_hci_cmd(_HCI_OGF_LE, _HCI_OCF_LE_REMOVE_ADV_SET, bytes((handle & 0xFF,))))
             if loop is not None:
                 with contextlib.suppress(Exception):
                     loop.remove_reader(sock.fileno())
@@ -636,8 +758,6 @@ class BleakProxyBackend:
         self._clients: dict[int, object] = {}
         self._connecting_addrs: set[int] = set()
         self._connect_locks: dict[int, asyncio.Lock] = {}
-        self._notify_callbacks: dict[tuple[int, int], Callable[[int, bytearray], None]] = {}
-        self._services_cache: dict[int, list[ProxyGattService]] = {}
         self._char_uuids: dict[tuple[int, int], str] = {}
         self._desc_uuids: dict[tuple[int, int], str] = {}
         self._cccd_handles: set[tuple[int, int]] = set()
@@ -722,6 +842,11 @@ class BleakProxyBackend:
                 await scanner.start()
                 break
             except Exception as exc:
+                if scanner is not None:
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(scanner.stop(), timeout=1.5)
+                    _trim_seen_devices(scanner)
+                    scanner = None
                 if "scanning_mode" in scan_kw:
                     _LOGGER.debug("Passive BleakScanner unavailable (%s); falling back", exc)
                     continue
@@ -757,18 +882,23 @@ class BleakProxyBackend:
             self._raw_hci = None
         for addr in list(self._clients.keys()):
             await self.disconnect(addr)
+        for addr, lk in list(self._connect_locks.items()):
+            if not lk.locked():
+                self._connect_locks.pop(addr, None)
         if self._scanner is not None:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(self._scanner.stop(), timeout=4.0)
             self._scanner = None
 
     def _clear_addr_state(self, address: int) -> None:
-        self._services_cache.pop(address, None)
-        for mapping in (self._notify_callbacks, self._char_uuids, self._desc_uuids):
+        for mapping in (self._char_uuids, self._desc_uuids):
             for k in [key for key in mapping if key[0] == address]:
                 mapping.pop(k, None)
         for k in [key for key in self._cccd_handles if key[0] == address]:
             self._cccd_handles.discard(k)
+        lk = self._connect_locks.get(address)
+        if lk is not None and not lk.locked():
+            self._connect_locks.pop(address, None)
 
     async def connect(self, address: int, *, address_type: int = 0, use_cache: bool = False) -> int:
         del use_cache
@@ -830,7 +960,6 @@ class BleakProxyBackend:
                 await asyncio.wait_for(client.disconnect(), timeout=4.0)
 
     async def clear_cache(self, address: int) -> bool:
-        self._services_cache.pop(address, None)
         return True
 
     async def get_services(self, address: int) -> list[ProxyGattService]:
@@ -875,7 +1004,6 @@ class BleakProxyBackend:
                     )
                 )
             out.append(ProxyGattService(uuid=str(getattr(svc, "uuid", "")).lower(), handle=s_handle, characteristics=chars))
-        self._services_cache[address] = out
         return out
 
     async def read_gatt(self, address: int, handle: int) -> bytes:
@@ -919,10 +1047,8 @@ class BleakProxyBackend:
                 if self._on_gatt_notify is not None:
                     self._on_gatt_notify(address, handle, bytes(data))
 
-            self._notify_callbacks[(address, handle)] = _on_notify
             await client.start_notify(target, _on_notify)
         else:
-            self._notify_callbacks.pop((address, handle), None)
             await client.stop_notify(target)
 
     async def send_mesh_pdu(
@@ -1213,7 +1339,7 @@ class _ProxyClientSession:
             while self.adv_queue and not self.closing:
                 chunks: list[bytes] = []
                 while self.adv_queue and len(chunks) < _MAX_ADV_BATCH:
-                    chunks.append(pb_field_bytes(1, self.adv_queue.popleft()))
+                    chunks.append(self.adv_queue.popleft())
                 if chunks:
                     await self.send_packet(MSG_BLE_RAW_ADV_RESP, b"".join(chunks))
         finally:
@@ -1239,7 +1365,7 @@ class _ProxyClientSession:
                 return
             try:
                 if self.enc_cs is not None:
-                    hdr4 = struct.pack(">HH", msg_type & 0xFFFF, len(payload) & 0xFFFF)
+                    hdr4 = _ST_NOISE_HDR.pack(msg_type & 0xFFFF, len(payload) & 0xFFFF)
                     ct = self.enc_cs.encrypt_with_ad(b"", hdr4 + payload)
                     self.writer.write(bytes((0x01, (len(ct) >> 8) & 0xFF, len(ct) & 0xFF)) + ct)
                 else:
@@ -1285,18 +1411,17 @@ class _ProxyClientSession:
         self.dec_cs = dec_cs
         return True
 
-    async def _read_varint(self, first: int | None = None) -> int:
+    async def _read_varint(self) -> int:
         res = 0
         shift = 0
-        b = first if first is not None else (await self.reader.readexactly(1))[0]
         while True:
+            b = (await self.reader.readexactly(1))[0]
             res |= (b & 0x7F) << shift
             if (b & 0x80) == 0:
                 return res
             shift += 7
             if shift > 63:
                 raise ValueError("varint overflow")
-            b = (await self.reader.readexactly(1))[0]
 
     async def _read_packet(self) -> tuple[int, bytes]:
         if self.dec_cs is not None:
@@ -1502,6 +1627,9 @@ class _ProxyClientSession:
         if rtype == BLE_REQ_DISCONNECT:
             if self.server.release_addr(self, addr):
                 await self.server.backend.disconnect(addr)
+            lk = self._gatt_locks.get(addr)
+            if lk is not None and not lk.locked():
+                self._gatt_locks.pop(addr, None)
             await self.send_packet(
                 MSG_BLE_DEVICE_CONN_RESP,
                 pb_field_varint(1, addr) + pb_field_varint(2, 0) + pb_field_varint(3, 23),
@@ -1812,14 +1940,15 @@ class EspHomeProxyServer:
         subs = [s for s in self._sessions if s.sub_adv and not s.closing]
         if not subs:
             return
-        adv_pb = (
+        wrapped_pb = pb_field_bytes(
+            1,
             pb_field_varint(1, address, force=True)
             + pb_field_sint32(2, rssi, force=True)
             + pb_field_varint(3, address_type, force=True)
-            + pb_field_bytes(4, raw_ad)
+            + pb_field_bytes(4, raw_ad),
         )
         for sess in subs:
-            sess.enqueue_adv(adv_pb)
+            sess.enqueue_adv(wrapped_pb)
 
     def _on_gatt_notify(self, address: int, handle: int, data: bytes) -> None:
         if not self._sessions:
@@ -1834,11 +1963,20 @@ class EspHomeProxyServer:
         if err:
             pb += pb_field_varint(4, err)
         owners = self._addr_owners.pop(address, set())
+        notified = False
         for sess in list(self._sessions):
             if address in sess.owned_addrs or sess in owners:
                 sess.owned_addrs.discard(address)
+                lk = sess._gatt_locks.get(address)
+                if lk is not None and not lk.locked():
+                    sess._gatt_locks.pop(address, None)
                 sess._spawn(sess.send_packet(MSG_BLE_DEVICE_CONN_RESP, pb))
-                sess._spawn(self.broadcast_connections_free())
+                notified = True
+        if notified:
+            for sess in list(self._sessions):
+                if sess.sub_conn_free and not sess.closing:
+                    sess._spawn(self.broadcast_connections_free())
+                    break
 
     async def broadcast_connections_free(self) -> None:
         pb = self.encode_connections_free()

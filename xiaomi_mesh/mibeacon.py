@@ -7,6 +7,7 @@ SIG BLE Mesh (`0x1827`/`0x1828`/`0x2A`/`0x2B`) and local names (`0x08`/`0x09`).
 """
 from __future__ import annotations
 
+import codecs
 import collections
 import functools
 import math
@@ -105,6 +106,7 @@ _CHARGING_STATES = {
     2: "Full",
 }
 
+_PASSIVE_SVC_SET = frozenset((0xFE95, *PASSIVE_BLE_SVC_UUIDS))
 _RELEVANT_SVC_UUIDS = frozenset((0xFE95, 0x1828, 0x1827, *PASSIVE_BLE_SVC_UUIDS))
 _RELEVANT_LIST_UUIDS = frozenset((0x1828, 0x1827))
 _RELEVANT_MFR_IDS = frozenset((0x0969,))
@@ -120,10 +122,8 @@ _ST_I16_LE = struct.Struct("<h")
 _ST_U16_BE = struct.Struct(">H")
 _ST_I16_BE = struct.Struct(">h")
 _ST_U32_LE = struct.Struct("<I")
-_ST_I32_LE = struct.Struct("<i")
 _ST_F32_LE = struct.Struct("<f")
 _ST_F16_LE = struct.Struct("<e")
-_ST_I8 = struct.Struct("<b")
 _ST_TEMP_HUM = struct.Struct("<hH")
 _ST_TTB_2000 = struct.Struct("<hhB")
 _ST_MIBEACON_HDR = struct.Struct("<HHB")
@@ -286,11 +286,15 @@ class ParsedBleAdv:
         """True if advertisement carries MiBeacon (`0xFE95`) or another passive BLE payload."""
         svc = self.service_data_16
         if svc:
-            if 0xFE95 in svc:
-                return True
-            for uid in PASSIVE_BLE_SVC_UUIDS:
-                if uid in svc:
+            if len(svc) < len(_PASSIVE_SVC_SET):
+                if any(k in _PASSIVE_SVC_SET for k in svc):
                     return True
+            else:
+                if 0xFE95 in svc:
+                    return True
+                for uid in PASSIVE_BLE_SVC_UUIDS:
+                    if uid in svc:
+                        return True
         return 0x0969 in self.manufacturer_data
 
     @property
@@ -347,6 +351,20 @@ def _fallback_mac_pair(text: str) -> tuple[str, bytes] | None:
     if len(raw6) != 6:
         return None
     return s.upper(), raw6[::-1]
+
+
+@functools.lru_cache(maxsize=256)
+def _fallback_mac_triple(text: str) -> tuple[str, bytes, bytes] | None:
+    s = text.strip()
+    if len(s) != 17 or s[2::3] != ":::::":
+        return None
+    try:
+        raw6 = bytes.fromhex(s.replace(":", ""))
+    except ValueError:
+        return None
+    if len(raw6) != 6:
+        return None
+    return s.upper(), raw6[::-1], raw6
 
 
 def mac_str_to_int(mac: str) -> int:
@@ -480,7 +498,7 @@ def _scan_ad_structures(
         return None, None, None, None, "", None, False
 
     local_name = (
-        bytes(mv[name_start:name_end]).decode("utf-8", errors="replace").strip("\x00 ")
+        codecs.utf_8_decode(mv[name_start:name_end], "replace", True)[0].strip("\x00 ")
         if name_start >= 0
         else ""
     )
@@ -536,8 +554,8 @@ def parse_raw_ble_adv_fast(
         address=addr_int,
         local_name=local_name,
         service_data_16=svc16 if svc16 is not None else _EMPTY_DICT,
-        mesh_pdus=tuple(mesh_pdus) if mesh_pdus else (),
-        mesh_beacons=tuple(mesh_beacons) if mesh_beacons else (),
+        mesh_pdus=mesh_pdus if mesh_pdus is not None else (),
+        mesh_beacons=mesh_beacons if mesh_beacons is not None else (),
         service_uuids_16=tuple(uuids16) if uuids16 is not None else (),
         manufacturer_data=mfr_data if mfr_data is not None else _EMPTY_DICT,
     )
@@ -582,6 +600,7 @@ class MiBeaconFrame:
     pb_type: int = 0
     mesh_ver: int = 0
     is_unprov: bool = False
+    is_registered: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -603,6 +622,7 @@ def parse_mibeacon(raw: bytes, rssi: int = -70, fallback_mac: str = "") -> MiBea
     has_cap = bool(fctrl & 0x0020)
     has_obj = bool(fctrl & 0x0040)
     is_mesh = bool(fctrl & 0x0080)
+    is_registered = bool(fctrl & 0x0100)
 
     pos = 5
     mac = ""
@@ -644,8 +664,13 @@ def parse_mibeacon(raw: bytes, rssi: int = -70, fallback_mac: str = "") -> MiBea
         end -= 2
         pb_type = mesh_info & 0x0003
         mesh_ver = (mesh_info >> 4) & 0x000F
-        # Mesh state occupies bits 2..3 (0 = unprovisioned, 1 = provisioning, 2 = provisioned)
-        is_unprov = ((mesh_info >> 2) & 0x0003) == 0
+        if is_registered:
+            is_unprov = False
+        elif (mesh_info & 0xFFFC) == 0:
+            is_unprov = True
+        else:
+            # Mesh state occupies bits 2..3; provisioned encrypted frames must not trigger unprovisioned alerts
+            is_unprov = (not is_encrypted) and (((mesh_info >> 2) & 0x0003) == 0)
 
     rval = int(rssi)
     if rval >= 0 or rval < -127:
@@ -665,6 +690,7 @@ def parse_mibeacon(raw: bytes, rssi: int = -70, fallback_mac: str = "") -> MiBea
         pb_type=pb_type,
         mesh_ver=mesh_ver,
         is_unprov=is_unprov,
+        is_registered=is_registered,
     )
 
 
@@ -922,13 +948,17 @@ def decrypt_mibeacon(frame: MiBeaconFrame, beaconkey: bytes) -> tuple[bytes, int
         if len(payload) < 10 or len(beaconkey) != 16:
             return None
         ext_off = len(payload) - 7
+        mv = memoryview(payload)
         full_cnt = _full_frame_cnt(frame.frame_cnt, payload, ext_off)
         nonce = _ST_NONCE_V4.pack(frame.mac_le, frame.pdid, frame.frame_cnt, payload[ext_off : ext_off + 3])
         ccm = _aesccm_v4(beaconkey)
         if ccm is None:
             return None
+        ct_tag = bytearray(ext_off + 4)
+        ct_tag[:ext_off] = mv[:ext_off]
+        ct_tag[ext_off:] = mv[-4:]
         try:
-            plain = ccm.decrypt(nonce, payload[:ext_off] + payload[-4:], b"\x11")
+            plain = ccm.decrypt(nonce, ct_tag, b"\x11")
             return plain, full_cnt
         except Exception:
             return None
@@ -942,11 +972,12 @@ def decrypt_mibeacon(frame: MiBeaconFrame, beaconkey: bytes) -> tuple[bytes, int
     try:
         _aesccm, cipher_cls, _algorithms, modes = mod
         ext_off = len(payload) - 4
+        mv = memoryview(payload)
         ext = payload[ext_off : ext_off + 3]
         full_cnt = _full_frame_cnt(frame.frame_cnt, payload, ext_off)
         iv = _ST_IV_V2.pack(0x01, frame.frame_ctrl, frame.pdid, frame.frame_cnt, ext, frame.mac_le[:5], b"\x00\x01")
         dec_ctx = cipher_cls(aes_algo, modes.CTR(iv)).decryptor()
-        plain = dec_ctx.update(payload[:ext_off]) + dec_ctx.finalize()
+        plain = dec_ctx.update(mv[:ext_off]) + dec_ctx.finalize()
         pos = 0
         objs_ok = 0
         while pos + 3 <= len(plain):
@@ -1890,10 +1921,10 @@ def decode_bthome_v1_service_data(
     """Decode BTHome v1 (`0x181C` plaintext / `0x181E` AES-CCM) service data."""
     if not raw or len(raw) < 2:
         return None
-    norm_pair = _fallback_mac_pair(mac)
+    norm_pair = _fallback_mac_triple(mac)
     if norm_pair is None:
         return None
-    norm_mac, mac_le = norm_pair
+    norm_mac, _mac_le, mac_be = norm_pair
     encrypted = uuid16 == 0x181E
     frame_cnt: int | None = None
 
@@ -1931,9 +1962,12 @@ def decode_bthome_v1_service_data(
                 encrypted=True,
                 need_key=True,
             )
-        nonce = _ST_NONCE_BTHOME_V1.pack(mac_le[::-1], 0x181E, cnt_bytes)
+        nonce = _ST_NONCE_BTHOME_V1.pack(mac_be, 0x181E, cnt_bytes)
+        ct_tag = bytearray(len(ct_payload) + 4)
+        ct_tag[: len(ct_payload)] = ct_payload
+        ct_tag[len(ct_payload) :] = raw[-4:]
         try:
-            payload = ccm.decrypt(nonce, ct_payload + raw[-4:], b"")
+            payload = ccm.decrypt(nonce, ct_tag, b"")
         except Exception:
             return None
         if counter_tracker is not None and not counter_tracker.commit(
@@ -2011,13 +2045,14 @@ def decode_bthome_v2_service_data(
         if len(raw) < 7:
             return None
         mac_le = raw[1:7]
+        mac_be = mac_le[::-1]
         norm_mac = _mac_int_to_str_cached(int.from_bytes(mac_le, "little"))
         idx = 7
     else:
-        norm_pair = _fallback_mac_pair(mac)
+        norm_pair = _fallback_mac_triple(mac)
         if norm_pair is None:
             return None
-        norm_mac, mac_le = norm_pair
+        norm_mac, mac_le, mac_be = norm_pair
 
     frame_cnt: int | None = None
 
@@ -2055,9 +2090,12 @@ def decode_bthome_v2_service_data(
                 encrypted=True,
                 need_key=True,
             )
-        nonce = _ST_NONCE_BTHOME.pack(mac_le[::-1], 0xFCD2, dev_info, cnt_bytes)
+        nonce = _ST_NONCE_BTHOME.pack(mac_be, 0xFCD2, dev_info, cnt_bytes)
+        ct_tag = bytearray(len(ct_payload) + 4)
+        ct_tag[: len(ct_payload)] = ct_payload
+        ct_tag[len(ct_payload) :] = raw[-4:]
         try:
-            payload = ccm.decrypt(nonce, ct_payload + raw[-4:], b"")
+            payload = ccm.decrypt(nonce, ct_tag, b"")
         except Exception:
             return None
         if counter_tracker is not None and not counter_tracker.commit(

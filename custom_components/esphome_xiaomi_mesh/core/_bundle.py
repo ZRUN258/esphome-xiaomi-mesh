@@ -378,6 +378,14 @@ def parse_bundle_dict(obj: Any) -> dict[str, Any]:
             r_prefs = _norm_restore_prefs(d.get("restore_prefs"))
             if r_prefs:
                 rec["restore_prefs"] = r_prefs
+            if is_grp:
+                members = [
+                    str(x or "").strip()[:64]
+                    for x in (d.get("members") or d.get("member_dids") or ())
+                    if str(x or "").strip()
+                ][:64]
+                if members:
+                    rec["members"] = members
             devs.append(rec)
         out["devices"] = devs
 

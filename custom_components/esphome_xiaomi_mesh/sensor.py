@@ -59,6 +59,21 @@ from .mesh._miot_spec import clean_float
 _MAX_STATE_LEN = 255
 PARALLEL_UPDATES = 0
 
+_SENSOR_DC_UNITS_SRC: Any = None
+_SENSOR_DC_UNITS_CACHE: dict[Any, set[str | None]] = {}
+
+
+def _allowed_sensor_units(dc: SensorDeviceClass) -> set[str | None] | None:
+    global _SENSOR_DC_UNITS_SRC, _SENSOR_DC_UNITS_CACHE
+    dc_map = ha_sensor.DEVICE_CLASS_UNITS
+    if dc_map is not _SENSOR_DC_UNITS_SRC:
+        _SENSOR_DC_UNITS_SRC = dc_map
+        _SENSOR_DC_UNITS_CACHE = {
+            key: {str(x) if x is not None else None for x in vals}
+            for key, vals in dc_map.items()
+        }
+    return _SENSOR_DC_UNITS_CACHE.get(dc)
+
 _UNIT_NORMALIZATIONS: dict[str, str] = {
     "ug/m3": CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
     "µg/m³": CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
@@ -457,6 +472,7 @@ class XiaomiMeshEventSensor(XiaomiMeshEntityMixin, RestoreEntity, SensorEntity):
     _attr_force_update = True
     _attr_translation_key = "event"
     _attr_icon = "mdi:radar"
+    _unrecorded_attributes = frozenset({"values", "address", "mac", "full_value"})
 
     def __init__(self, coordinator: XiaomiMeshCoordinator, dev: MeshDevice) -> None:
         self._coordinator = coordinator
@@ -592,9 +608,9 @@ class XiaomiMeshSpecSensor(XiaomiMeshEntityMixin, RestoreEntity, SensorEntity):
             raw_unit = prop.unit or None
             unit = _UNIT_NORMALIZATIONS.get(raw_unit, raw_unit) if raw_unit is not None else None
             dc = getattr(SensorDeviceClass, prop.device_class.upper(), None) if prop.device_class else None
-            if dc is not None and dc in ha_sensor.DEVICE_CLASS_UNITS:
-                allowed = {str(x) if x is not None else None for x in ha_sensor.DEVICE_CLASS_UNITS[dc]}
-                if unit not in allowed:
+            if dc is not None:
+                allowed = _allowed_sensor_units(dc)
+                if allowed is not None and unit not in allowed:
                     dc = None
             self._attr_device_class = dc
             self._attr_native_unit_of_measurement = unit

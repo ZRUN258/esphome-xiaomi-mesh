@@ -110,9 +110,13 @@ from ..mesh import (
     find_switch_flex_prop,
     frame_prov_pdu,
     infer_nearest_room,
+    infer_proxy_room_from_peers,
     is_placeholder_beaconkey,
+    is_sleepy_mesh_device,
     make_prov_sar_assembler,
+    maybe_update_restore_prefs,
     normalize_gateway_list,
+    normalize_proxy_key,
     normalize_room_key,
     parse_mibeacon,
     parse_mibeacon_objects,
@@ -146,7 +150,6 @@ XiaomiMeshConfigEntry: TypeAlias = ConfigEntry["XiaomiMeshCoordinator"]
 _LOGGER = logging.getLogger(__name__)
 _SEQ_STARTUP_STRIDE = 64
 _SEQ_BLOCK_RESERVE = 256
-_SEQ_PERSIST_STEP = 32
 _MAX_ADV_MAC_WATCHES = 128
 _MAX_AUTO_MIBEACON = 64
 _MAX_PROXY_CANDIDATES = 256
@@ -355,7 +358,6 @@ class XiaomiMeshCoordinator:
         self._cmd_verify_wait_s: float = 0.85
         self._cmd_verify_get_wait_s: float = 1.2
         self._cmd_verifier = AsyncCommandVerifier()
-        self._pending_cmd_verify = self._cmd_verifier.pending
         self._cmd_verify_stats = self._cmd_verifier.stats
 
         # Live nearby discovery & diagnostics (for sensor attributes + OptionsFlow UI)
@@ -394,6 +396,7 @@ class XiaomiMeshCoordinator:
         self._mesh_gateways: list[dict[str, Any]] = []
         self._entry_pri_map: dict[str, int] = {}
         self.self_healer = MeshSelfHealCoordinator()
+        self._self_heal_run_lock = asyncio.Lock()
         self._self_heal_task: asyncio.Task | None = None
         self._self_heal_watchdog_task: asyncio.Task | None = None
         self._restore_tasks: set[asyncio.Task] = set()
@@ -493,6 +496,11 @@ class XiaomiMeshCoordinator:
                     dict(item.get("restore_prefs"))
                     if isinstance(item.get("restore_prefs"), dict)
                     else {}
+                ),
+                member_dids=tuple(
+                    str(x).strip()
+                    for x in (item.get("members") or item.get("member_dids") or ())
+                    if str(x or "").strip()
                 ),
                 saved=True,
             )
@@ -1590,6 +1598,16 @@ class XiaomiMeshCoordinator:
             await asyncio.wait_for(client.disconnect(), timeout=_DISCONNECT_TIMEOUT_S)
 
     async def async_stop(self) -> None:
+        if (
+            not self._running
+            and self._unsub_bt is None
+            and not self._adv_mac_unsubs
+            and self._client is None
+            and not self.pool.running
+            and not self._bg_tasks
+            and not self._restore_tasks
+        ):
+            return
         self._running = False
         self._wake_gatt_loop()
         if self._unsub_bt is not None:
@@ -1601,53 +1619,43 @@ class XiaomiMeshCoordinator:
                 unsub()
         self._adv_mac_unsubs.clear()
 
-        to_cancel: list[asyncio.Task] = [t for t in self._cmd_verifier.tasks if not t.done()]
-        self._cmd_verifier.clear()
-        for task_attr in (
-            "_trim_task",
-            "_spec_task",
-            "_mdns_task",
-            "_sync_task",
-            "_gatt_task",
-            "_room_assign_task",
-            "_self_heal_task",
-            "_self_heal_watchdog_task",
-        ):
-            task = getattr(self, task_attr, None)
-            if task is not None:
-                setattr(self, task_attr, None)
-                if not task.done():
-                    task.cancel()
-                to_cancel.append(task)
-        for rtask in list(self._restore_tasks):
-            if not rtask.done():
-                rtask.cancel()
-            to_cancel.append(rtask)
-        self._restore_tasks.clear()
-        for bg in list(self._bg_tasks):
-            if not bg.done():
-                bg.cancel()
-            to_cancel.append(bg)
-        self._bg_tasks.clear()
-        if to_cancel:
-            await asyncio.gather(*to_cancel, return_exceptions=True)
+        async def _cancel_runtime_tasks(include_cmd_verifier: bool) -> None:
+            to_cancel: list[asyncio.Task] = []
+            if include_cmd_verifier:
+                to_cancel.extend(t for t in self._cmd_verifier.tasks if not t.done())
+                self._cmd_verifier.clear()
+            for task_attr in (
+                "_trim_task",
+                "_spec_task",
+                "_mdns_task",
+                "_sync_task",
+                "_gatt_task",
+                "_room_assign_task",
+                "_self_heal_task",
+                "_self_heal_watchdog_task",
+            ):
+                task = getattr(self, task_attr, None)
+                if task is not None:
+                    setattr(self, task_attr, None)
+                    if not task.done():
+                        task.cancel()
+                    to_cancel.append(task)
+            for rtask in list(self._restore_tasks):
+                if not rtask.done():
+                    rtask.cancel()
+                to_cancel.append(rtask)
+            self._restore_tasks.clear()
+            for bg in list(self._bg_tasks):
+                if not bg.done():
+                    bg.cancel()
+                to_cancel.append(bg)
+            self._bg_tasks.clear()
+            if to_cancel:
+                await asyncio.gather(*to_cancel, return_exceptions=True)
 
+        await _cancel_runtime_tasks(True)
         await self.pool.stop()
-        extra_cancel: list[asyncio.Task] = []
-        for task_attr in ("_sync_task", "_room_assign_task"):
-            task = getattr(self, task_attr, None)
-            if task is not None:
-                setattr(self, task_attr, None)
-                if not task.done():
-                    task.cancel()
-                extra_cancel.append(task)
-        for bg in list(self._bg_tasks):
-            if not bg.done():
-                bg.cancel()
-            extra_cancel.append(bg)
-        self._bg_tasks.clear()
-        if extra_cancel:
-            await asyncio.gather(*extra_cancel, return_exceptions=True)
+        await _cancel_runtime_tasks(False)
 
         for issue_id in list(self._active_repair_issues):
             if ir is not None:
@@ -1841,8 +1849,18 @@ class XiaomiMeshCoordinator:
                         area_by_id[str(aid)] = aname
                         known_rooms.append(aname)
 
-        conn_area_map: dict[str, str] = {}
-        name_area_map: dict[str, str] = {}
+        conn_area_map: dict[str, str | None] = {}
+        ident_area_map: dict[str, str | None] = {}
+        name_area_map: dict[str, str | None] = {}
+
+        def _record_area_key(bucket: dict[str, str | None], key: str, aname: str) -> None:
+            if not key:
+                return
+            if key not in bucket:
+                bucket[key] = aname
+            elif bucket[key] != aname:
+                bucket[key] = None
+
         if dev_reg is not None and area_by_id:
             for dentry in self._iter_dev_registry_entries(self.hass, dev_reg):
                 aid = str(getattr(dentry, "area_id", "") or "")
@@ -1851,20 +1869,45 @@ class XiaomiMeshCoordinator:
                     continue
                 for c_pair in getattr(dentry, "connections", ()) or ():
                     if isinstance(c_pair, (tuple, list)) and len(c_pair) >= 2:
-                        cmac = normalize_mac(str(c_pair[1] or ""))
-                        if cmac:
-                            conn_area_map[cmac] = aname
+                        ctype = str(c_pair[0] or "").strip().lower()
+                        if ctype in ("mac", "bluetooth"):
+                            cmac = normalize_mac(str(c_pair[1] or ""))
+                            _record_area_key(conn_area_map, cmac, aname)
+                for ident in getattr(dentry, "identifiers", ()) or ():
+                    if isinstance(ident, (tuple, list)) and len(ident) >= 2:
+                        idom = str(ident[0] or "").strip().lower()
+                        ival = str(ident[1] or "").strip()
+                        if idom == "esphome" and ival:
+                            imac = normalize_mac(ival)
+                            if imac:
+                                _record_area_key(ident_area_map, imac, aname)
+                            _record_area_key(ident_area_map, normalize_proxy_key(ival), aname)
+                            _record_area_key(ident_area_map, self._norm_slug_token(ival), aname)
                 for dname_raw in (getattr(dentry, "name_by_user", None), getattr(dentry, "name", None)):
-                    nkey = normalize_room_key(str(dname_raw or ""))
-                    if nkey:
-                        name_area_map.setdefault(nkey, aname)
+                    name_s = str(dname_raw or "")
+                    _record_area_key(name_area_map, normalize_proxy_key(name_s), aname)
+                    _record_area_key(name_area_map, self._norm_slug_token(name_s), aname)
+
+        def _lookup_unique(bucket: dict[str, str | None], raw: str, *, slug: bool = False) -> str:
+            if not raw:
+                return ""
+            pk = normalize_proxy_key(raw)
+            if pk in bucket:
+                return bucket[pk] or ""
+            if slug:
+                sk = self._norm_slug_token(raw)
+                if sk in bucket:
+                    return bucket[sk] or ""
+            return ""
 
         def _area_for_mac_lookup(mac_val: str) -> str:
             nmac = normalize_mac(mac_val)
             if not nmac:
                 return ""
             if nmac in conn_area_map:
-                return conn_area_map[nmac]
+                return conn_area_map[nmac] or ""
+            if nmac in ident_area_map:
+                return ident_area_map[nmac] or ""
             if dev_reg is not None and area_by_id:
                 with contextlib.suppress(Exception, TypeError):
                     dentry = dev_reg.async_get_device(
@@ -1880,16 +1923,27 @@ class XiaomiMeshCoordinator:
                         return area_by_id.get(aid, "")
             return ""
 
+        unresolved_proxies: list[str] = []
         for src_map in self._ha_source_rssi.values():
             for ha_src in src_map:
                 if ha_src in proxy_rooms:
                     continue
-                matched_area = _area_for_mac_lookup(ha_src)
-                if not matched_area:
-                    matched_area = name_area_map.get(normalize_room_key(ha_src), "")
+                matched_area = (
+                    _area_for_mac_lookup(ha_src)
+                    or _lookup_unique(ident_area_map, ha_src, slug=True)
+                    or _lookup_unique(name_area_map, ha_src, slug=True)
+                )
                 if matched_area:
                     proxy_rooms[ha_src] = matched_area
                     known_rooms.append(matched_area)
+                elif ha_src not in unresolved_proxies:
+                    unresolved_proxies.append(ha_src)
+
+        client_dinfo_by_key: dict[str, Any] = {}
+        for ckey, cl in getattr(self.pool, "_clients", {}).items():
+            dinfo = getattr(cl, "device_info", None)
+            if dinfo is not None:
+                client_dinfo_by_key[str(ckey)] = (dinfo, getattr(cl, "name", ""))
 
         proxy_status_fn = getattr(self.pool, "proxy_status", None)
         if callable(proxy_status_fn):
@@ -1900,15 +1954,24 @@ class XiaomiMeshCoordinator:
                         continue
                     proom = str(ps.get("room") or "").strip()
                     if not proom:
+                        dinfo_pair = client_dinfo_by_key.get(pkey)
+                        dinfo = dinfo_pair[0] if dinfo_pair is not None else None
+                        cname = str(dinfo_pair[1] or "") if dinfo_pair is not None else ""
                         proom = (
                             _area_for_mac_lookup(str(ps.get("bluetooth_mac_address") or ""))
                             or _area_for_mac_lookup(str(ps.get("mac_address") or ""))
-                            or name_area_map.get(normalize_room_key(str(ps.get("name") or "")), "")
-                            or name_area_map.get(normalize_room_key(str(ps.get("host") or "")), "")
+                            or _area_for_mac_lookup(str(getattr(dinfo, "bluetooth_mac_address", "") or ""))
+                            or _area_for_mac_lookup(str(getattr(dinfo, "mac_address", "") or ""))
+                            or _lookup_unique(ident_area_map, str(ps.get("name") or ""), slug=True)
+                            or _lookup_unique(name_area_map, str(ps.get("name") or ""), slug=True)
+                            or _lookup_unique(name_area_map, cname, slug=True)
+                            or _lookup_unique(name_area_map, str(ps.get("host") or ""), slug=True)
                         )
                     if proom and pkey not in proxy_rooms:
                         proxy_rooms[pkey] = proom
                         known_rooms.append(proom)
+                    elif not proom and pkey not in unresolved_proxies:
+                        unresolved_proxies.append(pkey)
 
         pool_snap = self.pool.snapshot()
         raw_pool_rssi = pool_snap.get("device_rssi")
@@ -1970,6 +2033,14 @@ class XiaomiMeshCoordinator:
                 combined_mb.update(dev_rssi[ident])
             if combined_mb:
                 peers.append(PeerRoomSample(key=mac, room=room_name, proxy_rssi=combined_mb))
+
+        for pkey in unresolved_proxies:
+            if pkey in proxy_rooms:
+                continue
+            inferred_proxy = infer_proxy_room_from_peers((pkey,), peers, known_rooms=known_rooms)
+            if inferred_proxy is not None:
+                proxy_rooms[pkey] = inferred_proxy[0]
+                known_rooms.append(inferred_proxy[0])
 
         return proxy_rooms, dev_rssi, peers, known_rooms, area_reg, dev_reg, area_by_id
 
@@ -2225,6 +2296,7 @@ class XiaomiMeshCoordinator:
             if self.mesh.keys_ready:
                 matched, matched_addr = self.mesh.match_proxy_adv(proxy_bytes, adv_mac=mac)
                 if matched:
+                    self.mesh.note_registered_seen(mac, now=now)
                     for reb in self.mesh.pop_pending_rebinds():
                         reb_dev = self.mesh.devices_by_did.get(str(reb.get("did") or ""))
                         if reb_dev is not None and reb_dev.saved:
@@ -2461,24 +2533,13 @@ class XiaomiMeshCoordinator:
                 self._record_ack_latency(dev.did, (now - tx_ts) * 1000.0, bearer=tx_bearer, proxy_key=tx_proxy)
         else:
             self._cmd_verifier.observe_properties(dev.did, props)
-        if (
-            props
-            and dev.saved
-            and not dev.is_group
-            and not dev.factory_reset_pending
-            and not self.self_healer.has_pending_restore(dev.did)
+        if maybe_update_restore_prefs(dev, self.self_healer):
+            self._runtime_dirty = True
+            self._schedule_runtime_save()
+        if props and not dev.is_group and any(
+            isinstance(p, Mapping) and p.get("siid") == 2 and p.get("piid") == 1 for p in props
         ):
-            new_rprefs = update_device_restore_prefs(
-                dev.spec,
-                dev.last_values,
-                model=dev.model,
-                prev_prefs=dev.restore_prefs,
-                frozen=False,
-            )
-            if new_rprefs != dev.restore_prefs:
-                dev.restore_prefs = new_rprefs
-                self._runtime_dirty = True
-                self._schedule_runtime_save()
+            self._sync_group_state_from_member(dev.did, now)
         if ev_out is not None:
             self._notify_event_listeners(dev, ev_out)
         need_discover = (
@@ -2489,9 +2550,21 @@ class XiaomiMeshCoordinator:
         )
         return bool(props or ev_out is not None or self.is_device_exposed(dev)), dev.did, need_discover
 
-    def _apply_resolved_event_did(self, evt: dict, now: float) -> tuple[bool, str | None]:
-        ok, did, _disc = self._apply_resolved_event_did_info(evt, now)
-        return ok, did
+    def _sync_group_state_from_member(self, member_did: str, now: float) -> None:
+        if not member_did:
+            return
+        for grp in list(self.mesh.devices_by_did.values()):
+            if not grp.is_group or not grp.member_dids or member_did not in grp.member_dids:
+                continue
+            any_on = any(
+                bool(m.last_values.get((2, 1)))
+                for mdid in grp.member_dids
+                if (m := self.mesh.devices_by_did.get(mdid)) is not None
+            )
+            if grp.last_values.get((2, 1)) != any_on:
+                grp.last_values[(2, 1)] = any_on
+                grp.last_seen = now
+                self._notify_listeners(did=grp.did, discover=False)
 
     def _apply_resolved_event(self, evt: dict, now: float) -> bool:
         ok, _did, _disc = self._apply_resolved_event_did_info(evt, now)
@@ -2510,6 +2583,8 @@ class XiaomiMeshCoordinator:
         frame = parse_mibeacon(raw, rssi=rssi, fallback_mac=mac)
         if frame is None:
             return
+        if frame.is_mesh and frame.is_registered:
+            self.mesh.note_registered_seen(frame.mac, now=now)
         if frame.is_mesh and frame.is_unprov:
             self._observe_known_device_reset(frame.mac, kind="xiaomi_fe95", pb_gatt=False)
         if update_nearby:
@@ -3405,7 +3480,10 @@ class XiaomiMeshCoordinator:
                 for dentry in self._iter_dev_registry_entries(self.hass, dev_reg):
                     for c_pair in getattr(dentry, "connections", ()) or ():
                         if isinstance(c_pair, (tuple, list)) and len(c_pair) >= 2:
-                            if normalize_mac(str(c_pair[1] or "")) == nmac:
+                            if (
+                                str(c_pair[0] or "").strip().lower() in ("mac", "bluetooth")
+                                and normalize_mac(str(c_pair[1] or "")) == nmac
+                            ):
                                 matched_entries.append(dentry)
                                 break
             for dentry in matched_entries:
@@ -3595,7 +3673,15 @@ class XiaomiMeshCoordinator:
         if len(adv_svcs) <= 1:
             return list(adv_svcs)
         now = time.monotonic()
-        cluster_pri, cluster_sec = self._elect_ha_adv_roles(adv_svcs, now=now)
+        svcs_key = tuple(adv_svcs)
+        if (
+            self._ha_adv_primary
+            and svcs_key == self._ha_adv_summary_svcs
+            and (now - self._ha_adv_summary_ts) < 10.0
+        ):
+            cluster_pri, cluster_sec = self._ha_adv_primary, self._ha_adv_secondary
+        else:
+            cluster_pri, cluster_sec = self._elect_ha_adv_roles(adv_svcs, now=now)
         rssi_by_svc = self._ha_adv_rssi_for_services(adv_svcs, target_mac)
         akey = target_did.strip() or normalize_mac(target_mac) or target_mac.strip().upper()
         assign_counts: dict[str, int] = {}
@@ -3719,7 +3805,7 @@ class XiaomiMeshCoordinator:
             winners: list[str] = []
             try:
                 while pending:
-                    tmo = 0.15 if winners else None
+                    tmo = 0.06 if winners else None
                     done, pending = await asyncio.wait(pending, timeout=tmo, return_when=asyncio.FIRST_COMPLETED)
                     if not done:
                         break
@@ -3753,18 +3839,6 @@ class XiaomiMeshCoordinator:
             self._schedule_runtime_save()
             return True, winner
         return False, ""
-
-    async def _send_via_ha_esphome_adv_service(
-        self,
-        pdus: list[bytes],
-        *,
-        target_did: str = "",
-        target_mac: str = "",
-    ) -> bool:
-        ok, _winner = await self._send_via_ha_esphome_adv_service_detailed(
-            pdus, target_did=target_did, target_mac=target_mac
-        )
-        return ok
 
     async def _send_any_mesh_pdus(
         self,
@@ -3991,9 +4065,6 @@ class XiaomiMeshCoordinator:
         self._schedule_runtime_save()
         return True
 
-    def _cancel_pending_verify(self, key: tuple[str, int, int]) -> None:
-        self._cmd_verifier.cancel(*key)
-
     def _cancel_device_verifies(self, did: str) -> None:
         self._cmd_verifier.cancel(did)
 
@@ -4036,6 +4107,16 @@ class XiaomiMeshCoordinator:
             return True, detail
         dev.last_values[(siid, piid)] = value
         self._notify_listeners(did=did, discover=False)
+        if is_grp and dev.member_dids:
+            now_grp = time.monotonic()
+            for mdid in dev.member_dids:
+                mdev = self.mesh.devices_by_did.get(mdid)
+                if mdev is not None and not mdev.is_group:
+                    mdev.last_values[(siid, piid)] = value
+                    mdev.last_seen = now_grp
+                    self._notify_listeners(did=mdid, discover=False)
+        elif not is_grp and siid == 2 and piid == 1:
+            self._sync_group_state_from_member(did, time.monotonic())
         if pending is not None and self._running:
             async def _send_retry(entry: PendingCommandVerify, attempt: int) -> bool | None:
                 lock = self._write_locks.setdefault(entry.did, asyncio.Lock())
@@ -4278,8 +4359,12 @@ class XiaomiMeshCoordinator:
         ok, detail = await self._send_any_mesh_pdus(pdus, allow_on_demand=True)
         if ok:
             now = time.monotonic()
+            member_dids: set[str] = set()
+            for dev in self.mesh.devices_by_did.values():
+                if dev.pri_address == addr and dev.is_group and dev.member_dids:
+                    member_dids.update(dev.member_dids)
             for dev in list(self.mesh.devices_by_did.values()):
-                if dev.pri_address != addr:
+                if dev.pri_address != addr and dev.did not in member_dids:
                     continue
                 self.mesh.apply_group_command_state(
                     dev,
@@ -4326,7 +4411,13 @@ class XiaomiMeshCoordinator:
     async def async_query_device_state(self, did: str) -> bool:
         """Send `GET` queries for a device's primary properties, aborting early if GATT drops."""
         dev = self.mesh.devices_by_did.get(did)
-        if dev is None or not self.mesh.keys_ready or dev.pri_address <= 0 or dev.is_group:
+        if (
+            dev is None
+            or not self.mesh.keys_ready
+            or dev.pri_address <= 0
+            or dev.is_group
+            or is_sleepy_mesh_device(dev.model, dev.category, dev.urn)
+        ):
             return False
         props = query_props_for_device(dev)
         sent_any = False
@@ -4356,7 +4447,9 @@ class XiaomiMeshCoordinator:
             self._unreachable_dids.discard(did)
             self.mesh.remove_device(did)
             self.suppressed_dids.add(did)
-            self._write_locks.pop(did, None)
+            lk = self._write_locks.get(did)
+            if lk is not None and not lk.locked():
+                self._write_locks.pop(did, None)
             self._did_listeners.pop(did, None)
 
         removed_macs = [
@@ -4722,6 +4815,7 @@ class XiaomiMeshCoordinator:
         self._runtime_dirty = True
         self._schedule_runtime_save()
         self._recheck_node_identity_matches()
+        self.self_healer.reset_mac_backoff(dev.mac)
         if self.auto_assign_room and not dev.room and not dev.is_group:
             self._schedule_room_assignment()
         self.self_healer.record_recovery(
@@ -4752,9 +4846,14 @@ class XiaomiMeshCoordinator:
         kind: str,
         pb_gatt: bool,
     ) -> None:
+        if self.mesh.has_fresh_registered(mac):
+            return
+        self.mesh.note_unprovisioned_seen(mac)
         dev, newly_marked = self.mesh.mark_device_factory_reset(mac)
         if dev is None:
             return
+        if newly_marked:
+            self.self_healer.reset_mac_backoff(dev.mac)
         snap_prefs = update_device_restore_prefs(
             dev.spec,
             dev.last_values,
@@ -4925,102 +5024,107 @@ class XiaomiMeshCoordinator:
         force: bool = False,
     ) -> dict[str, Any]:
         """Run dual-path self-healing (`0x1827` PB-GATT and LAN Xiaomi gateway `miIO` UDP)."""
-        norm_target = normalize_mac(target_mac) if target_mac else ""
-        pb_healed: list[dict[str, Any]] = []
-        sig_by_mac = {
-            normalize_mac(k): v
-            for k, v in self.all_nearby_unprov_sig.items()
-            if normalize_mac(k)
-        }
-        pb_targets = [
-            dev
-            for dev in list(self.mesh.devices_by_did.values())
-            if dev.saved
-            and not dev.is_group
-            and dev.mac
-            and (dev.factory_reset_pending or (norm_target and dev.mac == norm_target and pb_gatt))
-            and (not norm_target or dev.mac == norm_target)
-            and dev.mac in sig_by_mac
-        ]
-        for dev in pb_targets:
-            old_pri = dev.pri_address
-            self.self_healer.freeze_device_prefs(
-                dev.did,
-                update_device_restore_prefs(
-                    dev.spec,
-                    dev.last_values,
-                    model=dev.model,
-                    prev_prefs=dev.restore_prefs,
-                    frozen=False,
-                ),
-            )
-            try:
-                prov = await self.async_provision_sig_device(
-                    dev.mac,
-                    pri_address=dev.pri_address if dev.pri_address > 0 else self.suggest_next_unicast_address(),
-                    category=dev.category,
+        async with self._self_heal_run_lock:
+            norm_target = normalize_mac(target_mac) if target_mac else ""
+            pb_healed: list[dict[str, Any]] = []
+            sig_by_mac = {
+                normalize_mac(k): v
+                for k, v in self.all_nearby_unprov_sig.items()
+                if normalize_mac(k)
+            }
+            pb_targets = [
+                dev
+                for dev in list(self.mesh.devices_by_did.values())
+                if dev.saved
+                and not dev.is_group
+                and dev.mac
+                and (dev.factory_reset_pending or (norm_target and dev.mac == norm_target and pb_gatt))
+                and (not norm_target or dev.mac == norm_target)
+                and dev.mac in sig_by_mac
+                and not self.mesh.has_fresh_registered(dev.mac)
+                and self.self_healer.can_attempt_mac(dev.mac, kind="pb", force=force)
+            ]
+            for dev in pb_targets:
+                old_pri = dev.pri_address
+                self.self_healer.record_mac_attempt(dev.mac, kind="pb")
+                self.self_healer.freeze_device_prefs(
+                    dev.did,
+                    update_device_restore_prefs(
+                        dev.spec,
+                        dev.last_values,
+                        model=dev.model,
+                        prev_prefs=dev.restore_prefs,
+                        frozen=False,
+                    ),
                 )
-                live_dev = self.mesh.devices_by_did.get(dev.did) or dev
-                new_pri = int(prov.get("pri_address") or live_dev.pri_address)
-                self.self_healer.record_recovery(
-                    did=live_dev.did,
-                    mac=live_dev.mac,
-                    name=live_dev.name,
-                    path="pb_gatt",
-                    gateway="ha_pb_gatt",
-                    old_pri=old_pri,
-                    new_pri=new_pri,
-                )
-                await self._async_restore_healed_switch(live_dev.did)
-                pb_healed.append({"did": live_dev.did, "mac": live_dev.mac, "pri_address": new_pri})
-            except Exception as exc:
-                _LOGGER.debug("HA PB-GATT self-heal failed for %s: %s", dev.mac, exc)
+                try:
+                    prov = await self.async_provision_sig_device(
+                        dev.mac,
+                        pri_address=dev.pri_address if dev.pri_address > 0 else self.suggest_next_unicast_address(),
+                        category=dev.category,
+                    )
+                    live_dev = self.mesh.devices_by_did.get(dev.did) or dev
+                    self.self_healer.reset_mac_backoff(live_dev.mac)
+                    new_pri = int(prov.get("pri_address") or live_dev.pri_address)
+                    self.self_healer.record_recovery(
+                        did=live_dev.did,
+                        mac=live_dev.mac,
+                        name=live_dev.name,
+                        path="pb_gatt",
+                        gateway="ha_pb_gatt",
+                        old_pri=old_pri,
+                        new_pri=new_pri,
+                    )
+                    await self._async_restore_healed_switch(live_dev.did)
+                    pb_healed.append({"did": live_dev.did, "mac": live_dev.mac, "pri_address": new_pri})
+                except Exception as exc:
+                    _LOGGER.debug("HA PB-GATT self-heal failed for %s: %s", dev.mac, exc)
 
-        gw_res: dict[str, Any] = {"ok": True, "scanned_gateways": 0, "matched_macs": [], "bound": []}
-        if self._mesh_gateways:
-            known_by_mac: dict[str, MeshDevice] = {}
-            for dev in self.mesh.devices_by_did.values():
-                if not dev.saved or dev.is_group or not dev.mac:
-                    continue
-                if norm_target and dev.mac != norm_target:
-                    continue
-                if force or dev.factory_reset_pending or self.auto_self_heal:
-                    known_by_mac[dev.mac] = dev
-            if known_by_mac:
-                gw_res = await self.self_healer.async_scan_and_bind(
-                    self._mesh_gateways,
-                    known_by_mac,
-                    target_mac=norm_target,
-                    force=force,
-                )
-                for b in gw_res.get("bound", []):
-                    bmac = str(b.get("mac") or "")
-                    bdev, _ = self.mesh.mark_device_factory_reset(bmac)
-                    if bdev is not None:
-                        snap_p = update_device_restore_prefs(
-                            bdev.spec,
-                            bdev.last_values,
-                            model=bdev.model,
-                            prev_prefs=bdev.restore_prefs,
-                            frozen=False,
-                        )
-                        if snap_p:
-                            bdev.restore_prefs = snap_p
-                        self.self_healer.freeze_device_prefs(bdev.did, snap_p)
-                        _LOGGER.info(
-                            "Re-bound reset switch %s (%s) via LAN Xiaomi gateway %s",
-                            bdev.name or bdev.did,
-                            bmac,
-                            b.get("gateway_name") or b.get("gateway_ip"),
-                        )
-        self._notify_hub_listeners()
-        return {
-            "ok": True,
-            "pb_gatt_healed": pb_healed,
-            "gateway_bound": gw_res.get("bound", []),
-            "scanned_gateways": int(gw_res.get("scanned_gateways", 0)),
-            "history": list(self.self_healer.history),
-        }
+            gw_res: dict[str, Any] = {"ok": True, "scanned_gateways": 0, "matched_macs": [], "bound": []}
+            if self._mesh_gateways:
+                known_by_mac: dict[str, MeshDevice] = {}
+                for dev in self.mesh.devices_by_did.values():
+                    if not dev.saved or dev.is_group or not dev.mac:
+                        continue
+                    if norm_target and dev.mac != norm_target:
+                        continue
+                    if force or dev.factory_reset_pending or self.auto_self_heal:
+                        known_by_mac[dev.mac] = dev
+                if known_by_mac:
+                    gw_res = await self.self_healer.async_scan_and_bind(
+                        self._mesh_gateways,
+                        known_by_mac,
+                        target_mac=norm_target,
+                        force=force,
+                    )
+                    for b in gw_res.get("bound", []):
+                        bmac = str(b.get("mac") or "")
+                        bdev, _ = self.mesh.mark_device_factory_reset(bmac)
+                        if bdev is not None:
+                            snap_p = update_device_restore_prefs(
+                                bdev.spec,
+                                bdev.last_values,
+                                model=bdev.model,
+                                prev_prefs=bdev.restore_prefs,
+                                frozen=False,
+                            )
+                            if snap_p:
+                                bdev.restore_prefs = snap_p
+                            self.self_healer.freeze_device_prefs(bdev.did, snap_p)
+                            _LOGGER.info(
+                                "Re-bound reset switch %s (%s) via LAN Xiaomi gateway %s",
+                                bdev.name or bdev.did,
+                                bmac,
+                                b.get("gateway_name") or b.get("gateway_ip"),
+                            )
+            self._notify_hub_listeners()
+            return {
+                "ok": True,
+                "pb_gatt_healed": pb_healed,
+                "gateway_bound": gw_res.get("bound", []),
+                "scanned_gateways": int(gw_res.get("scanned_gateways", 0)),
+                "history": list(self.self_healer.history),
+            }
 
     def _has_pending_reset_devices(self) -> bool:
         return any(
@@ -5049,6 +5153,13 @@ class XiaomiMeshCoordinator:
                 if not self._mesh_gateways and not self._has_pending_reset_devices():
                     continue
                 if not any(d.saved and not d.is_group and d.mac for d in self.mesh.devices_by_did.values()):
+                    continue
+                if (
+                    not self._has_pending_reset_devices()
+                    and not self.all_nearby_unprov_xiaomi
+                    and not self.all_nearby_unprov_sig
+                    and not self._unreachable_dids
+                ):
                     continue
                 with contextlib.suppress(Exception):
                     await self.async_run_self_heal(force=False)

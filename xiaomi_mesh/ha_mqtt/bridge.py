@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import itertools
 import json
 import logging
 import os
@@ -225,7 +226,7 @@ class HaMqttBridge:
         model: str = "Xiaomi MiBeacon",
         room: str = "",
     ) -> None:
-        """Publish HA Auto-Discovery (once per entity) and telemetry/event state for a passive BLE device."""
+        """Publish HA Auto-Discovery (updated on schema/room change) and state for a passive BLE device."""
         with self._lock:
             if not self._cfg.get("enabled"):
                 return
@@ -251,23 +252,22 @@ class HaMqttBridge:
             prev_room = self._node_ble_room.get(node, "")
             if clean_room != prev_room:
                 self._node_ble_room[node] = clean_room
-                if prev_room or any(k[0] == node for k in self._discovered):
-                    for dkey, dtopic in list(self._discovered.items()):
-                        if dkey[0] != node:
-                            continue
-                        raw_old = self._discovery_docs.get(dtopic)
-                        if not raw_old:
-                            continue
-                        with contextlib.suppress(ValueError, TypeError):
-                            parsed = json.loads(raw_old.decode("utf-8"))
-                            if isinstance(parsed, dict) and isinstance(parsed.get("device"), dict):
-                                if clean_room:
-                                    parsed["device"]["suggested_area"] = clean_room
-                                else:
-                                    parsed["device"].pop("suggested_area", None)
-                                raw_new = encode_discovery_doc(parsed)
-                                self._discovery_docs[dtopic] = raw_new
-                                self._pending_discovery[dtopic] = raw_new
+                for dkey, dtopic in self._discovered.items():
+                    if dkey[0] != node:
+                        continue
+                    raw_old = self._discovery_docs.get(dtopic)
+                    if not raw_old:
+                        continue
+                    with contextlib.suppress(ValueError, TypeError):
+                        parsed = json.loads(raw_old.decode("utf-8"))
+                        if isinstance(parsed, dict) and isinstance(parsed.get("device"), dict):
+                            if clean_room:
+                                parsed["device"]["suggested_area"] = clean_room
+                            else:
+                                parsed["device"].pop("suggested_area", None)
+                            raw_new = encode_discovery_doc(parsed)
+                            self._discovery_docs[dtopic] = raw_new
+                            self._pending_discovery[dtopic] = raw_new
             device_obj: dict[str, object] | None = None
 
             def _get_device_obj() -> dict[str, object]:
@@ -1046,7 +1046,7 @@ class HaMqttBridge:
         with self._lock:
             disc_prefix, topic_prefix, _ = self._topic_prefixes_locked()
 
-        # Home Assistant birth message -> re-announce all discovery docs & states
+        # Home Assistant birth message -> re-announce discovery docs (and trigger on_connect state republish)
         if topic == f"{disc_prefix}/status":
             if payload.decode("utf-8", errors="replace").strip().lower() == "online":
                 self._requeue_all_discovery()
@@ -1390,7 +1390,7 @@ class HaMqttBridge:
                         with self._lock:
                             if not self._pending_discovery:
                                 break
-                            disc_batch = list(self._pending_discovery.items())[:16]
+                            disc_batch = list(itertools.islice(self._pending_discovery.items(), 16))
                         wire_disc = b"".join(build_mqtt_publish(t, p, retain=True) for t, p in disc_batch)
                         self._send_all_blocking(sock, wire_disc)
                         with self._lock:

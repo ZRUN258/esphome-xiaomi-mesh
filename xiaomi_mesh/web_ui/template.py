@@ -1080,6 +1080,8 @@ const state = {
   _scrollTimer: null,
   _pendingStatus: null,
   activeTab: 'devices',
+  staleTabs: { devices: false, onboard: false, deploy: false, system: false },
+  deployPreviewsLoaded: false,
   espMode: 'full',
   espSource: 'github',
   espSyntax: 'actions',
@@ -1277,6 +1279,15 @@ function selectTab(tabKey, { focusTab = false, scrollTab = true } = {}){
     }
   }
   state.activeTab = tabKey;
+  if(tabKey === 'deploy' && !state.deployPreviewsLoaded){
+    state.deployPreviewsLoaded = true;
+    generateEspYamlPreview();
+    generateDockerPreview();
+  }
+  if(state.status && state.staleTabs[tabKey]){
+    state.staleTabs[tabKey] = false;
+    renderTabSection(state.status, tabKey);
+  }
   if(matchedBtn){
     if(scrollTab && typeof matchedBtn.scrollIntoView === 'function'){
       try{ matchedBtn.scrollIntoView({ block: 'nearest', inline: 'nearest', container: 'nearest' }); }
@@ -1919,8 +1930,12 @@ function patchCellHtml(td, html, label=''){
 function patchKeyedRows(tbodyId, items, getKey, colSpan, emptyText, renderCells, skipCellFn){
   const tbody = $(tbodyId);
   if(!tbody) return;
-  const tbl = tbody.closest('table');
-  const colLabels = tbl ? Array.from(tbl.querySelectorAll('thead th')).map(th => th.textContent.trim()) : [];
+  let colLabels = tbody._colLabels;
+  if(!colLabels){
+    const tbl = tbody.closest('table');
+    colLabels = tbl ? Array.from(tbl.querySelectorAll('thead th')).map(th => th.textContent.trim()) : [];
+    tbody._colLabels = colLabels;
+  }
   if(!items || !items.length){
     if(!tbody.querySelector('tr[data-empty="1"]')){
       tbody.innerHTML = `<tr data-empty="1"><td colspan="${colSpan}" class="muted">${esc(emptyText)}</td></tr>`;
@@ -1979,7 +1994,8 @@ function patchMeshDevices(devices, statusObj){
 
   if(!filtered.length){
     const msg = devices.length ? '没有匹配筛选条件的设备' : '尚未添加 Mesh 设备：点右上角「按键识别添加开关 / 灯」，按一下领普开关即可自动识别保存！';
-    if(!tbody.querySelector('tr[data-empty="1"]') || tbody.querySelector('tr[data-empty="1"]').textContent !== msg){
+    const curEmpty = tbody.querySelector('tr[data-empty="1"]');
+    if(!curEmpty || curEmpty.textContent !== msg){
       tbody.innerHTML = `<tr data-empty="1"><td colspan="6" class="muted">${esc(msg)}</td></tr>`;
     }
     return;
@@ -2027,7 +2043,10 @@ function patchMeshDevices(devices, statusObj){
         ? `<div class="mono">${esc(fmtHexAddr(d.pri_address))}</div><div class="muted">Mesh 组播</div>`
         : `<div class="mono">${esc(d.mac || fmtAddrSpan(d.pri_address, d.ele_num))}</div>${d.mac ? `<div class="muted mono">内部 ${esc(fmtAddrSpan(d.pri_address, d.ele_num))}</div>` : ''}`);
 
-    const rssiSample = bestRssiForKeys(statusObj, [d.did, d.mac]);
+    const preSample = (d.proxy_rssi && d.best_proxy && d.proxy_rssi[d.best_proxy])
+      ? { proxy: d.best_proxy, ...d.proxy_rssi[d.best_proxy] }
+      : null;
+    const rssiSample = preSample || bestRssiForKeys(statusObj, [d.did, d.mac]);
     const sigHtml = isGroup
       ? '<span class="muted">Mesh 组播</span>'
       : formatSignalCell(rssiSample, d.last_proxy || '');
@@ -2038,7 +2057,9 @@ function patchMeshDevices(devices, statusObj){
     patchCellHtml(tr.cells[3], `<div class="muted" style="margin-bottom:3px">${isGroup ? `${esc(d.category)} (组控)` : `${esc(d.category)} (${d.ele_num}路)`}</div>${fmtValues(d)}`, colLabels[3]);
 
     const ctrlCell = tr.cells[4];
-    ctrlCell.setAttribute('data-label', colLabels[4]);
+    if(ctrlCell.getAttribute('data-label') !== colLabels[4]){
+      ctrlCell.setAttribute('data-label', colLabels[4]);
+    }
     if(pending){
       ctrlCell._ctrlBox = null;
       patchCellHtml(ctrlCell, `<button type="button" class="sm primary" data-act="bind-learn" data-did="${did}" data-name="${esc(d.name)}">按键绑定</button>`, colLabels[4]);
@@ -2057,12 +2078,14 @@ function patchMeshDevices(devices, statusObj){
         ctrlCell.appendChild(box);
         ctrlCell._ctrlBox = box;
       }
-      const primHtml = renderPrimaryControls(d);
       const actEl = document.activeElement;
       const primFocused = !!(actEl && box._prim.contains(actEl) && (actEl.tagName === 'INPUT' || actEl.tagName === 'SELECT'));
-      if(!primFocused && box._prim._h !== primHtml){
-        box._prim.innerHTML = primHtml;
-        box._prim._h = primHtml;
+      if(!primFocused){
+        const primHtml = renderPrimaryControls(d);
+        if(box._prim._h !== primHtml){
+          box._prim.innerHTML = primHtml;
+          box._prim._h = primHtml;
+        }
       }
       patchSpecDetails(box, d);
     }
@@ -2273,240 +2296,252 @@ function applyStatus(s){
     `<div class="banner ${esc(d.level)}">${esc(d.message)}</div>`
   ).join(''));
 
-  // Proxies table
-  const conflictTip = 'ESPHome 蓝牙代理同一时间仅允许单个原始广播订阅者（如 HA 内置 ESPHome / Xiaomi BLE 正在使用）。建议在 HA 中安装本项目的 HACS 集成以零冲突共享 HA 蓝牙管线。';
-  patchKeyedRows(
-    'proxyList',
-    s.pool.proxies || [],
-    p => `${p.host}:${p.port}`,
-    4,
-    '尚未添加 ESPHome 代理',
-    (p, idx) => {
-      const tipId = `proxyConflictTip_${idx}`;
-      const conflictBadge = p.subscription_conflict
-        ? ` <span class="pill warn" title="${esc(conflictTip)}">订阅冲突</span>`
-          + `<button type="button" class="sm tip-btn" interestfor="${tipId}" popovertarget="${tipId}" popovertargetaction="show" aria-expanded="false" aria-label="查看 ${esc(p.name)} 订阅冲突说明">?</button>`
-          + `<div id="${tipId}" popover="hint" role="tooltip" class="tip-pop">${esc(conflictTip)}</div>`
-        : '';
-      const txArgs = Array.isArray(p.adv_tx_args) && p.adv_tx_args.length ? ` (${p.adv_tx_args.join(',')})` : '';
-      const rttTxt = typeof p.rtt_ms === 'number' ? `RTT ${p.rtt_ms}ms` : '';
-      const ackTxt = typeof p.ema_ack_ms === 'number' ? `ACK ${p.ema_ack_ms}ms` : '';
-      const emaTxt = typeof p.ema_rssi === 'number' ? `EMA ${p.ema_rssi}dBm` : '';
-      const assignTxt = typeof p.assigned_devices === 'number' && p.assigned_devices > 0 ? `归属 ${p.assigned_devices} 台` : '';
-      const srTxt = typeof p.success_rate === 'number' ? `成功率 ${Math.round(p.success_rate * 100)}%` : '';
-      const metrics = [rttTxt, ackTxt, emaTxt, assignTxt, srTxt].filter(Boolean).join(' · ');
-      const pKey = p.key || `${p.host}:${p.port}`;
-      const roomTag = p.room ? ` <span class="pill info">${esc(p.room)}</span>` : '';
-      const roleMap = {
-        primary: ['主节点', 'ok'],
-        secondary: ['备协同', 'info'],
-        follower: ['从节点', ''],
-        standby: ['待命', 'warn'],
-      };
-      const rInfo = p.role && roleMap[p.role] ? roleMap[p.role] : null;
-      const rTitle = rInfo ? `${rInfo[0]}${typeof p.election_score === 'number' ? ` · 评分 ${p.election_score}` : ''}` : '';
-      const roleBadge = rInfo ? ` <span class="pill ${rInfo[1]}" title="${esc(rTitle)}">${esc(rInfo[0])}</span>` : '';
-      return [
-        `<div>${esc(p.name)}${roleBadge}${roomTag}${p.supports_adv_tx ? ` <span class="pill ok">0x2A TX${esc(txArgs)}</span>` : ''}</div>`,
-        `<div class="mono">${esc(p.host)}:${p.port}</div>${metrics ? `<div class="muted mono">${esc(metrics)}</div>` : ''}`,
-        `<div class="btn-group"><span class="pill ${p.connected ? 'ok' : 'warn'}">${p.connected ? `在线 · 广播 ${p.adv_count} · 槽 ${p.connections_free}/${p.connections_limit}` : esc(p.last_error || '连接中')}</span>${conflictBadge}</div>`,
-        `<div class="btn-group"><button type="button" class="sm" data-act="test-tx" data-proxy="${esc(pKey)}">⚡ 自检</button><button type="button" class="sm danger" data-act="del-proxy" data-host="${esc(p.host)}" data-port="${p.port}">删</button></div>`,
-      ];
-    },
-    (td, colIdx) => colIdx === 2 && !!(td.querySelector(':popover-open') || (document.activeElement && td.contains(document.activeElement))),
-  );
-
-  // Mesh key summary
-  const m = s.mesh;
-  const st = s.pool.stats || {};
-  const ctlHex = fmtHexAddr(m.unicast_address || 1);
-  setHtmlIfChanged('meshSummary', m.keys_ready
-    ? `状态: <b style="color:var(--ok)">已就绪</b> · 控制地址: <span class="mono">${ctlHex}</span> · NetworkID: <span class="mono">${esc(m.network_id)}</span> · NID: <span class="mono">0x${m.nid.toString(16)}</span> · IV: ${m.iv_index} · SEQ: ${m.seq} · 收包 GATT:${st.mesh_gatt_rx || 0} / 0x2A:${st.mesh_adv_rx || 0}${st.mesh_adv_rx_unmatched ? ` (<span style="color:var(--warn)">未解密:${st.mesh_adv_rx_unmatched}</span>)` : ''}`
-    : '状态: <b style="color:var(--warn)">未配置 NetKey / AppKey</b>');
-  if(!state.dirty.meshKeys){
-    if(document.activeElement !== $('ivIndex')) setFieldPreservingCaret($('ivIndex'), m.iv_index);
-    if(document.activeElement !== $('uniAddr')) setFieldPreservingCaret($('uniAddr'), m.unicast_address > 1 ? ctlHex : String(m.unicast_address));
-  }
-
-  // Batch-save discovery banner
-  const nb = s.pool.nearby || {};
-  const unsavedMesh = (m.devices || []).filter(d => !d.saved);
-  const readyBle = (nb.mibeacon || []).filter(b => !b.saved && !b.encrypted);
-  const batchBanner = $('batchSaveBanner');
-  if(batchBanner){
-    if(unsavedMesh.length || readyBle.length){
-      batchBanner.hidden = false;
-      setTextIfChanged('batchSaveDesc', `发现未保存设备：Mesh ${unsavedMesh.length} 台、免密被动 BLE ${readyBle.length} 台，可一键批量保存并推送至 Home Assistant。`);
-    }else{
-      batchBanner.hidden = true;
-    }
-  }
-
-  const aarChk = $('chkAutoAssignRoom');
-  const adbChk = $('chkAutoDiscoverBle');
-  const ashChk = $('chkAutoSelfHeal');
-  if(aarChk && document.activeElement !== aarChk){
-    aarChk.checked = !(s.config && s.config.mesh && s.config.mesh.auto_assign_room === false);
-  }
-  if(adbChk && document.activeElement !== adbChk){
-    adbChk.checked = !!(s.config && s.config.mibeacon && s.config.mibeacon.auto_discover_ble);
-  }
-  if(ashChk && document.activeElement !== ashChk){
-    ashChk.checked = !(s.config && s.config.mesh && s.config.mesh.auto_self_heal === false);
-  }
-
-  const gwListEl = $('gwList');
-  if(gwListEl){
-    const gws = (s.self_heal && s.self_heal.gateways) || (s.config && s.config.mesh_gateways) || [];
-    if(!gws.length){
-      setHtmlIfChanged('gwList', '<span class="muted">未配置局域网小米网关（仅标准 0x1827 设备自动 PB-GATT 自愈）</span>');
-    }else{
-      setHtmlIfChanged('gwList', gws.map(g => (
-        `<span class="pill ok">${esc(g.name || g.ip)} · ${esc(g.ip)}${g.model ? ' · ' + esc(g.model) : ''}`
-        + ` <button type="button" class="sm" data-act="del-gw" data-ip="${esc(g.ip)}" aria-label="删除网关">×</button></span>`
-      )).join(' '));
-    }
-  }
-  const shHistEl = $('selfHealHistory');
-  if(shHistEl){
-    const hist = (s.self_heal && s.self_heal.history) || [];
-    if(!hist.length){
-      setTextIfChanged('selfHealHistory', '近期无自愈记录');
-    }else{
-      const recent = hist.slice(-4).reverse().map(h => {
-        const extras = [];
-        if(h.restored_flex) extras.push('凌动已恢复');
-        if(h.restored_power_on) extras.push('上电状态已恢复');
-        const extraTxt = extras.length ? `（${extras.join('、')}）` : '';
-        return `${h.name || h.mac} [${h.path}]${extraTxt}`;
-      });
-      setTextIfChanged('selfHealHistory', '最近自愈: ' + recent.join(' | '));
-    }
-  }
-
-  // Nearby discovery tables
-  setTextIfChanged(
-    'nearbyStats',
-    `累计广播 ${st.adv_total || 0} · 0x1828:${(nb.mesh_proxies||[]).length} · 0x1827:${(nb.unprov_sig||[]).length} · 被动传感器:${(nb.mibeacon||[]).length}`
-  );
-
-  patchKeyedRows(
-    'unprovSigList',
-    nb.unprov_sig || [],
-    u => u.mac,
-    4,
-    '暂未扫到待配网 0x1827 标准 SIG Mesh 设备',
-    u => [
-      `<div class="mono">${esc(u.mac)}</div><div class="muted">${esc(u.local_name || (u.uuid ? 'UUID:' + u.uuid.slice(0,12) + '…' : 'SIG PB-GATT'))}</div>`,
-      rssiQualityBadge(u.rssi),
-      `<span class="muted">${esc(u.proxy)}</span>`,
-      `<button type="button" class="sm primary" data-act="open-prov" data-mac="${esc(u.mac)}" data-proxy="${esc(u.proxy)}" data-name="${esc(u.local_name || '')}">一键离线配网</button>`,
-    ],
-  );
-
-  patchKeyedRows(
-    'nearbyProxyList',
-    nb.mesh_proxies || [],
-    p => p.mac,
-    4,
-    '暂未扫到 0x1828 Mesh Proxy 节点',
-    p => [
-      `<div class="mono">${esc(p.mac)}</div>${p.saved_name ? `<div class="muted">${esc(p.saved_name)}</div>` : ''}`,
-      `<span class="mono">${esc(p.network_id || (p.id_type === 1 ? 'NodeIdentity' : '--'))}</span>`,
-      rssiQualityBadge(p.rssi),
-      `<div class="btn-group">${p.matches_network
-        ? `<span class="pill ok">已匹配</span><button type="button" class="sm" data-act="fill-mesh-mac" data-mac="${esc(p.mac)}">按 MAC 添加</button>`
-        : (m.keys_ready ? (p.is_saved_device ? '<span class="pill err">自家设备·密钥不匹配</span>' : '<span class="pill warn">其他网络/邻居</span>') : '<span class="pill warn">未配密钥</span>')}</div>`,
-    ],
-  );
-
-  patchKeyedRows(
-    'unprovMiList',
-    nb.unprov_xiaomi || [],
-    u => u.mac,
-    4,
-    '暂未扫到小米待入网设备',
-    u => [
-      `<span class="mono">${esc(u.mac)}</span>`,
-      `<span class="mono">${u.pdid}</span>`,
-      rssiQualityBadge(u.rssi),
-      '<span class="muted">小米原厂待入网（需先在米家/XiaomiHub 入网）</span>',
-    ],
-  );
-
-  patchKeyedRows(
-    'nearbyMbList',
-    nb.mibeacon || [],
-    b => b.mac,
-    5,
-    '暂未扫到被动 BLE / MiBeacon 传感器',
-    b => {
-      const info = inferPassiveBrandInfo(b);
-      const dispName = b.saved_name || b.local_name || `${info.brand} ${String(b.mac || '').slice(-5)}`;
-      const age = fmtAgeShort(b.age_s);
-      const sigExtra = [b.proxy, age].filter(Boolean).join(' · ');
-      const roomBadge = b.room
-        ? `<span class="pill ok">房间: ${esc(b.room)}</span>`
-        : (b.predicted_room ? `<span class="pill info">预计: ${esc(b.predicted_room)}</span>` : '');
-      const roomTarget = esc(b.room || b.predicted_room || '');
-      return [
-        `<div class="mono">${esc(b.mac)}</div><div class="btn-group" style="margin-top:3px"><span class="pill info">${esc(info.brand)}</span><span class="pill mono">${esc(info.proto)}</span>${b.pdid ? `<span class="muted mono">PDID ${b.pdid}</span>` : ''}${roomBadge}</div>`,
-        `<div class="btn-group">${formatReadingsPreview(b.readings)}</div>`,
-        `<div>${rssiQualityBadge(b.rssi)}</div>${sigExtra ? `<div class="muted mono" style="margin-top:3px">${esc(sigExtra)}</div>` : ''}`,
-        b.saved ? '<span class="pill ok">已添加</span>' : (b.encrypted ? '<span class="pill warn">加密·缺Key</span>' : '<span class="pill info">明文·可免密直连</span>'),
-        b.saved
-          ? `<button type="button" class="sm" data-act="fill-mb" data-mac="${esc(b.mac)}" data-name="${esc(dispName)}" data-room="${roomTarget}">编辑密钥</button>`
-          : (b.encrypted
-            ? `<button type="button" class="sm" data-act="fill-mb" data-mac="${esc(b.mac)}" data-name="${esc(dispName)}" data-room="${roomTarget}">填入表单</button>`
-            : `<div class="btn-group"><button type="button" class="sm primary" data-act="quick-save-mb" data-mac="${esc(b.mac)}" data-name="${esc(dispName)}" data-room="${roomTarget}">立即接入</button><button type="button" class="sm" data-act="fill-mb" data-mac="${esc(b.mac)}" data-name="${esc(dispName)}" data-room="${roomTarget}">填入表单</button></div>`),
-      ];
-    },
-  );
-
-  // Mesh devices table
-  patchMeshDevices(s.mesh.devices || [], s);
-
   // Sync live Learn Mode dialog if open
   renderLearnState(s.mesh.learn);
 
-  // Saved MiBeacon table
-  const q = ($('devSearchInp') ? $('devSearchInp').value : '').trim().toLowerCase();
-  const nbByMac = {};
-  for(const item of (nb.mibeacon || [])) nbByMac[item.mac] = item;
-  const mbFiltered = (s.mibeacon || []).filter(b => {
-    if(!q) return true;
-    return [b.name, b.mac, b.model, b.room].filter(Boolean).join(' ').toLowerCase().includes(q);
-  });
-  patchKeyedRows(
-    'mbDevs',
-    mbFiltered,
-    b => b.mac,
-    5,
-    (s.mibeacon || []).length ? '没有匹配筛选条件的传感器' : '暂无已保存的被动 BLE / MiBeacon 传感器',
-    b => {
-      const nbMatch = nbByMac[b.mac];
-      const rssiSample = bestRssiForKeys(s, [b.mac]) || (nbMatch ? { rssi: nbMatch.rssi, last_rssi: nbMatch.rssi, proxy: nbMatch.proxy, age_s: nbMatch.age_s, source: 'ble_passive' } : null);
-      return [
-        `<div>${esc(b.name)}${b.room ? ` <span class="pill ok">${esc(b.room)}</span>` : ''}</div>${b.model ? `<div class="muted mono">${esc(b.model)}</div>` : ''}`,
-        `<div class="mono">${esc(b.mac)}</div><div style="margin-top:3px">${b.has_beaconkey ? '<span class="pill ok">已配Key</span>' : '<span class="pill">明文</span>'}</div>`,
-        formatSignalCell(rssiSample),
-        `<div class="btn-group">${formatReadingsPreview(b.readings)}</div>`,
-        `<div class="btn-group"><button type="button" class="sm" data-act="fill-mb" data-mac="${esc(b.mac)}" data-name="${esc(b.name || '')}" data-room="${esc(b.room || '')}">编辑</button><button type="button" class="sm danger" data-act="del-mb" data-mac="${esc(b.mac)}">删</button></div>`,
-      ];
-    },
-  );
+  const curTab = state.activeTab || 'devices';
+  for(const tk of ['devices', 'onboard', 'deploy', 'system']){
+    state.staleTabs[tk] = (tk !== curTab);
+  }
+  renderTabSection(s, curTab);
+}
 
-  // Sync MQTT fields only when form is not dirty
-  const mq = s.config.mqtt;
-  if(!state.dirty.mqtt){
-    if(document.activeElement !== $('mHost')) setFieldPreservingCaret($('mHost'), mq.host || '');
-    if(document.activeElement !== $('mPort')) setFieldPreservingCaret($('mPort'), mq.port || 1883);
-    if(document.activeElement !== $('mUser')) setFieldPreservingCaret($('mUser'), mq.username || '');
-    if(document.activeElement !== $('mEn')) $('mEn').checked = !!mq.enabled;
-    if(document.activeElement !== $('mTls')) $('mTls').checked = !!mq.tls;
+function renderTabSection(s, tabKey){
+  if(!s) return;
+  const m = s.mesh || {};
+  const st = (s.pool && s.pool.stats) || {};
+  const nb = (s.pool && s.pool.nearby) || {};
+
+  if(tabKey === 'deploy'){
+    const conflictTip = 'ESPHome 蓝牙代理同一时间仅允许单个原始广播订阅者（如 HA 内置 ESPHome / Xiaomi BLE 正在使用）。建议在 HA 中安装本项目的 HACS 集成以零冲突共享 HA 蓝牙管线。';
+    patchKeyedRows(
+      'proxyList',
+      (s.pool && s.pool.proxies) || [],
+      p => `${p.host}:${p.port}`,
+      4,
+      '尚未添加 ESPHome 代理',
+      (p, idx) => {
+        const tipId = `proxyConflictTip_${idx}`;
+        const conflictBadge = p.subscription_conflict
+          ? ` <span class="pill warn" title="${esc(conflictTip)}">订阅冲突</span>`
+            + `<button type="button" class="sm tip-btn" interestfor="${tipId}" popovertarget="${tipId}" popovertargetaction="toggle" aria-expanded="false" aria-label="查看 ${esc(p.name)} 订阅冲突说明">?</button>`
+            + `<div id="${tipId}" popover="hint" role="tooltip" class="tip-pop">${esc(conflictTip)}</div>`
+          : '';
+        const txArgs = Array.isArray(p.adv_tx_args) && p.adv_tx_args.length ? ` (${p.adv_tx_args.join(',')})` : '';
+        const rttTxt = typeof p.rtt_ms === 'number' ? `RTT ${p.rtt_ms}ms` : '';
+        const ackTxt = typeof p.ema_ack_ms === 'number' ? `ACK ${p.ema_ack_ms}ms` : '';
+        const emaTxt = typeof p.ema_rssi === 'number' ? `EMA ${p.ema_rssi}dBm` : '';
+        const assignTxt = typeof p.assigned_devices === 'number' && p.assigned_devices > 0 ? `归属 ${p.assigned_devices} 台` : '';
+        const srTxt = typeof p.success_rate === 'number' ? `成功率 ${Math.round(p.success_rate * 100)}%` : '';
+        const metrics = [rttTxt, ackTxt, emaTxt, assignTxt, srTxt].filter(Boolean).join(' · ');
+        const pKey = p.key || `${p.host}:${p.port}`;
+        const roomTag = p.room ? ` <span class="pill info">${esc(p.room)}</span>` : '';
+        const roleMap = {
+          primary: ['主节点', 'ok'],
+          secondary: ['备协同', 'info'],
+          follower: ['从节点', ''],
+          standby: ['待命', 'warn'],
+        };
+        const rInfo = p.role && roleMap[p.role] ? roleMap[p.role] : null;
+        const rTitle = rInfo ? `${rInfo[0]}${typeof p.election_score === 'number' ? ` · 评分 ${p.election_score}` : ''}` : '';
+        const roleBadge = rInfo ? ` <span class="pill ${rInfo[1]}" title="${esc(rTitle)}">${esc(rInfo[0])}</span>` : '';
+        return [
+          `<div>${esc(p.name)}${roleBadge}${roomTag}${p.supports_adv_tx ? ` <span class="pill ok">0x2A TX${esc(txArgs)}</span>` : ''}</div>`,
+          `<div class="mono">${esc(p.host)}:${p.port}</div>${metrics ? `<div class="muted mono">${esc(metrics)}</div>` : ''}`,
+          `<div class="btn-group"><span class="pill ${p.connected ? 'ok' : 'warn'}">${p.connected ? `在线 · 广播 ${p.adv_count} · 槽 ${p.connections_free}/${p.connections_limit}` : esc(p.last_error || '连接中')}</span>${conflictBadge}</div>`,
+          `<div class="btn-group"><button type="button" class="sm" data-act="test-tx" data-proxy="${esc(pKey)}">⚡ 自检</button><button type="button" class="sm danger" data-act="del-proxy" data-host="${esc(p.host)}" data-port="${p.port}">删</button></div>`,
+        ];
+      },
+      (td, colIdx) => colIdx === 2 && !!(td.querySelector(':popover-open') || (document.activeElement && td.contains(document.activeElement))),
+    );
+    return;
   }
 
-  patchEvtLog(s.recent_events || []);
+  if(tabKey === 'onboard'){
+    const ctlHex = fmtHexAddr(m.unicast_address || 1);
+    setHtmlIfChanged('meshSummary', m.keys_ready
+      ? `状态: <b style="color:var(--ok)">已就绪</b> · 控制地址: <span class="mono">${ctlHex}</span> · NetworkID: <span class="mono">${esc(m.network_id)}</span> · NID: <span class="mono">0x${m.nid.toString(16)}</span> · IV: ${m.iv_index} · SEQ: ${m.seq} · 收包 GATT:${st.mesh_gatt_rx || 0} / 0x2A:${st.mesh_adv_rx || 0}${st.mesh_adv_rx_unmatched ? ` (<span style="color:var(--warn)">未解密:${st.mesh_adv_rx_unmatched}</span>)` : ''}`
+      : '状态: <b style="color:var(--warn)">未配置 NetKey / AppKey</b>');
+    if(!state.dirty.meshKeys){
+      if(document.activeElement !== $('ivIndex')) setFieldPreservingCaret($('ivIndex'), m.iv_index);
+      if(document.activeElement !== $('uniAddr')) setFieldPreservingCaret($('uniAddr'), m.unicast_address > 1 ? ctlHex : String(m.unicast_address));
+    }
+
+    const aarChk = $('chkAutoAssignRoom');
+    const adbChk = $('chkAutoDiscoverBle');
+    const ashChk = $('chkAutoSelfHeal');
+    if(aarChk && document.activeElement !== aarChk){
+      aarChk.checked = !(s.config && s.config.mesh && s.config.mesh.auto_assign_room === false);
+    }
+    if(adbChk && document.activeElement !== adbChk){
+      adbChk.checked = !!(s.config && s.config.mibeacon && s.config.mibeacon.auto_discover_ble);
+    }
+    if(ashChk && document.activeElement !== ashChk){
+      ashChk.checked = !(s.config && s.config.mesh && s.config.mesh.auto_self_heal === false);
+    }
+
+    const gwListEl = $('gwList');
+    if(gwListEl){
+      const gws = (s.self_heal && s.self_heal.gateways) || (s.config && s.config.mesh_gateways) || [];
+      if(!gws.length){
+        setHtmlIfChanged('gwList', '<span class="muted">未配置局域网小米网关（仅标准 0x1827 设备自动 PB-GATT 自愈）</span>');
+      }else{
+        setHtmlIfChanged('gwList', gws.map(g => (
+          `<span class="pill ok">${esc(g.name || g.ip)} · ${esc(g.ip)}${g.model ? ' · ' + esc(g.model) : ''}`
+          + ` <button type="button" class="sm" data-act="del-gw" data-ip="${esc(g.ip)}" aria-label="删除网关">×</button></span>`
+        )).join(' '));
+      }
+    }
+    const shHistEl = $('selfHealHistory');
+    if(shHistEl){
+      const hist = (s.self_heal && s.self_heal.history) || [];
+      if(!hist.length){
+        setTextIfChanged('selfHealHistory', '近期无自愈记录');
+      }else{
+        const recent = hist.slice(-4).reverse().map(h => {
+          const extras = [];
+          if(h.restored_flex) extras.push('凌动已恢复');
+          if(h.restored_power_on) extras.push('上电状态已恢复');
+          const extraTxt = extras.length ? `（${extras.join('、')}）` : '';
+          return `${h.name || h.mac} [${h.path}]${extraTxt}`;
+        });
+        setTextIfChanged('selfHealHistory', '最近自愈: ' + recent.join(' | '));
+      }
+    }
+
+    setTextIfChanged(
+      'nearbyStats',
+      `累计广播 ${st.adv_total || 0} · 0x1828:${(nb.mesh_proxies||[]).length} · 0x1827:${(nb.unprov_sig||[]).length} · 被动传感器:${(nb.mibeacon||[]).length}`
+    );
+
+    patchKeyedRows(
+      'unprovSigList',
+      nb.unprov_sig || [],
+      u => u.mac,
+      4,
+      '暂未扫到待配网 0x1827 标准 SIG Mesh 设备',
+      u => [
+        `<div class="mono">${esc(u.mac)}</div><div class="muted">${esc(u.local_name || (u.uuid ? 'UUID:' + u.uuid.slice(0,12) + '…' : 'SIG PB-GATT'))}</div>`,
+        rssiQualityBadge(u.rssi),
+        `<span class="muted">${esc(u.proxy)}</span>`,
+        `<button type="button" class="sm primary" data-act="open-prov" data-mac="${esc(u.mac)}" data-proxy="${esc(u.proxy)}" data-name="${esc(u.local_name || '')}">一键离线配网</button>`,
+      ],
+    );
+
+    patchKeyedRows(
+      'nearbyProxyList',
+      nb.mesh_proxies || [],
+      p => p.mac,
+      4,
+      '暂未扫到 0x1828 Mesh Proxy 节点',
+      p => [
+        `<div class="mono">${esc(p.mac)}</div>${p.saved_name ? `<div class="muted">${esc(p.saved_name)}</div>` : ''}`,
+        `<span class="mono">${esc(p.network_id || (p.id_type === 1 ? 'NodeIdentity' : '--'))}</span>`,
+        rssiQualityBadge(p.rssi),
+        `<div class="btn-group">${p.matches_network
+          ? `<span class="pill ok">已匹配</span><button type="button" class="sm" data-act="fill-mesh-mac" data-mac="${esc(p.mac)}">按 MAC 添加</button>`
+          : (m.keys_ready ? (p.is_saved_device ? '<span class="pill err">自家设备·密钥不匹配</span>' : '<span class="pill warn">其他网络/邻居</span>') : '<span class="pill warn">未配密钥</span>')}</div>`,
+      ],
+    );
+
+    patchKeyedRows(
+      'unprovMiList',
+      nb.unprov_xiaomi || [],
+      u => u.mac,
+      4,
+      '暂未扫到小米待入网设备',
+      u => [
+        `<span class="mono">${esc(u.mac)}</span>`,
+        `<span class="mono">${u.pdid}</span>`,
+        rssiQualityBadge(u.rssi),
+        '<span class="muted">小米原厂待入网（需先在米家/XiaomiHub 入网）</span>',
+      ],
+    );
+
+    patchKeyedRows(
+      'nearbyMbList',
+      nb.mibeacon || [],
+      b => b.mac,
+      5,
+      '暂未扫到被动 BLE / MiBeacon 传感器',
+      b => {
+        const info = inferPassiveBrandInfo(b);
+        const dispName = b.saved_name || b.local_name || `${info.brand} ${String(b.mac || '').slice(-5)}`;
+        const age = fmtAgeShort(b.age_s);
+        const sigExtra = [b.proxy, age].filter(Boolean).join(' · ');
+        const roomBadge = b.room
+          ? `<span class="pill ok">房间: ${esc(b.room)}</span>`
+          : (b.predicted_room ? `<span class="pill info">预计: ${esc(b.predicted_room)}</span>` : '');
+        const roomTarget = esc(b.room || b.predicted_room || '');
+        return [
+          `<div class="mono">${esc(b.mac)}</div><div class="btn-group" style="margin-top:3px"><span class="pill info">${esc(info.brand)}</span><span class="pill mono">${esc(info.proto)}</span>${b.pdid ? `<span class="muted mono">PDID ${b.pdid}</span>` : ''}${roomBadge}</div>`,
+          `<div class="btn-group">${formatReadingsPreview(b.readings)}</div>`,
+          `<div>${rssiQualityBadge(b.rssi)}</div>${sigExtra ? `<div class="muted mono" style="margin-top:3px">${esc(sigExtra)}</div>` : ''}`,
+          b.saved ? '<span class="pill ok">已添加</span>' : (b.encrypted ? '<span class="pill warn">加密·缺Key</span>' : '<span class="pill info">明文·可免密直连</span>'),
+          b.saved
+            ? `<button type="button" class="sm" data-act="fill-mb" data-mac="${esc(b.mac)}" data-name="${esc(dispName)}" data-room="${roomTarget}">编辑密钥</button>`
+            : (b.encrypted
+              ? `<button type="button" class="sm" data-act="fill-mb" data-mac="${esc(b.mac)}" data-name="${esc(dispName)}" data-room="${roomTarget}">填入表单</button>`
+              : `<div class="btn-group"><button type="button" class="sm primary" data-act="quick-save-mb" data-mac="${esc(b.mac)}" data-name="${esc(dispName)}" data-room="${roomTarget}">立即接入</button><button type="button" class="sm" data-act="fill-mb" data-mac="${esc(b.mac)}" data-name="${esc(dispName)}" data-room="${roomTarget}">填入表单</button></div>`),
+        ];
+      },
+    );
+    return;
+  }
+
+  if(tabKey === 'devices'){
+    const unsavedMesh = (m.devices || []).filter(d => !d.saved);
+    const readyBle = (nb.mibeacon || []).filter(b => !b.saved && !b.encrypted);
+    const batchBanner = $('batchSaveBanner');
+    if(batchBanner){
+      if(unsavedMesh.length || readyBle.length){
+        batchBanner.hidden = false;
+        setTextIfChanged('batchSaveDesc', `发现未保存设备：Mesh ${unsavedMesh.length} 台、免密被动 BLE ${readyBle.length} 台，可一键批量保存并推送至 Home Assistant。`);
+      }else{
+        batchBanner.hidden = true;
+      }
+    }
+    patchMeshDevices(m.devices || [], s);
+
+    const q = ($('devSearchInp') ? $('devSearchInp').value : '').trim().toLowerCase();
+    const nbByMac = {};
+    for(const item of (nb.mibeacon || [])) nbByMac[item.mac] = item;
+    const mbFiltered = (s.mibeacon || []).filter(b => {
+      if(!q) return true;
+      return [b.name, b.mac, b.model, b.room].filter(Boolean).join(' ').toLowerCase().includes(q);
+    });
+    patchKeyedRows(
+      'mbDevs',
+      mbFiltered,
+      b => b.mac,
+      5,
+      (s.mibeacon || []).length ? '没有匹配筛选条件的传感器' : '暂无已保存的被动 BLE / MiBeacon 传感器',
+      b => {
+        const nbMatch = nbByMac[b.mac];
+        const rssiSample = bestRssiForKeys(s, [b.mac]) || (nbMatch ? { rssi: nbMatch.rssi, last_rssi: nbMatch.rssi, proxy: nbMatch.proxy, age_s: nbMatch.age_s, source: 'ble_passive' } : null);
+        return [
+          `<div>${esc(b.name)}${b.room ? ` <span class="pill ok">${esc(b.room)}</span>` : ''}</div>${b.model ? `<div class="muted mono">${esc(b.model)}</div>` : ''}`,
+          `<div class="mono">${esc(b.mac)}</div><div style="margin-top:3px">${b.has_beaconkey ? '<span class="pill ok">已配Key</span>' : '<span class="pill">明文</span>'}</div>`,
+          formatSignalCell(rssiSample),
+          `<div class="btn-group">${formatReadingsPreview(b.readings)}</div>`,
+          `<div class="btn-group"><button type="button" class="sm" data-act="fill-mb" data-mac="${esc(b.mac)}" data-name="${esc(b.name || '')}" data-room="${esc(b.room || '')}">编辑</button><button type="button" class="sm danger" data-act="del-mb" data-mac="${esc(b.mac)}">删</button></div>`,
+        ];
+      },
+    );
+    return;
+  }
+
+  if(tabKey === 'system'){
+    const mq = (s.config && s.config.mqtt) || {};
+    if(!state.dirty.mqtt){
+      if(document.activeElement !== $('mHost')) setFieldPreservingCaret($('mHost'), mq.host || '');
+      if(document.activeElement !== $('mPort')) setFieldPreservingCaret($('mPort'), mq.port || 1883);
+      if(document.activeElement !== $('mUser')) setFieldPreservingCaret($('mUser'), mq.username || '');
+      if(document.activeElement !== $('mEn')) $('mEn').checked = !!mq.enabled;
+      if(document.activeElement !== $('mTls')) $('mTls').checked = !!mq.tls;
+    }
+    patchEvtLog(s.recent_events || []);
+  }
 }
 
 /* --- Polling + SSE --- */
@@ -2737,8 +2772,7 @@ function genBrowserNoisePsk(){
   return '';
 }
 
-function downloadTextFile(filename, content){
-  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+function triggerBlobDownload(filename, blob){
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -2747,6 +2781,28 @@ function downloadTextFile(filename, content){
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function downloadTextFile(filename, content){
+  triggerBlobDownload(filename, new Blob([content], { type: 'text/plain;charset=utf-8' }));
+}
+
+function buildEspDeployPayload(sourceOverride){
+  return {
+    board_profile: $('espBoardProfile').value || 'esp32dev',
+    node_name: $('espNodeName').value.trim() || 'xiaomi-mesh-adv-proxy',
+    friendly_name: $('espFriendlyName').value.trim() || 'Xiaomi Mesh ADV Proxy',
+    mode: state.espMode,
+    source_mode: sourceOverride || state.espSource,
+    api_syntax: state.espSyntax,
+    wifi_ssid: $('espWifiSsid').value,
+    wifi_password: $('espWifiPass').value,
+    api_key: $('espApiKey').value.trim() || (sourceOverride ? (state.espApiKey || '') : ''),
+    ota_password: $('espOtaPass').value,
+    tx_duration_ms: +$('espTxDur').value || 120,
+    repeat_count: +$('espRepeat').value || 1,
+    active_scan: !!$('espActiveScan').checked,
+  };
 }
 
 function updateEspWifiVisibility(){
@@ -2760,21 +2816,7 @@ function updateEspWifiVisibility(){
 
 async function generateEspYamlPreview(){
   updateEspWifiVisibility();
-  const payload = {
-    board_profile: $('espBoardProfile').value || 'esp32dev',
-    node_name: $('espNodeName').value.trim() || 'xiaomi-mesh-adv-proxy',
-    friendly_name: $('espFriendlyName').value.trim() || 'Xiaomi Mesh ADV Proxy',
-    mode: state.espMode,
-    source_mode: state.espSource,
-    api_syntax: state.espSyntax,
-    wifi_ssid: $('espWifiSsid').value,
-    wifi_password: $('espWifiPass').value,
-    api_key: $('espApiKey').value.trim(),
-    ota_password: $('espOtaPass').value,
-    tx_duration_ms: +$('espTxDur').value || 120,
-    repeat_count: +$('espRepeat').value || 1,
-    active_scan: !!$('espActiveScan').checked,
-  };
+  const payload = buildEspDeployPayload();
   try{
     const r = await api('api/deploy/esphome-yaml', { method: 'POST', body: JSON.stringify(payload) });
     state.espYaml = r.yaml || '';
@@ -2791,9 +2833,9 @@ async function generateEspYamlPreview(){
         node_name: r.node_name || payload.node_name,
         friendly_name: payload.friendly_name,
         mode: payload.mode,
-        source_mode: payload.source_mode,
+        source_mode: 'local',
         api_syntax: payload.api_syntax,
-        api_key: state.espApiKey,
+        wifi_ssid: payload.wifi_ssid,
         tx_duration_ms: String(payload.tx_duration_ms),
         repeat_count: String(payload.repeat_count),
         active_scan: payload.active_scan ? 'true' : 'false',
@@ -2859,6 +2901,22 @@ $('btnCopyEspYaml').addEventListener('click', e => copyTextWithFeedback(e.curren
 $('btnDownloadEspYaml').addEventListener('click', () => {
   const name = ($('espNodeName').value.trim() || 'xiaomi-mesh-adv-proxy') + '.yaml';
   downloadTextFile(name, state.espYaml || $('espYamlOut').textContent);
+});
+$('btnDownloadAdvZip').addEventListener('click', async e => {
+  e.preventDefault();
+  const payload = { include_yaml: true, ...buildEspDeployPayload('local') };
+  try{
+    const r = await fetch(apiUrl('api/deploy/xiaomi_mesh_adv.zip'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if(!r.ok) throw new Error('HTTP ' + r.status);
+    triggerBlobDownload('xiaomi_mesh_adv.zip', await r.blob());
+    setMsg('espDeployMsg', '');
+  }catch(err){
+    setMsg('espDeployMsg', '离线组件 ZIP 下载失败: ' + err.message, true);
+  }
 });
 $('btnFillProxyFromEsp').addEventListener('click', () => {
   const name = $('espNodeName').value.trim() || 'xiaomi-mesh-adv-proxy';
@@ -3785,8 +3843,6 @@ document.addEventListener('visibilitychange', () => {
 updateConnBadge();
 connectSse();
 refresh();
-generateEspYamlPreview();
-generateDockerPreview();
 </script>
 </body>
 </html>
@@ -3795,6 +3851,7 @@ generateDockerPreview();
 _INDEX_HTML = _RAW_INDEX_HTML.replace("__EXM_VERSION__", __version__).replace(
     "__EXM_BOARD_OPTIONS__", _build_board_options_html()
 )
+del _RAW_INDEX_HTML
 
 _INDEX_CACHE_LOCK = threading.Lock()
 _INDEX_HTML_GZIP: bytes | None = None

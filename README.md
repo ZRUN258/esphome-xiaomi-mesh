@@ -127,6 +127,7 @@ flowchart LR
 ### 方式 B：Docker / Docker Compose（独立 Web UI `:18090` + HA MQTT）
 
 ```bash
+git clone https://github.com/elvin-li/esphome-xiaomi-mesh.git && cd esphome-xiaomi-mesh
 docker compose up -d                                # 轻量版 (:latest，搭配 ESP32 代理)
 docker compose -f docker-compose.ble.yml up -d      # 蓝牙挂载版 (:ble，复用宿主机/USB 蓝牙)
 ```
@@ -144,6 +145,7 @@ docker compose -f docker-compose.ble.yml up -d      # 蓝牙挂载版 (:ble，�
 将闲置带蓝牙的 Linux 主机变为标准 ESPHome `:6053` 蓝牙代理（含 Linux Raw HCI `0x2A` 收发，无本地控制器与 SEQ 冲突）：
 
 ```bash
+git clone https://github.com/elvin-li/esphome-xiaomi-mesh.git && cd esphome-xiaomi-mesh
 docker compose -f docker-compose.proxy.yml up -d
 ```
 
@@ -187,7 +189,7 @@ docker compose -f docker-compose.proxy.yml up -d
 <details>
 <summary><strong>3. 能收到开关按键状态更新，但点 HA 开关没反应怎么排查？</strong></summary>
 
-按顺序核对三点：① 家里若无 `0x1828` 常电节点，需给至少 1 台 ESP32 刷入 `xiaomi_mesh_adv` 才能发射控制帧；② 若同时保留了在用小米网关（占用 `0x0001`），请在 Web UI 切换高位控制地址（如 `0x7E88`）防止 SEQ 重放被丢弃；③ 检查是否与实体所在家庭的 `NetworkID` 一致。
+按顺序核对三点：① 家里若无 `0x1828` 常电节点，需给至少 1 台 ESP32 刷入 `xiaomi_mesh_adv`（或部署带 Raw HCI 的 Linux/N1 `:6053` 蓝牙代理）才能发射控制帧；② 若同时保留了在用小米网关（占用 `0x0001`），请在 Web UI 切换高位控制地址（如 `0x7E88`）防止 SEQ 重放被丢弃；③ 检查是否与实体所在家庭的 `NetworkID` 一致。
 </details>
 
 <details>

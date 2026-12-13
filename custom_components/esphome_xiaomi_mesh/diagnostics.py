@@ -192,7 +192,7 @@ async def async_get_config_entry_diagnostics(
     entry: XiaomiMeshConfigEntry,
 ) -> dict[str, Any]:
     """Return redacted diagnostics for an ESPHome Xiaomi BLE Mesh config entry."""
-    coordinator = entry.runtime_data
+    coordinator = getattr(entry, "runtime_data", None)
     payload: dict[str, Any] = {
         "entry": {
             "entry_id": entry.entry_id,
@@ -213,7 +213,7 @@ async def async_get_device_diagnostics(
     device: dr.DeviceEntry,
 ) -> dict[str, Any]:
     """Return redacted diagnostics for a single Mesh, MiBeacon, or Hub device."""
-    coordinator = entry.runtime_data
+    coordinator = getattr(entry, "runtime_data", None)
     idents = [ident for domain, ident in device.identifiers if domain == DOMAIN and ident]
     if f"hub_{entry.entry_id}" in idents:
         return await async_get_config_entry_diagnostics(hass, entry)

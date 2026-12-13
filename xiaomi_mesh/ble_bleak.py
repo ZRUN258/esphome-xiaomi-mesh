@@ -15,18 +15,30 @@ import sys
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 from .esphome_api import finish_cleanup
 from .esphome_pool import ConnectionBackoff, put_lru
 from .mesh_crypto import (
+    GATT_PROV_DATA_IN_UUID,
+    GATT_PROV_DATA_OUT_UUID,
     GATT_PROXY_DATA_IN_UUID,
     GATT_PROXY_DATA_OUT_UUID,
     PROXY_MSG_NETWORK,
+    PROXY_MSG_PROV,
     MeshEngine,
     ProxySarAssembler,
+    normalize_mac,
     sar_encode,
 )
-from .mibeacon import ParsedBleAdv, parse_mibeacon
+from .mesh_provisioner import (
+    PbGattProvisioner,
+    ProvisioningError,
+    ProvisioningResult,
+    frame_prov_pdu,
+    make_prov_sar_assembler,
+)
+from .mibeacon import ParsedBleAdv, mac_int_to_str, parse_mibeacon
 
 _LOGGER = logging.getLogger(__name__)
 _CANDIDATE_TTL_S = 45.0
@@ -34,8 +46,11 @@ _NEARBY_TTL_S = 120.0
 _MAX_BACKOFF_ENTRIES = 256
 _MAX_NEARBY_ENTRIES = 64
 _SEEN_DEVICES_MAX = 256
+_UUID_META_TTL_S = 60.0
+_CB_SEEN_TRIM_CADENCE = 100
 _GATT_WRITE_TIMEOUT_S = 6.0
 _DISCONNECT_TIMEOUT_S = 4.0
+_EMPTY_BYTES_MAP: dict[int, bytes] = {}
 _MAC_STR_RE = re.compile(r"^[0-9A-F]{2}(:[0-9A-F]{2}){5}$")
 
 _MACOS_ARP_CHECKED = False
@@ -168,7 +183,14 @@ def _install_cb_service_data_filter(scanner: object) -> None:
                             elif sd:
                                 matched = True
                             if not matched and md:
-                                matched = True
+                                raw_md = None
+                                with contextlib.suppress(Exception):
+                                    raw_md = bytes(md)
+                                if raw_md is not None and len(raw_md) >= 2 and raw_md[:2] == b"\x69\x09":
+                                    matched = True
+                                elif raw_md is None:
+                                    # Fallback when manufacturer blob type cannot be inspected directly
+                                    matched = True
                             if not matched and su and _mesh_uuids:
                                 contains = getattr(su, "containsObject_", None)
                                 matched = (
@@ -192,14 +214,14 @@ def _install_cb_service_data_filter(scanner: object) -> None:
             cb_map[key] = _filtered
 
 
-def _trim_seen_devices(scanner: object) -> int:
-    """Clear bleak's cached `seen_devices` once it grows past `_SEEN_DEVICES_MAX`."""
+def _trim_seen_devices(scanner: object, *, min_len: int = _SEEN_DEVICES_MAX) -> int:
+    """Clear bleak's cached `seen_devices` once it grows past `min_len`."""
     backend = getattr(scanner, "_backend", None)
     seen = getattr(backend, "seen_devices", None)
     if not isinstance(seen, dict):
         return 0
     n = len(seen)
-    if n <= _SEEN_DEVICES_MAX:
+    if n <= min_len:
         return 0
     seen.clear()
     return n
@@ -245,8 +267,10 @@ class LocalBleakBackend:
         self._nearby_unprov_xiaomi: OrderedDict[str, dict] = OrderedDict()
         self._nearby_mibeacon: OrderedDict[str, dict] = OrderedDict()
         self._uuid_to_mac: OrderedDict[str, str] = OrderedDict()
+        self._uuid_meta: OrderedDict[str, tuple[str, int, float]] = OrderedDict()
         self._mac_to_connect_addr: OrderedDict[str, str] = OrderedDict()
         self._tx_lock = asyncio.Lock()
+        self._prov_lock = asyncio.Lock()
         self._wake: asyncio.Event | None = None
         self._task: asyncio.Task | None = None
         self._bg_tasks: set[asyncio.Task] = set()
@@ -283,14 +307,14 @@ class LocalBleakBackend:
     def candidate_count(self) -> int:
         now = time.monotonic()
         cutoff = now - _CANDIDATE_TTL_S
-        return sum(1 for _rssi, ts in list(self._candidates.values()) if ts >= cutoff)
+        return sum(1 for _rssi, ts in self._candidates.values() if ts >= cutoff)
 
     def get_mismatched_network_ids(self) -> set[str]:
         if not self.mesh.keys_ready:
             return set()
         own = self.mesh.network_id.hex()
         out: set[str] = set()
-        for rec in list(self._nearby_proxies.values()):
+        for rec in self._nearby_proxies.values():
             nid = str(rec.get("network_id") or "")
             if nid and not rec.get("matches_network") and nid != own:
                 out.add(nid)
@@ -487,6 +511,8 @@ class LocalBleakBackend:
                 cache_mac = "" if (len(raw_mb) >= 5 and (raw_mb[0] & 0x10)) else mac
                 frame = _parse_mibeacon_cached(raw_mb, cache_mac)
                 if frame is not None:
+                    if frame.is_registered:
+                        self.mesh.note_registered_seen(frame.mac, now=now)
                     if frame.is_mesh and frame.is_unprov:
                         self._upsert_local_nearby(
                             self._nearby_unprov_xiaomi,
@@ -573,30 +599,47 @@ class LocalBleakBackend:
         self._wake = asyncio.Event()
         kwargs = {"adapter": self.adapter} if self.adapter else {}
 
+        detect_count = 0
+        scanner_ref: list[object | None] = [None]
+
         def _cb(device, adv_data) -> None:
+            nonlocal detect_count
+            detect_count += 1
+            if detect_count % _CB_SEEN_TRIM_CADENCE == 0 and scanner_ref[0] is not None:
+                _trim_seen_devices(scanner_ref[0], min_len=64)
             raw_sd = getattr(adv_data, "service_data", None)
             raw_uu = getattr(adv_data, "service_uuids", None)
             raw_md = getattr(adv_data, "manufacturer_data", None)
-            svc16: dict[int, bytes] = {}
+            svc16: dict[int, bytes] | None = None
             if raw_sd:
                 for uuid_str, data in raw_sd.items():
                     u = uuid_str.lower()
                     u16 = _CB_SCAN_UUID16_MAP.get(u[:8] if len(u) >= 8 else f"0000{u}")
                     if u16 is not None:
+                        if svc16 is None:
+                            svc16 = {}
                         svc16[u16] = bytes(data)
-            mfr_data: dict[int, bytes] = {}
-            if isinstance(raw_md, dict):
-                for cid, data in raw_md.items():
-                    cid16 = int(cid) & 0xFFFF
-                    if cid16 == 0x0969:
-                        mfr_data[cid16] = bytes(data)
-            svc_uuids_16: list[int] = []
+            mfr_data: dict[int, bytes] | None = None
+            if isinstance(raw_md, dict) and raw_md:
+                raw_0969 = raw_md.get(0x0969)
+                if raw_0969 is not None:
+                    mfr_data = {0x0969: bytes(raw_0969)}
+                else:
+                    for cid, data in raw_md.items():
+                        if (int(cid) & 0xFFFF) == 0x0969:
+                            mfr_data = {0x0969: bytes(data)}
+                            break
+            svc_uuids_16: list[int] | None = None
             if raw_uu:
                 for uuid_str in raw_uu:
                     u = uuid_str.lower()
                     if u.startswith("00001828"):
+                        if svc_uuids_16 is None:
+                            svc_uuids_16 = []
                         svc_uuids_16.append(0x1828)
                     elif u.startswith("00001827"):
+                        if svc_uuids_16 is None:
+                            svc_uuids_16 = []
                         svc_uuids_16.append(0x1827)
             if not svc16 and not mfr_data and not svc_uuids_16:
                 return
@@ -606,24 +649,38 @@ class LocalBleakBackend:
             mac = raw_addr
             if not _MAC_STR_RE.fullmatch(raw_addr):
                 resolved_mac = ""
-                raw_fe95 = svc16.get(0xFE95)
+                raw_fe95 = svc16.get(0xFE95) if svc16 else None
                 if raw_fe95 and len(raw_fe95) >= 11 and (raw_fe95[0] & 0x10):
-                    resolved_mac = ":".join(f"{b:02X}" for b in reversed(raw_fe95[5:11]))
-                elif raw_addr in self._uuid_to_mac:
-                    resolved_mac = self._uuid_to_mac[raw_addr]
+                    resolved_mac = mac_int_to_str(int.from_bytes(raw_fe95[5:11], "little"))
+                else:
+                    now_ts = time.monotonic()
+                    meta = self._uuid_meta.get(raw_addr)
+                    if meta is not None:
+                        if (now_ts - meta[2]) <= _UUID_META_TTL_S:
+                            resolved_mac = meta[0]
+                        else:
+                            self._uuid_meta.pop(raw_addr, None)
+                            self._uuid_to_mac.pop(raw_addr, None)
+                    elif raw_addr in self._uuid_to_mac:
+                        resolved_mac = self._uuid_to_mac[raw_addr]
                 if resolved_mac:
+                    now_ts = time.monotonic()
                     put_lru(self._uuid_to_mac, raw_addr, resolved_mac, limit=_SEEN_DEVICES_MAX * 2)
+                    put_lru(self._uuid_meta, raw_addr, (resolved_mac, 0, now_ts), limit=_SEEN_DEVICES_MAX * 2)
                     put_lru(self._mac_to_connect_addr, resolved_mac, raw_addr, limit=_SEEN_DEVICES_MAX * 2)
                     mac = resolved_mac
+                elif svc16 and 0x1827 in svc16 and 0xFE95 not in svc16 and not (svc_uuids_16 and 0x1828 in svc_uuids_16):
+                    # CoreBluetooth UUID-only 0x1827 without cached real MAC yet
+                    return
             raw_rssi = getattr(adv_data, "rssi", None)
             rssi = -75 if raw_rssi is None else int(raw_rssi)
             parsed = ParsedBleAdv(
                 mac=mac,
                 rssi=rssi,
                 local_name=str(getattr(adv_data, "local_name", "") or ""),
-                service_data_16=svc16,
-                service_uuids_16=tuple(svc_uuids_16),
-                manufacturer_data=mfr_data,
+                service_data_16=svc16 if svc16 is not None else _EMPTY_BYTES_MAP,
+                service_uuids_16=tuple(svc_uuids_16) if svc_uuids_16 is not None else (),
+                manufacturer_data=mfr_data if mfr_data is not None else _EMPTY_BYTES_MAP,
             )
             self.process_adv(parsed)
 
@@ -635,12 +692,18 @@ class LocalBleakBackend:
                 await scanner.start()
                 break
             except Exception as exc:
-                if scan_kw is not kwargs and "scanning_mode" in scan_kw:
+                if scanner is not None:
+                    with contextlib.suppress(BaseException):
+                        await finish_cleanup(scanner.stop(), grace=1.5)
+                    _trim_seen_devices(scanner, min_len=0)
+                    scanner = None
+                if "scanning_mode" in scan_kw:
                     _LOGGER.debug("Passive BleakScanner mode unavailable (%s); falling back", exc)
                     continue
                 self._running = False
                 self._scanner = None
                 raise
+        scanner_ref[0] = scanner
         if scanner is not None:
             _install_cb_service_data_filter(scanner)
         self._scanner = scanner
@@ -704,7 +767,7 @@ class LocalBleakBackend:
                 await client.connect(timeout=6.0)
 
                 def _on_notify(_sender, data: bytearray, assembler: ProxySarAssembler = sar) -> None:
-                    self._ingest_notify(assembler, bytes(data))
+                    self._ingest_notify(assembler, data)
 
                 await asyncio.wait_for(
                     client.start_notify(GATT_PROXY_DATA_OUT_UUID, _on_notify),
@@ -714,7 +777,7 @@ class LocalBleakBackend:
                 async with self._tx_lock:
                     filter_chunks = self.mesh.build_proxy_set_filter_blacklist(mtu=mtu)
                     for idx, chunk in enumerate(filter_chunks):
-                        if idx > 0:
+                        if idx > 0 and filter_chunks[idx - 1] and (filter_chunks[idx - 1][0] >> 6) in (1, 2):
                             await asyncio.sleep(0.012)
                         await asyncio.wait_for(
                             client.write_gatt_char(GATT_PROXY_DATA_IN_UUID, chunk, response=False),
@@ -751,7 +814,7 @@ class LocalBleakBackend:
                 if client is not None:
                     await self._safe_disconnect(client)
 
-    def _ingest_notify(self, assembler: ProxySarAssembler, data: bytes) -> None:
+    def _ingest_notify(self, assembler: ProxySarAssembler, data: bytes | bytearray) -> None:
         assembled = assembler.feed(data)
         if assembled is None:
             return
@@ -761,13 +824,15 @@ class LocalBleakBackend:
             if self._on_mesh_event is not None:
                 with contextlib.suppress(Exception):
                     self._on_mesh_event(evt)
-        acks = self.mesh.pop_pending_segment_acks()
-        if acks:
-            self._spawn_bg(self.send_mesh_pdus(acks), name="local-bleak-seg-ack")
+        if self.mesh.has_pending_segment_acks():
+            acks = self.mesh.pop_pending_segment_acks()
+            if acks:
+                self._spawn_bg(self.send_mesh_pdus(acks), name="local-bleak-seg-ack")
 
     async def send_mesh_pdus(self, net_pdus: list[bytes]) -> bool:
         if not net_pdus or not self.connected or self._client is None:
             return False
+        failed_client = None
         async with self._tx_lock:
             client = self._client
             if client is None or not getattr(client, "is_connected", False):
@@ -794,8 +859,95 @@ class LocalBleakBackend:
                     if mac:
                         self._record_failure(mac)
                 self._wake_loop()
-                await self._safe_disconnect(client)
-                return False
+                failed_client = client
+        if failed_client is not None:
+            await self._safe_disconnect(failed_client)
+        return False
+
+    async def provision_pb_gatt(
+        self,
+        mac: str,
+        *,
+        net_key: bytes,
+        iv_index: int,
+        flags: int = 0,
+        pri_address: int,
+        resolve_address: Callable[[int, int], int] | None = None,
+    ) -> ProvisioningResult:
+        """Provision a nearby `0x1827` PB-GATT device directly via local host Bluetooth (`bleak`)."""
+        from bleak import BleakClient
+
+        norm_mac = normalize_mac(mac)
+        if not norm_mac:
+            raise ProvisioningError(f"invalid MAC address: {mac!r}")
+        connect_addr = self._mac_to_connect_addr.get(norm_mac, norm_mac)
+        kwargs = {"adapter": self.adapter} if self.adapter else {}
+        loop = asyncio.get_running_loop()
+
+        async with self._prov_lock:
+            q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=32)
+
+            def _on_disc(_cl: Any) -> None:
+                def _sig() -> None:
+                    with contextlib.suppress(asyncio.QueueFull):
+                        q.put_nowait(b"")
+
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_sig)
+
+            client = None
+            try:
+                client = BleakClient(connect_addr, disconnected_callback=_on_disc, **kwargs)
+                await client.connect(timeout=8.0)
+                asm = make_prov_sar_assembler()
+
+                def _on_notify(_sender: Any, data: bytearray) -> None:
+                    assembled = asm.feed(bytes(data))
+                    if assembled is not None and assembled[0] == PROXY_MSG_PROV:
+                        def _put(item: bytes = assembled[1]) -> None:
+                            with contextlib.suppress(asyncio.QueueFull):
+                                q.put_nowait(item)
+
+                        with contextlib.suppress(RuntimeError):
+                            loop.call_soon_threadsafe(_put)
+
+                await asyncio.wait_for(
+                    client.start_notify(GATT_PROV_DATA_OUT_UUID, _on_notify),
+                    timeout=_GATT_WRITE_TIMEOUT_S,
+                )
+                mtu = int(getattr(client, "mtu_size", 23) or 23)
+
+                async def _write_pdu(pdu: bytes) -> None:
+                    prov_chunks = frame_prov_pdu(pdu, mtu=mtu)
+                    for idx, chunk in enumerate(prov_chunks):
+                        if idx > 0:
+                            await asyncio.sleep(0.012)
+                        await asyncio.wait_for(
+                            client.write_gatt_char(GATT_PROV_DATA_IN_UUID, chunk, response=False),
+                            timeout=_GATT_WRITE_TIMEOUT_S,
+                        )
+
+                async def _recv_pdu(tmo: float) -> bytes:
+                    try:
+                        data = await asyncio.wait_for(q.get(), timeout=tmo)
+                    except TimeoutError as exc:
+                        raise ProvisioningError(f"PB-GATT timeout ({tmo:.0f}s)") from exc
+                    if not data:
+                        raise ProvisioningError("PB-GATT disconnected during provisioning")
+                    return data
+
+                prov = PbGattProvisioner(
+                    net_key=net_key,
+                    iv_index=iv_index,
+                    pri_address=pri_address,
+                    flags=flags,
+                    resolve_address=resolve_address,
+                )
+                return await prov.run(_write_pdu, _recv_pdu)
+            finally:
+                if client is not None:
+                    with contextlib.suppress(BaseException):
+                        await finish_cleanup(self._safe_disconnect(client), grace=3.0)
 
     async def stop(self) -> None:
         self._running = False

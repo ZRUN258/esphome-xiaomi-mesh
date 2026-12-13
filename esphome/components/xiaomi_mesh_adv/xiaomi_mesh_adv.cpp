@@ -1,4 +1,5 @@
 #include "xiaomi_mesh_adv.h"
+#include <algorithm>
 #include <cinttypes>
 #include <cstring>
 #include "esphome/core/hal.h"
@@ -11,7 +12,7 @@ static const char *const TAG = "xiaomi_mesh_adv";
 #if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
 static constexpr uint32_t GAP_OP_WATCHDOG_MS = 300;
 
-static esp_ble_adv_params_t make_adv_params() {
+static constexpr esp_ble_adv_params_t make_adv_params() {
   esp_ble_adv_params_t params{};
   params.adv_int_min = 0x0020;  // 20 ms
   params.adv_int_max = 0x0020;  // 20 ms
@@ -22,7 +23,7 @@ static esp_ble_adv_params_t make_adv_params() {
   return params;
 }
 
-static const esp_ble_adv_params_t ADV_PARAMS = make_adv_params();
+static constexpr esp_ble_adv_params_t ADV_PARAMS = make_adv_params();
 #endif
 
 static int hex_nibble(char c) {
@@ -91,8 +92,11 @@ bool XiaomiMeshAdvComponent::send_mesh_pdu_hex(const char *pdu_hex, size_t n, ui
     ESP_LOGW(TAG, "Null Mesh PDU hex input");
     return false;
   }
+  uint8_t decoded_data[MAX_QUEUE_LEN][MAX_MESH_PDU_LEN]{};
+  uint8_t decoded_len[MAX_QUEUE_LEN]{};
   size_t pos = 0;
   size_t token_count = 0;
+  bool truncated_tokens = false;
   while (pos < n) {
     while (pos < n && is_pdu_sep(pdu_hex[pos]))
       pos++;
@@ -111,7 +115,21 @@ bool XiaomiMeshAdvComponent::send_mesh_pdu_hex(const char *pdu_hex, size_t n, ui
       ESP_LOGW(TAG, "Invalid Mesh PDU hex length: %u", static_cast<unsigned>(tok_len));
       return false;
     }
+    if (token_count >= MAX_QUEUE_LEN) {
+      truncated_tokens = true;
+      continue;
+    }
+    const size_t raw_len = tok_len / 2;
+    for (size_t i = 0; i < raw_len; i++) {
+      const int hi = hex_nibble(pdu_hex[start + i * 2]);
+      const int lo = hex_nibble(pdu_hex[start + i * 2 + 1]);
+      decoded_data[token_count][i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    decoded_len[token_count] = static_cast<uint8_t>(raw_len);
     token_count++;
+  }
+  if (truncated_tokens) {
+    ESP_LOGW(TAG, "Batch exceeded %u PDUs; truncated extra tokens", static_cast<unsigned>(MAX_QUEUE_LEN));
   }
   if (token_count == 0) {
     ESP_LOGW(TAG, "Empty Mesh PDU hex input");
@@ -120,34 +138,29 @@ bool XiaomiMeshAdvComponent::send_mesh_pdu_hex(const char *pdu_hex, size_t n, ui
 
   const uint16_t eff_duration =
       (duration_ms == 0) ? 0 : (duration_ms < 20 ? 20 : (duration_ms > 500 ? 500 : duration_ms));
-  const uint8_t eff_repeats = (repeats == 0) ? this->repeat_count_ : (repeats > 5 ? 5 : repeats);
+  uint8_t eff_repeats = (repeats == 0) ? this->repeat_count_ : (repeats > 5 ? 5 : repeats);
+  const size_t max_reps = std::max<size_t>(1, MAX_QUEUE_LEN / token_count);
+  if (eff_repeats > max_reps) {
+    eff_repeats = static_cast<uint8_t>(max_reps);
+    ESP_LOGW(TAG, "Capped repeats to %u so batch fits %u-slot queue", static_cast<unsigned>(eff_repeats),
+             static_cast<unsigned>(MAX_QUEUE_LEN));
+  }
 
-  uint8_t raw[MAX_MESH_PDU_LEN];
   for (uint8_t rep = 0; rep < eff_repeats; rep++) {
-    pos = 0;
-    while (pos < n) {
-      while (pos < n && is_pdu_sep(pdu_hex[pos]))
-        pos++;
-      if (pos >= n)
-        break;
-      const size_t start = pos;
-      while (pos < n && !is_pdu_sep(pdu_hex[pos]))
-        pos++;
-      const size_t raw_len = (pos - start) / 2;
-      for (size_t i = 0; i < raw_len; i++) {
-        const int hi = hex_nibble(pdu_hex[start + i * 2]);
-        const int lo = hex_nibble(pdu_hex[start + i * 2 + 1]);
-        raw[i] = static_cast<uint8_t>((hi << 4) | lo);
-      }
-      if (!this->enqueue_pdu_(raw, raw_len, eff_duration)) {
+    for (size_t idx = 0; idx < token_count; idx++) {
+      if (!this->enqueue_pdu_(decoded_data[idx], decoded_len[idx], eff_duration)) {
         return false;
       }
     }
   }
+#if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
   if (this->state_ == AdvTxState::IDLE && this->queue_count_ > 0) {
     this->start_next_tx_();
   }
   return true;
+#else
+  return this->start_next_tx_();
+#endif
 }
 
 #if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
@@ -192,6 +205,9 @@ void XiaomiMeshAdvComponent::gap_event_handler(esp_gap_ble_cb_event_t event, esp
     case ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT: {
       if (this->state_ != AdvTxState::STOPPING)
         return;
+      if (param != nullptr && param->adv_stop_cmpl.status != ESP_BT_STATUS_SUCCESS) {
+        ESP_LOGW(TAG, "GAP adv stop completed with status=%d", static_cast<int>(param->adv_stop_cmpl.status));
+      }
       this->state_ = AdvTxState::IDLE;
       // Chain the next queued PDU immediately instead of waiting for the next loop() tick
       if (this->queue_count_ > 0) {
@@ -304,6 +320,7 @@ void XiaomiMeshAdvComponent::stop_current_tx_() {
   this->state_deadline_ms_ = millis() + GAP_OP_WATCHDOG_MS;
   esp_err_t err = esp_ble_gap_stop_advertising();
   if (err != ESP_OK) {
+    ESP_LOGW(TAG, "esp_ble_gap_stop_advertising failed: %d", static_cast<int>(err));
     this->state_ = AdvTxState::IDLE;
   }
 #else

@@ -62,14 +62,14 @@
         "menu_options": {
           "cloud_qr_sync": "米家扫码一键提取密钥与蓝牙设备（免网关）",
           "learn_mesh_switch": "按一下开关自动识别入网",
-          "add_mesh_device": "添加 Mesh 设备",
+          "add_mesh_device": "添加 Mesh 设备 / 组控",
           "edit_mesh_device": "编辑 Mesh 设备",
           "provision_sig_device": "离线配网标准 SIG Mesh 设备 (0x1827 PB-GATT)",
           "remove_mesh_device": "删除 Mesh 设备",
           "manage_proxies": "ESPHome 蓝牙代理与自动发现设置",
           "generate_esphome_yaml": "生成 ESPHome 发射代理 YAML (xiaomi_mesh_adv)",
           "add_mibeacon": "添加 / 批量添加被动蓝牙与 MiBeacon 传感器",
-          "remove_mibeacon": "删除 MiBeacon (0xFE95) 传感器",
+          "remove_mibeacon": "删除被动蓝牙 / MiBeacon 传感器",
           "rotate_controller_address": "切换独立控制地址（解决 0x0001 防重放冲突）",
           "update_keys": "更新 Mesh 密钥 / 一键导入 JSON"
         }
@@ -90,7 +90,7 @@
         }
       },
       "add_mesh_device": {
-        "title": "添加 / 编辑 Mesh 设备（推荐用 MAC 区分）",
+        "title": "添加 Mesh 设备 / 组控（推荐用 MAC 区分）",
         "description": "推荐直接填写设备名称 + BLE MAC 地址（便于区分每个开关）；底层单播地址可留空（或直接使用下方已自动发现的地址；若暂无可按一下实体开关或在米家操作一次触发自动发现）。双键/三键领普开关按路数填 2 或 3。如需添加蓝牙 Mesh 组控实体，可不填 MAC 并直接填写组播地址（0xC000–0xFEFF）。\n\n已自动发现的同网设备：{discovered}\n建议空闲地址（高级）：{suggested_addr}",
         "data": {
           "pick_discovered": "快捷选择已自动发现的设备（选 — 则手动填写）",
@@ -194,7 +194,7 @@
         }
       },
       "remove_mibeacon": {
-        "title": "删除 MiBeacon (0xFE95) 传感器",
+        "title": "删除被动蓝牙 / MiBeacon 传感器",
         "data": {
           "mac": "选择要删除的传感器"
         }

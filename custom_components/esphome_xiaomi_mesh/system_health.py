@@ -24,9 +24,9 @@ async def system_health_info(hass: HomeAssistant) -> dict[str, Any]:
     integration = await async_get_integration(hass, DOMAIN)
     entries = hass.config_entries.async_entries(DOMAIN)
     coordinators = [
-        entry.runtime_data
+        rt
         for entry in entries
-        if entry.runtime_data is not None
+        if (rt := getattr(entry, "runtime_data", None)) is not None
     ]
     proxies_online = sum(len(c.direct_proxies_online) for c in coordinators)
     mesh_devices = sum(len(c.mesh.devices_by_did) for c in coordinators)

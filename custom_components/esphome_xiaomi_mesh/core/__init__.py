@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from ._entity_base import (
-    config_entity_category,
     hub_device_info,
     is_group_device,
     iter_spec_properties,
@@ -24,7 +23,6 @@ __all__ = [
     "RUNTIME_STORE_VERSION",
     "XiaomiMeshConfigEntry",
     "XiaomiMeshCoordinator",
-    "config_entity_category",
     "hub_device_info",
     "is_group_device",
     "iter_spec_properties",

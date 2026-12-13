@@ -113,7 +113,6 @@ bluetooth_proxy:
 ```yaml
 external_components:
   - source: github://elvin-li/esphome-xiaomi-mesh@main
-    path: esphome/components
     components: [xiaomi_mesh_adv]
 
 xiaomi_mesh_adv:

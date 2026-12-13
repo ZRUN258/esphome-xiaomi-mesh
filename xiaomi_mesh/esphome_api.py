@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import codecs
+import collections
 import contextlib
 import hashlib
 import hmac
@@ -96,6 +97,7 @@ _RTT_EWMA_ALPHA = 0.3
 _SUBSCRIPTION_RETRY_DELAYS = (10.0, 30.0, 60.0)
 
 _SINGLE_BYTE_VARINTS = tuple(bytes([i]) for i in range(128))
+_ST_U16_LE = struct.Struct("<H")
 _ST_U32_LE = struct.Struct("<I")
 _ST_NOISE_NONCE = struct.Struct("<IQ")
 _ST_NOISE_DATA_HDR = struct.Struct(">HH")
@@ -296,10 +298,6 @@ def pb_iter_fields(data: bytes | memoryview) -> list[tuple[int, int, object]]:
 # Pure-Python Noise_NNpsk0_25519_ChaChaPoly_SHA256 (Noise Spec Revision 34)
 # ---------------------------------------------------------------------------
 
-def _sha256(data: bytes) -> bytes:
-    return hashlib.sha256(data).digest()
-
-
 def _hmac_sha256(key: bytes, data: bytes) -> bytes:
     return hmac.new(key, data, hashlib.sha256).digest()
 
@@ -403,7 +401,7 @@ class NoiseNNpsk0Handshake:
         return ct
 
     def _decrypt_and_hash(self, ciphertext: bytes | memoryview) -> bytes:
-        pt = self._cs.decrypt_with_ad(self._h, bytes(ciphertext))
+        pt = self._cs.decrypt_with_ad(self._h, ciphertext)
         self._mix_hash(ciphertext)
         return pt
 
@@ -501,7 +499,8 @@ class GattCharacteristic:
     @property
     def cccd_handle(self) -> int:
         for d in self.descriptors:
-            if d.uuid.lower().startswith("00002902-"):
+            du = d.uuid.lower()
+            if du.startswith("00002902-") or du in ("2902", "0x2902"):
                 return d.handle
         return 0
 
@@ -741,11 +740,11 @@ def _parse_legacy_adv_msg(raw: bytes | memoryview, *, collect_adv: bool = True) 
         out.extend(payload)
 
     for u16, payload in svc_data:
-        _append_ltv(0x16, struct.pack("<H", u16) + payload)
+        _append_ltv(0x16, _ST_U16_LE.pack(u16) + payload)
     if uuids16:
-        _append_ltv(0x03, b"".join(struct.pack("<H", u) for u in uuids16[:12]))
+        _append_ltv(0x03, b"".join(_ST_U16_LE.pack(u) for u in uuids16[:12]))
     for cid, payload in mfr_data:
-        _append_ltv(0xFF, struct.pack("<H", cid) + payload)
+        _append_ltv(0xFF, _ST_U16_LE.pack(cid) + payload)
     if name_bytes:
         _append_ltv(0x09, name_bytes[:60])
 
@@ -814,7 +813,7 @@ class EspHomeProxyClient:
         self._reset_session_state()
 
         # Pending request futures & active peripheral BLE connections
-        self._pending_one: dict[int, list[asyncio.Future[bytes]]] = {}
+        self._pending_one: dict[int, collections.deque[asyncio.Future[bytes]]] = {}
         self._pending_conn: dict[int, asyncio.Future] = {}
         self._pending_services: dict[int, tuple[list[GattService], asyncio.Future]] = {}
         self._pending_write: dict[tuple[int, int], asyncio.Future] = {}
@@ -1111,7 +1110,7 @@ class EspHomeProxyClient:
     async def _request_one(self, req_type: int, payload: bytes, resp_type: int, timeout: float = 5.0) -> bytes:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[bytes] = loop.create_future()
-        self._pending_one.setdefault(resp_type, []).append(fut)
+        self._pending_one.setdefault(resp_type, collections.deque()).append(fut)
         try:
             await self._write_and_drain([(req_type, payload)], timeout=timeout)
             return await asyncio.wait_for(fut, timeout=timeout)
@@ -1247,6 +1246,9 @@ class EspHomeProxyClient:
     ) -> int:
         """Connect to a BLE peripheral via this ESPHome proxy. Returns negotiated MTU."""
         loop = asyncio.get_running_loop()
+        prev_conn = self._pending_conn.get(address)
+        if prev_conn is not None and not prev_conn.done():
+            prev_conn.set_exception(EspHomeApiError("Superseded by a newer BLE connect request"))
         fut: asyncio.Future[tuple[bool, int, int]] = loop.create_future()
         self._pending_conn[address] = fut
         self.last_ble_error = 0
@@ -1295,6 +1297,9 @@ class EspHomeProxyClient:
     async def ble_get_services(self, address: int, timeout: float = 10.0) -> list[GattService]:
         """Fetch GATT services & characteristics for a connected BLE peripheral."""
         loop = asyncio.get_running_loop()
+        prev_entry = self._pending_services.get(address)
+        if prev_entry is not None and not prev_entry[1].done():
+            prev_entry[1].set_exception(EspHomeApiError("Superseded by a newer GATT services request"))
         fut: asyncio.Future[list[GattService]] = loop.create_future()
         self._pending_services[address] = ([], fut)
         try:
@@ -1313,6 +1318,9 @@ class EspHomeProxyClient:
         payload: bytes,
         timeout: float,
     ) -> None:
+        prev = pending.get(key)
+        if prev is not None and not prev.done():
+            prev.set_exception(EspHomeApiError("Superseded by a newer GATT operation"))
         fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         pending[key] = fut
         try:
@@ -1526,8 +1534,12 @@ class EspHomeProxyClient:
                     if pos < n:
                         pos += 1
                 elif wtype == 1:
+                    if pos + 8 > n:
+                        break
                     pos += 8
                 elif wtype == 5:
+                    if pos + 4 > n:
+                        break
                     pos += 4
                 else:
                     break
@@ -1573,7 +1585,7 @@ class EspHomeProxyClient:
         if msg_type in self._pending_one:
             q = self._pending_one[msg_type]
             while q:
-                fut = q.pop(0)
+                fut = q.popleft()
                 if not fut.done():
                     fut.set_result(payload if isinstance(payload, bytes) else bytes(payload))
                     break

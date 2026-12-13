@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 
 from homeassistant.components.number import (
     DEVICE_CLASS_UNITS,
@@ -26,6 +27,20 @@ from .core._entity_base import (
 from .mesh import MeshDevice, MiotSpecProperty
 
 PARALLEL_UPDATES = 0
+
+_NUMBER_DC_UNITS_SRC: Any = None
+_NUMBER_DC_UNITS_CACHE: dict[Any, set[str | None]] = {}
+
+
+def _allowed_number_units(dc: NumberDeviceClass) -> set[str | None] | None:
+    global _NUMBER_DC_UNITS_SRC, _NUMBER_DC_UNITS_CACHE
+    if DEVICE_CLASS_UNITS is not _NUMBER_DC_UNITS_SRC:
+        _NUMBER_DC_UNITS_SRC = DEVICE_CLASS_UNITS
+        _NUMBER_DC_UNITS_CACHE = {
+            key: {str(x) if x is not None else None for x in vals}
+            for key, vals in DEVICE_CLASS_UNITS.items()
+        }
+    return _NUMBER_DC_UNITS_CACHE.get(dc)
 
 
 async def async_setup_entry(
@@ -66,9 +81,9 @@ class XiaomiMeshSpecNumber(XiaomiMeshEntityMixin, RestoreEntity, NumberEntity):
             self._attr_native_unit_of_measurement = prop.unit
         if prop.device_class:
             dc = getattr(NumberDeviceClass, prop.device_class.upper(), None)
-            if dc is not None and dc in DEVICE_CLASS_UNITS:
-                allowed = {str(x) if x is not None else None for x in DEVICE_CLASS_UNITS[dc]}
-                if (prop.unit or None) not in allowed:
+            if dc is not None:
+                allowed = _allowed_number_units(dc)
+                if allowed is not None and (prop.unit or None) not in allowed:
                     dc = None
             if dc is not None:
                 self._attr_device_class = dc

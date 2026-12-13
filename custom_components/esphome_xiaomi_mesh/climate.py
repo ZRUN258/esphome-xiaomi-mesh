@@ -157,7 +157,10 @@ class XiaomiMeshClimate(XiaomiMeshEntityMixin, RestoreEntity, ClimateEntity):
 
         self._val_to_hvac: dict[int, HVACMode] = {}
         self._hvac_to_val: dict[HVACMode, int] = {}
-        hvac_list: list[HVACMode] = [HVACMode.OFF]
+        supports_off = self._clspec.on_piid is not None or any(
+            str(mode_str).strip().lower() == "off" for _raw_v, mode_str in self._clspec.hvac_modes
+        )
+        hvac_list: list[HVACMode] = [HVACMode.OFF] if supports_off else []
         for raw_val, mode_str in self._clspec.hvac_modes:
             try:
                 hm = HVACMode(mode_str)
@@ -168,7 +171,7 @@ class XiaomiMeshClimate(XiaomiMeshEntityMixin, RestoreEntity, ClimateEntity):
                 self._hvac_to_val[hm] = raw_val
             if hm not in hvac_list:
                 hvac_list.append(hm)
-        self._attr_hvac_modes = hvac_list
+        self._attr_hvac_modes = hvac_list or [HVACMode.OFF]
 
         self._val_to_fan: dict[int, str] = {}
         self._fan_to_val: dict[str, int] = {}
@@ -181,7 +184,11 @@ class XiaomiMeshClimate(XiaomiMeshEntityMixin, RestoreEntity, ClimateEntity):
                 fan_list.append(fan_lbl)
         self._attr_fan_modes = fan_list or None
 
-        features = ClimateEntityFeature.TURN_ON | ClimateEntityFeature.TURN_OFF
+        features = (
+            ClimateEntityFeature.TURN_ON | ClimateEntityFeature.TURN_OFF
+            if supports_off
+            else ClimateEntityFeature(0)
+        )
         if self._clspec.target_temp_piid is not None:
             features |= ClimateEntityFeature.TARGET_TEMPERATURE
         if self._clspec.fan_piid is not None and fan_list:
