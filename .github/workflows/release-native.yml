@@ -2,6 +2,8 @@ name: Release Native Rust Core
 
 on:
   push:
+    branches:
+      - perf/all-in-rust-core
     tags:
       - "v*"
   workflow_dispatch:
@@ -81,15 +83,16 @@ jobs:
         env:
           CARGO_NET_GIT_FETCH_WITH_CLI: "true"
         run: |
-          export PYO3_PYTHON="$(which python)"
           cd rust
           if [ "${{ matrix.use_zig }}" = "true" ]; then
+            export PYO3_NO_PYTHON=1
             cargo zigbuild --locked --release -p py-bridge --target "${{ matrix.zig_target }}"
           else
+            export PYO3_PYTHON="$(which python)"
             cargo build --locked --release -p py-bridge --target "${{ matrix.rust_target }}"
           fi
 
-      - name: Collect & strip .abi3.so
+      - name: Collect .abi3.so
         run: |
           mkdir -p dist-native
           SRC="rust/target/${{ matrix.rust_target }}/release/libxiaomi_mesh_native.${{ matrix.ext }}"
@@ -97,10 +100,32 @@ jobs:
           cp "${SRC}" "${OUT}"
           if [ "${{ matrix.os }}" = "macos-latest" ]; then
             strip -x "${OUT}"
-          elif command -v strip >/dev/null 2>&1; then
-            strip --strip-unneeded "${OUT}" 2>/dev/null || strip "${OUT}" 2>/dev/null || true
           fi
           ls -lh "${OUT}"
+
+      - name: Smoke test linux_x86_64_gnu .abi3.so
+        if: matrix.tag == 'linux_x86_64_gnu'
+        run: |
+          python3 -c '
+          import importlib.machinery, importlib.util
+          loader = importlib.machinery.ExtensionFileLoader("xiaomi_mesh_native", "dist-native/xiaomi_mesh_native.linux_x86_64_gnu.abi3.so")
+          spec = importlib.util.spec_from_loader("xiaomi_mesh_native", loader)
+          m = importlib.util.module_from_spec(spec)
+          loader.exec_module(m)
+          print("GNU:", m.native_version(), m.native_build_info())
+          assert m.catalog_lookup("090615.switch.09dh2") is not None
+          rt = m.MeshRuntime(256)
+          assert rt.diagnostics_snapshot()["catalog_models"] >= 4000
+          '
+
+      - name: Smoke test linux_x86_64_musl .abi3.so in Alpine 3.20 container
+        if: matrix.tag == 'linux_x86_64_musl'
+        run: |
+          docker run --rm -v "$PWD/dist-native:/native:ro" alpine:3.20 sh -c '
+            apk add --no-cache python3 libgcc >/dev/null
+            ldd /native/xiaomi_mesh_native.linux_x86_64_musl.abi3.so || true
+            python3 -c "import importlib.machinery, importlib.util; loader = importlib.machinery.ExtensionFileLoader(\"xiaomi_mesh_native\", \"/native/xiaomi_mesh_native.linux_x86_64_musl.abi3.so\"); spec = importlib.util.spec_from_loader(\"xiaomi_mesh_native\", loader); m = importlib.util.module_from_spec(spec); loader.exec_module(m); print(\"MUSL:\", m.native_version(), m.native_build_info()); assert m.catalog_lookup(\"090615.switch.09dh2\") is not None; rt = m.MeshRuntime(256); assert rt.diagnostics_snapshot()[\"catalog_models\"] >= 4000"
+          '
 
       - uses: actions/upload-artifact@v4
         with:
@@ -121,17 +146,56 @@ jobs:
           pattern: native-*
           merge-multiple: true
 
-      - name: Assemble HACS Release bundle
+      - name: Assemble & verify HACS Release bundle
         run: |
+          COUNT=$(find custom_components/esphome_xiaomi_mesh/_native -maxdepth 1 -name 'xiaomi_mesh_native.*.abi3.so' | wc -l)
+          echo "Native binary count: ${COUNT}"
+          test "${COUNT}" -eq 6
           ls -lh custom_components/esphome_xiaomi_mesh/_native/
           mkdir -p release-dist
           (
             cd custom_components/esphome_xiaomi_mesh
             zip -r ../../release-dist/esphome_xiaomi_mesh.zip . -x "*__pycache__*" "*.pyc"
           )
+          (
+            cd custom_components/esphome_xiaomi_mesh/_native
+            sha256sum *.abi3.so
+          ) > release-dist/SHA256SUMS.txt
+          (
+            cd release-dist
+            sha256sum esphome_xiaomi_mesh.zip
+          ) >> release-dist/SHA256SUMS.txt
+          cat release-dist/SHA256SUMS.txt
           ls -lh release-dist/esphome_xiaomi_mesh.zip
+
+          VERIFY_DIR=$(mktemp -d)
+          unzip -q release-dist/esphome_xiaomi_mesh.zip -d "${VERIFY_DIR}"
+          python3 -c '
+          import importlib.machinery, importlib.util, sys
+          so = sys.argv[1]
+          loader = importlib.machinery.ExtensionFileLoader("xiaomi_mesh_native", so)
+          spec = importlib.util.spec_from_loader("xiaomi_mesh_native", loader)
+          m = importlib.util.module_from_spec(spec)
+          loader.exec_module(m)
+          print("Zip bundle verified:", m.native_version(), m.native_build_info())
+          ' "${VERIFY_DIR}/_native/xiaomi_mesh_native.linux_x86_64_gnu.abi3.so"
+          rm -rf "${VERIFY_DIR}"
 
       - uses: actions/upload-artifact@v4
         with:
           name: hacs-release-bundle
-          path: release-dist/esphome_xiaomi_mesh.zip
+          path: |
+            release-dist/esphome_xiaomi_mesh.zip
+            release-dist/SHA256SUMS.txt
+
+      - name: Upload bundle to GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-dist/esphome_xiaomi_mesh.zip release-dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "${TAG}" release-dist/esphome_xiaomi_mesh.zip release-dist/SHA256SUMS.txt --title "${TAG}" --generate-notes --verify-tag
+          fi

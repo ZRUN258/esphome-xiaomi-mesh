@@ -1138,6 +1138,7 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         xm_dir = root / "xiaomi_mesh"
         for src_name, dst_rel in (
             ("_native_loader.py", "core/_native_loader.py"),
+            ("remote_catalog.py", "core/_remote_catalog.py"),
             ("protocol_core.py", "mesh/protocol_core.py"),
             ("mesh_crypto.py", "mesh/_mesh_crypto.py"),
             ("mesh_provisioner.py", "mesh/_mesh_provisioner.py"),
@@ -1162,6 +1163,8 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
 
         hacs_meta = json.loads((root / "hacs.json").read_text(encoding="utf-8"))
         self.assertEqual(hacs_meta["homeassistant"], "2026.9.0")
+        self.assertTrue(hacs_meta["zip_release"])
+        self.assertEqual(hacs_meta["filename"], "esphome_xiaomi_mesh.zip")
         self.assertIn("2026.9.0", (root / "README.md").read_text(encoding="utf-8"))
 
         manifest = json.loads((cc_dir / "manifest.json").read_text(encoding="utf-8"))
@@ -1169,12 +1172,12 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         m_keys = list(manifest.keys())
         self.assertEqual(m_keys[:2], ["domain", "name"])
         self.assertEqual(m_keys[2:], sorted(m_keys[2:]), "manifest.json keys after domain/name must be sorted")
-        self.assertEqual(manifest["version"], "0.12.11")
+        self.assertEqual(manifest["version"], "1.0.0")
         self.assertEqual(manifest["dependencies"], [])
         self.assertIn("bluetooth", manifest["after_dependencies"])
-        self.assertIn('version = "0.12.11"', (root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('__version__ = "0.12.11"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
-        self.assertIn('version: "0.12.11"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
+        self.assertIn('version = "1.0.0"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('__version__ = "1.0.0"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn('version: "1.0.0"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
         deploy_mod = importlib.import_module("xiaomi_mesh.deploy_gen")
         adv_dir = root / "esphome" / "components" / "xiaomi_mesh_adv"
         for fname, embedded in deploy_mod._EMBEDDED_COMPONENT_FILES.items():

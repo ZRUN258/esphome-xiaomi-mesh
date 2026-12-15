@@ -13,24 +13,91 @@ permissions:
 jobs:
   test-gate:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: Install dependencies
-        run: pip install -r requirements.txt
-      - name: Run unit tests
-        run: python -m unittest discover -s tests -v
+      - name: Configure private smarthome-core git auth
+        env:
+          SMARTHOME_CORE_TOKEN: ${{ secrets.SMARTHOME_CORE_TOKEN }}
+        run: |
+          if [ -z "${SMARTHOME_CORE_TOKEN}" ]; then
+            echo "::error::SMARTHOME_CORE_TOKEN secret is required"
+            exit 1
+          fi
+          git config --global url."https://x-access-token:${SMARTHOME_CORE_TOKEN}@github.com/elvin-li/smarthome-core.git".insteadOf "https://github.com/elvin-li/smarthome-core.git"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build host native extension & install dependencies
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+        run: |
+          chmod +x scripts/build_local_native.sh
+          PYO3_PYTHON="$(which python)" ./scripts/build_local_native.sh
+          pip install -r requirements.txt pytest
+      - name: Run unit & E2E tests
+        run: |
+          pytest -q
+          python -m unittest discover -s tests -q
       - name: Verify bytecode compilation
         run: python -m compileall -q xiaomi_mesh custom_components tests
 
-  docker-standalone:
+  build-native-musl:
     needs: test-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tag: linux_x86_64_musl
+            rust_target: x86_64-unknown-linux-musl
+          - tag: linux_aarch64_musl
+            rust_target: aarch64-unknown-linux-musl
+          - tag: linux_armv7l_musl
+            rust_target: armv7-unknown-linux-musleabihf
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Configure private smarthome-core git auth
+        env:
+          SMARTHOME_CORE_TOKEN: ${{ secrets.SMARTHOME_CORE_TOKEN }}
+        run: |
+          git config --global url."https://x-access-token:${SMARTHOME_CORE_TOKEN}@github.com/elvin-li/smarthome-core.git".insteadOf "https://github.com/elvin-li/smarthome-core.git"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+      - name: Install zig & cargo-zigbuild
+        run: pip install ziglang cargo-zigbuild
+      - name: Cross-compile musl .abi3.so (${{ matrix.tag }})
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+          PYO3_NO_PYTHON: "1"
+        run: |
+          cd rust
+          cargo zigbuild --locked --release -p py-bridge --target "${{ matrix.rust_target }}"
+          cd ..
+          mkdir -p dist-docker-native
+          cp "rust/target/${{ matrix.rust_target }}/release/libxiaomi_mesh_native.so" "dist-docker-native/xiaomi_mesh_native.${{ matrix.tag }}.abi3.so"
+          ls -lh "dist-docker-native/xiaomi_mesh_native.${{ matrix.tag }}.abi3.so"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docker-native-${{ matrix.tag }}
+          path: dist-docker-native/xiaomi_mesh_native.${{ matrix.tag }}.abi3.so
+
+  docker-standalone:
+    needs: [test-gate, build-native-musl]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          path: xiaomi_mesh/_native
+          pattern: docker-native-*
+          merge-multiple: true
       - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
       - name: Smoke test standalone container (amd64)
@@ -41,16 +108,18 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: esphome-xiaomi-mesh:smoke
-      - name: Verify runtime crypto & CLI inside container
+      - name: Verify runtime crypto, native core & CLI inside container
         run: |
           docker run --rm esphome-xiaomi-mesh:smoke --version
-          docker run --rm --entrypoint python3 esphome-xiaomi-mesh:smoke -c "import xiaomi_mesh.mesh_crypto as m; assert m.generate_local_mesh_keys()['net_key']"
+          docker run --rm --entrypoint python3 esphome-xiaomi-mesh:smoke -c "import xiaomi_mesh.mesh_crypto as m; from xiaomi_mesh._native_loader import load_native; assert m.generate_local_mesh_keys()['net_key']; assert load_native().native_version()"
       - uses: docker/login-action@v4
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/metadata-action@v6
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         id: meta
         with:
           images: ghcr.io/${{ github.repository }}
@@ -59,6 +128,7 @@ jobs:
             type=semver,pattern={{version}}
             type=raw,value=latest,enable={{is_default_branch}}
       - uses: docker/build-push-action@v7
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         with:
           context: .
           file: Dockerfile
@@ -68,10 +138,15 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
 
   docker-standalone-ble:
-    needs: test-gate
+    needs: [test-gate, build-native-musl]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          path: xiaomi_mesh/_native
+          pattern: docker-native-*
+          merge-multiple: true
       - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
       - name: Smoke test Bluetooth-mounted container (amd64)
@@ -82,16 +157,18 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: esphome-xiaomi-mesh:ble-smoke
-      - name: Verify runtime crypto, bleak & CLI inside BLE container
+      - name: Verify runtime crypto, bleak, native core & CLI inside BLE container
         run: |
           docker run --rm esphome-xiaomi-mesh:ble-smoke --version
-          docker run --rm --entrypoint python3 esphome-xiaomi-mesh:ble-smoke -c "import bleak, dbus_fast, xiaomi_mesh.mesh_crypto as m; assert m.generate_local_mesh_keys()['net_key']"
+          docker run --rm --entrypoint python3 esphome-xiaomi-mesh:ble-smoke -c "import bleak, dbus_fast, xiaomi_mesh.mesh_crypto as m; from xiaomi_mesh._native_loader import load_native; assert m.generate_local_mesh_keys()['net_key']; assert load_native().native_version()"
       - uses: docker/login-action@v4
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/metadata-action@v6
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         id: meta
         with:
           images: ghcr.io/${{ github.repository }}
@@ -100,6 +177,7 @@ jobs:
             type=semver,pattern={{version}}-ble
             type=raw,value=ble,enable={{is_default_branch}}
       - uses: docker/build-push-action@v7
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         with:
           context: .
           file: Dockerfile.ble
@@ -109,7 +187,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
 
   haos-addon:
-    needs: test-gate
+    needs: [test-gate, build-native-musl]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -126,6 +204,11 @@ jobs:
             base: ghcr.io/home-assistant/armv7-base:3.20
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          path: xiaomi_mesh/_native
+          pattern: docker-native-*
+          merge-multiple: true
       - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
       - name: Smoke test HAOS Add-on image (amd64)
@@ -139,17 +222,19 @@ jobs:
           build-args: |
             BUILD_FROM=${{ matrix.base }}
           tags: esphome-xiaomi-mesh-addon:smoke
-      - name: Verify runtime crypto inside HAOS Add-on
+      - name: Verify runtime crypto & native core inside HAOS Add-on
         if: matrix.arch == 'amd64'
         run: |
           docker run --rm --entrypoint python3 esphome-xiaomi-mesh-addon:smoke -m xiaomi_mesh --version
-          docker run --rm --entrypoint python3 esphome-xiaomi-mesh-addon:smoke -c "import bleak, dbus_fast, xiaomi_mesh.mesh_crypto as m; assert m.generate_local_mesh_keys()['net_key']"
+          docker run --rm --entrypoint python3 esphome-xiaomi-mesh-addon:smoke -c "import bleak, dbus_fast, xiaomi_mesh.mesh_crypto as m; from xiaomi_mesh._native_loader import load_native; assert m.generate_local_mesh_keys()['net_key']; assert load_native().native_version()"
       - uses: docker/login-action@v4
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Compute image tags
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         id: ver
         run: |
           REPO=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
@@ -162,6 +247,7 @@ jobs:
           fi
           echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@v7
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         with:
           context: .
           file: addon/Dockerfile

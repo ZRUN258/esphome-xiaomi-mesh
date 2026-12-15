@@ -36,7 +36,7 @@ echo "[native] Building release py-bridge using PYO3_PYTHON=${PYO3_PYTHON} (tag=
 mkdir -p "${NATIVE_DIR}"
 (
   cd "${RUST_DIR}"
-  cargo build --release -p py-bridge
+  cargo build --locked --release -p py-bridge
 )
 
 SYS_NAME="$(uname -s)"

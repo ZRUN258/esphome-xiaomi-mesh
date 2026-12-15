@@ -13,6 +13,8 @@ docker-compose*.yml
 *.log
 tests
 custom_components
+rust
+benchmarks
 esphome
 docs
 *.md
