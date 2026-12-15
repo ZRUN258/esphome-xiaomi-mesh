@@ -1,13 +1,17 @@
 #pragma once
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include "esphome/core/component.h"
 #if defined(__has_include) && __has_include("esphome/core/string_ref.h")
 #include "esphome/core/string_ref.h"
 #define XIAOMI_MESH_ADV_HAS_STRING_REF 1
+#endif
+
+#ifdef USE_XIAOMI_MESH_ADV_RUST_FFI
+#include "xiaomi_mesh_adv_rust_ffi.h"
 #endif
 
 #if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
@@ -26,10 +30,62 @@ enum class AdvTxState : uint8_t {
   STOPPING,
 };
 
+struct AdvFrame {
+  static constexpr size_t MAX_PDU_LEN = 29;
+  uint8_t data[MAX_PDU_LEN]{};
+  uint8_t len{0};
+  uint16_t duration_ms{0};  // 0 = use tx_duration_ms_
+};
+
+/// Zero-heap-allocation fixed circular queue for raw AD Type 0x2A Mesh PDUs.
+template <typename T, uint8_t N>
+class StaticRingQueue {
+ public:
+  bool push_overwrite(const T &item) {
+    uint8_t slot;
+    bool clean = true;
+    if (this->count_ >= N) {
+      slot = this->head_;
+      this->head_ = static_cast<uint8_t>((this->head_ + 1U) % N);
+      this->dropped_++;
+      clean = false;
+    } else {
+      slot = static_cast<uint8_t>((this->head_ + this->count_) % N);
+      this->count_++;
+    }
+    this->slots_[slot] = item;
+    return clean;
+  }
+
+  const T *peek() const { return (this->count_ == 0) ? nullptr : &this->slots_[this->head_]; }
+
+  void pop() {
+    if (this->count_ == 0)
+      return;
+    this->head_ = static_cast<uint8_t>((this->head_ + 1U) % N);
+    this->count_--;
+  }
+
+  void clear() {
+    this->head_ = 0;
+    this->count_ = 0;
+  }
+
+  uint8_t size() const { return this->count_; }
+  bool empty() const { return this->count_ == 0; }
+  uint32_t dropped_count() const { return this->dropped_; }
+
+ private:
+  T slots_[N]{};
+  uint8_t head_{0};
+  uint8_t count_{0};
+  uint32_t dropped_{0};
+};
+
 /// Transmits pre-encrypted SIG BLE Mesh Network PDUs as raw `AD Type 0x2A`
 /// (Mesh Message) non-connectable BLE advertisements (`ADV_NONCONN_IND`) on ESP32
 /// using an event-driven Bluedroid GAP state machine so back-to-back multi-PDU bursts
-/// (e.g., SIG+MIoT dual fallback or segmented PDUs) never collide.
+/// never collide and `loop()` never performs heap allocation.
 class XiaomiMeshAdvComponent : public Component
 #if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED) && !defined(USE_XIAOMI_MESH_ADV_STATIC_GAP_CB)
     ,
@@ -74,19 +130,15 @@ class XiaomiMeshAdvComponent : public Component
 #endif
 
  protected:
-  static constexpr uint8_t MAX_QUEUE_LEN = 32;
-  static constexpr size_t MAX_MESH_PDU_LEN = 29;  // 31-byte BLE ADV cap minus [len][0x2A]
-
-  struct PduEntry {
-    uint8_t data[MAX_MESH_PDU_LEN]{};
-    uint8_t len{0};
-    uint16_t duration_ms{0};  // 0 = use tx_duration_ms_
-  };
+  static constexpr uint8_t MAX_QUEUE_LEN = 16;
+  static constexpr size_t MAX_MESH_PDU_LEN = AdvFrame::MAX_PDU_LEN;  // 31-byte BLE ADV cap minus [len][0x2A]
 
   bool enqueue_pdu_(const uint8_t *data, size_t len, uint16_t duration_ms = 0);
   void clear_queue_() {
-    this->queue_head_ = 0;
-    this->queue_count_ = 0;
+#ifdef USE_XIAOMI_MESH_ADV_RUST_FFI
+    xm_adv_init(&this->rust_ctx_, this->tx_duration_ms_);
+#endif
+    this->queue_.clear();
     this->config_retry_count_ = 0;
   }
   bool start_next_tx_();
@@ -96,11 +148,12 @@ class XiaomiMeshAdvComponent : public Component
   uint16_t active_duration_ms_{120};
   uint8_t repeat_count_{1};
   AdvTxState state_{AdvTxState::IDLE};
-  uint8_t queue_head_{0};
-  uint8_t queue_count_{0};
   uint8_t config_retry_count_{0};
   uint32_t state_deadline_ms_{0};
-  std::array<PduEntry, MAX_QUEUE_LEN> queue_{};
+  StaticRingQueue<AdvFrame, MAX_QUEUE_LEN> queue_{};
+#ifdef USE_XIAOMI_MESH_ADV_RUST_FFI
+  XmAdvContext rust_ctx_{};
+#endif
 };
 
 }  // namespace xiaomi_mesh_adv

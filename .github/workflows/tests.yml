@@ -2,29 +2,52 @@ name: Tests & Lint
 
 on:
   push:
-    branches: [main]
+    branches: [main, perf/all-in-rust-core]
   pull_request:
 
 jobs:
-  unit-tests:
+  rust-and-python-tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install dependencies & package
+
+      - name: Configure private smarthome-core git auth (if token provided)
+        env:
+          SMARTHOME_CORE_TOKEN: ${{ secrets.SMARTHOME_CORE_TOKEN }}
         run: |
-          pip install -r requirements.txt
+          if [ -n "${SMARTHOME_CORE_TOKEN}" ]; then
+            git config --global url."https://x-access-token:${SMARTHOME_CORE_TOKEN}@github.com/".insteadOf "https://github.com/"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Rust workspace tests & ESP32 no_std check
+        run: |
+          cd rust
+          cargo test --locked --workspace
+          RUSTFLAGS="-C panic=abort" cargo check --locked -p esp32-ffi --no-default-features
+
+      - name: Build host native extension & install Python dependencies
+        run: |
+          chmod +x scripts/build_local_native.sh
+          PYO3_PYTHON="$(which python)" ./scripts/build_local_native.sh
+          pip install -r requirements.txt pytest
           pip install --no-deps .
-      - name: Run unit tests
-        run: python -m unittest discover -s tests -v
+
+      - name: Run unit & E2E tests
+        run: pytest -q
+
       - name: Verify Python bytecode compilation
         run: python -m compileall -q xiaomi_mesh custom_components tests
+
       - name: Validate HACS JSON & Web UI JavaScript syntax
         run: |
           python -c 'import glob, json; [json.load(open(p)) for p in glob.glob("custom_components/**/*.json", recursive=True) + ["hacs.json"]]'

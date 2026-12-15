@@ -38,6 +38,9 @@ static bool is_pdu_sep(char c) {
 }
 
 void XiaomiMeshAdvComponent::setup() {
+#ifdef USE_XIAOMI_MESH_ADV_RUST_FFI
+  xm_adv_init(&this->rust_ctx_, this->tx_duration_ms_);
+#endif
 #if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
 #if !defined(USE_XIAOMI_MESH_ADV_STATIC_GAP_CB)
   esp32_ble::global_ble->register_gap_event_handler(this);
@@ -63,26 +66,33 @@ void XiaomiMeshAdvComponent::dump_config() {
   ESP_LOGCONFIG(TAG, "Xiaomi Mesh ADV-Bearer TX (AD Type 0x2A Mesh Message):");
   ESP_LOGCONFIG(TAG, "  Burst duration: %" PRIu32 " ms", static_cast<uint32_t>(this->tx_duration_ms_));
   ESP_LOGCONFIG(TAG, "  Repeat count: %u", static_cast<unsigned>(this->repeat_count_));
+  ESP_LOGCONFIG(TAG, "  Queue capacity: %u frames (zero-heap ring)", static_cast<unsigned>(MAX_QUEUE_LEN));
 }
 
 bool XiaomiMeshAdvComponent::enqueue_pdu_(const uint8_t *data, size_t len, uint16_t duration_ms) {
+#ifdef USE_XIAOMI_MESH_ADV_RUST_FFI
+  if (!xm_adv_validate_pdu(data, len)) {
+    ESP_LOGW(TAG, "Mesh PDU length out of bounds: %u", static_cast<unsigned>(len));
+    return false;
+  }
+  if (!xm_adv_enqueue(&this->rust_ctx_, data, len, duration_ms, 1)) {
+    ESP_LOGW(TAG, "Mesh ADV TX queue full (%u), overwriting oldest PDU", static_cast<unsigned>(MAX_QUEUE_LEN));
+    this->config_retry_count_ = 0;
+  }
+#else
   if (data == nullptr || len < 14 || len > MAX_MESH_PDU_LEN) {
     ESP_LOGW(TAG, "Mesh PDU length out of bounds: %u", static_cast<unsigned>(len));
     return false;
   }
-  uint8_t slot;
-  if (this->queue_count_ >= MAX_QUEUE_LEN) {
+  AdvFrame frame{};
+  std::memcpy(frame.data, data, len);
+  frame.len = static_cast<uint8_t>(len);
+  frame.duration_ms = duration_ms;
+  if (!this->queue_.push_overwrite(frame)) {
     ESP_LOGW(TAG, "Mesh ADV TX queue full (%u), overwriting oldest PDU", static_cast<unsigned>(MAX_QUEUE_LEN));
-    slot = this->queue_head_;
-    this->queue_head_ = static_cast<uint8_t>((this->queue_head_ + 1U) % MAX_QUEUE_LEN);
     this->config_retry_count_ = 0;
-  } else {
-    slot = static_cast<uint8_t>((this->queue_head_ + this->queue_count_) % MAX_QUEUE_LEN);
-    this->queue_count_++;
   }
-  std::memcpy(this->queue_[slot].data, data, len);
-  this->queue_[slot].len = static_cast<uint8_t>(len);
-  this->queue_[slot].duration_ms = duration_ms;
+#endif
   this->enable_loop();
   return true;
 }
@@ -154,7 +164,11 @@ bool XiaomiMeshAdvComponent::send_mesh_pdu_hex(const char *pdu_hex, size_t n, ui
     }
   }
 #if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
-  if (this->state_ == AdvTxState::IDLE && this->queue_count_ > 0) {
+#ifdef USE_XIAOMI_MESH_ADV_RUST_FFI
+  if (this->state_ == AdvTxState::IDLE && xm_adv_queue_len(&this->rust_ctx_) > 0) {
+#else
+  if (this->state_ == AdvTxState::IDLE && !this->queue_.empty()) {
+#endif
     this->start_next_tx_();
   }
   return true;
@@ -174,7 +188,6 @@ void XiaomiMeshAdvComponent::gap_event_handler(esp_gap_ble_cb_event_t event, esp
         this->state_ = AdvTxState::IDLE;
         return;
       }
-      // ESP-IDF takes a non-const pointer even though parameters are read-only
       esp_err_t err = esp_ble_gap_start_advertising(const_cast<esp_ble_adv_params_t *>(&ADV_PARAMS));
       if (err != ESP_OK) {
         ESP_LOGW(TAG, "esp_ble_gap_start_advertising failed: %d", static_cast<int>(err));
@@ -198,8 +211,12 @@ void XiaomiMeshAdvComponent::gap_event_handler(esp_gap_ble_cb_event_t event, esp
         this->state_ = AdvTxState::IDLE;
         return;
       }
+      const uint32_t now = millis();
+#ifdef USE_XIAOMI_MESH_ADV_RUST_FFI
+      xm_adv_on_started(&this->rust_ctx_, now);
+#endif
       this->state_ = AdvTxState::ADVERTISING;
-      this->state_deadline_ms_ = millis() + this->active_duration_ms_;
+      this->state_deadline_ms_ = now + this->active_duration_ms_;
       break;
     }
     case ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT: {
@@ -209,8 +226,12 @@ void XiaomiMeshAdvComponent::gap_event_handler(esp_gap_ble_cb_event_t event, esp
         ESP_LOGW(TAG, "GAP adv stop completed with status=%d", static_cast<int>(param->adv_stop_cmpl.status));
       }
       this->state_ = AdvTxState::IDLE;
-      // Chain the next queued PDU immediately instead of waiting for the next loop() tick
-      if (this->queue_count_ > 0) {
+#ifdef USE_XIAOMI_MESH_ADV_RUST_FFI
+      xm_adv_on_stopped(&this->rust_ctx_, millis(), nullptr);
+      if (xm_adv_queue_len(&this->rust_ctx_) > 0) {
+#else
+      if (!this->queue_.empty()) {
+#endif
         this->start_next_tx_();
       }
       break;
@@ -255,7 +276,11 @@ void XiaomiMeshAdvComponent::loop() {
       }
       return;
     case AdvTxState::IDLE:
-      if (this->queue_count_ > 0) {
+#ifdef USE_XIAOMI_MESH_ADV_RUST_FFI
+      if (xm_adv_queue_len(&this->rust_ctx_) > 0) {
+#else
+      if (!this->queue_.empty()) {
+#endif
         this->start_next_tx_();
       } else {
         this->disable_loop();
@@ -266,18 +291,38 @@ void XiaomiMeshAdvComponent::loop() {
 
 bool XiaomiMeshAdvComponent::start_next_tx_() {
 #if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
-  if (esp32_ble::global_ble == nullptr || !esp32_ble::global_ble->is_active() || this->queue_count_ == 0) {
+  if (esp32_ble::global_ble == nullptr || !esp32_ble::global_ble->is_active()) {
     return false;
   }
-  const PduEntry &entry = this->queue_[this->queue_head_];
+#ifdef USE_XIAOMI_MESH_ADV_RUST_FFI
+  XmAdvTickOut tick_out{};
+  if (xm_adv_tick(&this->rust_ctx_, millis(), &tick_out) != 1 || tick_out.adv_len == 0) {
+    return false;
+  }
+  const uint16_t eff_duration_ms = tick_out.duration_ms;
+  this->active_duration_ms_ = eff_duration_ms;
+  this->state_ = AdvTxState::CONFIGURING_DATA;
+  this->state_deadline_ms_ = millis() + GAP_OP_WATCHDOG_MS;
+  esp_err_t err = esp_ble_gap_config_adv_data_raw(tick_out.adv_raw, tick_out.adv_len);
+  if (err != ESP_OK) {
+    this->state_ = AdvTxState::IDLE;
+    xm_adv_on_stopped(&this->rust_ctx_, millis(), nullptr);
+    ESP_LOGW(TAG, "esp_ble_gap_config_adv_data_raw failed (%d)", static_cast<int>(err));
+    return false;
+  }
+  return true;
+#else
+  const AdvFrame *entry = this->queue_.peek();
+  if (entry == nullptr) {
+    return false;
+  }
 
-  // Build BLE Advertising LTV structure: [len = 1 + entry.len][0x2A (SIG Mesh Message)][net_pdu...]
   uint8_t adv_raw[31];
-  adv_raw[0] = static_cast<uint8_t>(1 + entry.len);
+  adv_raw[0] = static_cast<uint8_t>(1 + entry->len);
   adv_raw[1] = 0x2A;
-  std::memcpy(&adv_raw[2], entry.data, entry.len);
-  const uint32_t adv_len = static_cast<uint32_t>(2 + entry.len);
-  const uint16_t eff_duration_ms = (entry.duration_ms > 0) ? entry.duration_ms : this->tx_duration_ms_;
+  std::memcpy(&adv_raw[2], entry->data, entry->len);
+  const uint32_t adv_len = static_cast<uint32_t>(2 + entry->len);
+  const uint16_t eff_duration_ms = (entry->duration_ms > 0) ? entry->duration_ms : this->tx_duration_ms_;
 
   this->active_duration_ms_ = eff_duration_ms;
   this->state_ = AdvTxState::CONFIGURING_DATA;
@@ -291,21 +336,19 @@ bool XiaomiMeshAdvComponent::start_next_tx_() {
       ESP_LOGW(TAG, "esp_ble_gap_config_adv_data_raw failed (%d), retrying once", static_cast<int>(err));
     } else {
       this->config_retry_count_ = 0;
-      this->queue_head_ = static_cast<uint8_t>((this->queue_head_ + 1U) % MAX_QUEUE_LEN);
-      this->queue_count_--;
+      this->queue_.pop();
       ESP_LOGW(TAG, "esp_ble_gap_config_adv_data_raw failed after retry (%d), dropping PDU", static_cast<int>(err));
     }
     return false;
   }
 
-  // Advance queue only after esp_ble_gap_config_adv_data_raw succeeds
-  this->queue_head_ = static_cast<uint8_t>((this->queue_head_ + 1U) % MAX_QUEUE_LEN);
-  this->queue_count_--;
+  this->queue_.pop();
   this->config_retry_count_ = 0;
 
-  ESP_LOGD(TAG, "Queued 0x2A Mesh Message PDU (%u bytes, %" PRIu32 " ms)", static_cast<unsigned>(entry.len),
+  ESP_LOGD(TAG, "Queued 0x2A Mesh Message PDU (%u bytes, %" PRIu32 " ms)", static_cast<unsigned>(entry->len),
            static_cast<uint32_t>(eff_duration_ms));
   return true;
+#endif
 #else
   ESP_LOGE(TAG, "Cannot transmit 0x2A Mesh PDU: CONFIG_BT_BLUEDROID_ENABLED is not enabled");
   this->clear_queue_();
