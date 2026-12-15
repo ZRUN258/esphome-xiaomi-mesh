@@ -29,7 +29,7 @@ from xiaomi_mesh.app import BridgeApp
 from xiaomi_mesh.key_store import KeyStore
 
 
-_HA_MODULE_PREFIXES = ("homeassistant", "custom_components", "voluptuous", "bleak_retry_connector")
+_HA_MODULE_PREFIXES = ("homeassistant", "custom_components", "voluptuous", "bleak_retry_connector", "bleak")
 
 
 @contextlib.contextmanager
@@ -51,9 +51,19 @@ def _isolated_ha_sys_modules():
                     sys.modules.pop(name, None)
 
 
+def _has_real_ha_storage() -> bool:
+    try:
+        return (
+            importlib.util.find_spec("homeassistant") is not None
+            and importlib.util.find_spec("homeassistant.helpers.storage") is not None
+        )
+    except ModuleNotFoundError:
+        return False
+
+
 def _ensure_real_ha_storage() -> tuple[Any, Any, bool]:
     """Return (CoreState, storage_module, is_real_ha) cleanly."""
-    if importlib.util.find_spec("homeassistant.helpers.storage") is not None:
+    if _has_real_ha_storage():
         from homeassistant.core import CoreState
         from homeassistant.helpers import storage
 
@@ -416,7 +426,7 @@ class TestP1AEspHomePoolGenerationTokens(unittest.IsolatedAsyncioTestCase):
 
     @classmethod
     def _pool_modules(cls) -> list:
-        if importlib.util.find_spec("homeassistant") is None:
+        if not _has_real_ha_storage():
             import tests.test_hacs_integration as th
 
             th._install_ha_stubs()
