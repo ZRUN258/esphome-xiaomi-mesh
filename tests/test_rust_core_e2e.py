@@ -502,6 +502,200 @@ class TestRustCoreEndToEnd(unittest.IsolatedAsyncioTestCase):
         finally:
             _restore_modules(saved)
 
+    def test_audit_findings_and_new_runtime_apis(self) -> None:
+        """Regression tests for smarthome-core c46cd54 audit fixes & py-bridge APIs."""
+        native = load_native()
+        nk = bytes.fromhex(_GOLDEN["mesh"]["net_key"])
+        ak = bytes.fromhex(_GOLDEN["mesh"]["app_key"])
+        mac = "AA:BB:CC:DD:EE:FF"
+        key16 = bytes(range(16))
+
+        # 1. MiBeacon: repeat registration with same key keeps replay protection; unregister works
+        rt_mb = native.MeshRuntime()
+        rt_mb.register_mibeacon_key(mac, key16, model="miaomiaoce.sensor_ht.t2")
+        for cnt in range(258, 261):
+            rt_mb.ingest_ble_adv("p0", mac, -55, 0xFE95, _build_mibeacon_v4(cnt, key16), cnt * 1000)
+        self.assertEqual(rt_mb.ingest_ble_adv("p0", mac, -55, 0xFE95, _build_mibeacon_v4(260, key16), 260_001), ())
+        # Re-registering identical bindkey must NOT clear replay window
+        rt_mb.register_mibeacon_key(mac, key16, model="miaomiaoce.sensor_ht.t2")
+        self.assertEqual(rt_mb.ingest_ble_adv("p0", mac, -55, 0xFE95, _build_mibeacon_v4(260, key16), 260_002), ())
+        self.assertEqual(rt_mb.diagnostics_snapshot()["registered_mibeacon_devices"], 1)
+        self.assertTrue(rt_mb.unregister_mibeacon_key(mac))
+        self.assertFalse(rt_mb.unregister_mibeacon_key(mac))
+        self.assertEqual(rt_mb.diagnostics_snapshot()["registered_mibeacon_devices"], 0)
+
+        # 2. Reconfigure on same scope preserves seq; scope change increments network_generation & clears coalesce
+        rt = native.MeshRuntime()
+        self.assertEqual(rt.network_generation(), 0)
+        rt.configure(nk, ak, iv_index=2, unicast_address=0x7E88, seq=100, committed_watermark=228)
+        b1 = rt.prepare_commands(42, {"op": "miot_get"})
+        self.assertEqual(b1["seq_start"], 100)
+        rt.configure(nk, ak, iv_index=2, unicast_address=0x7E88, seq=100, committed_watermark=228)
+        b2 = rt.prepare_commands(42, {"op": "miot_get"})
+        self.assertEqual(b2["seq_start"], 101)
+        self.assertEqual(rt.network_generation(), 0)
+
+        rt.prepare_commands(42, {"op": "onoff", "on": True}, now_ms=1, force_flush=False)
+        self.assertEqual(rt.diagnostics_snapshot()["coalesce_queue_len"], 1)
+        nk2 = bytes([nk[0] ^ 0xFF]) + nk[1:]
+        rt.configure(nk2, ak, iv_index=2, unicast_address=0x7E88, seq=500, committed_watermark=628)
+        self.assertEqual(rt.network_generation(), 1)
+        self.assertEqual(rt.diagnostics_snapshot()["network_generation"], 1)
+        self.assertEqual(rt.diagnostics_snapshot()["coalesce_queue_len"], 0)
+        self.assertEqual(rt.flush_coalesced(1000), [])
+
+        # Exhaustion at 0xFFFFFF
+        rt_max = native.MeshRuntime()
+        rt_max.configure(nk, ak, iv_index=2, unicast_address=0x7E88, seq=0xFFFFFF, committed_watermark=0x1000000)
+        rt_max.prepare_commands(42, {"op": "miot_get"})
+        with self.assertRaises(RuntimeError):
+            rt_max.prepare_commands(42, {"op": "miot_get"})
+
+        # 3. Offline proxy yields route_kind='none' & set_proxy_state / remove_proxy work cleanly
+        rt.set_proxy_gatt_state("retired", False, False)
+        b_none = rt.prepare_commands(42, {"op": "miot_get"})
+        self.assertEqual(b_none["route_kind"], "none")
+        self.assertEqual(b_none["route_proxies"], [])
+
+        rt.set_proxy_state("p_active", True, False, True)
+        b_tx = rt.prepare_commands(42, {"op": "miot_get"})
+        self.assertEqual(b_tx["route_kind"], "adv_0x2a")
+        self.assertEqual(b_tx["route_proxies"], ["p_active"])
+        self.assertIn("p_active", rt.diagnostics_snapshot()["proxies"])
+        self.assertTrue(rt.remove_proxy("p_active"))
+        self.assertFalse(rt.remove_proxy("p_active"))
+        self.assertNotIn("p_active", rt.diagnostics_snapshot()["proxies"])
+
+        # 4. Same DID address move keeps 1 row; unregister_mesh_device removes it; CatalogStats fields present
+        rt.register_mesh_device("first", 42, mac="AA:BB:CC:DD:EE:01")
+        rt.register_mesh_device("first", 43, mac="AA:BB:CC:DD:EE:01")
+        self.assertEqual(rt.diagnostics_snapshot()["registered_mesh_devices"], 1)
+        self.assertTrue(rt.unregister_mesh_device("first"))
+        self.assertFalse(rt.unregister_mesh_device("first"))
+        self.assertEqual(rt.diagnostics_snapshot()["registered_mesh_devices"], 0)
+
+        native.catalog_lookup_template_for_model("linp.curtain.c2")
+        snap = rt.diagnostics_snapshot()
+        for key_name in (
+            "network_generation",
+            "catalog_entry_cached_bytes",
+            "catalog_block_cached_bytes",
+            "catalog_block_allocated_bytes",
+            "catalog_block_cached_entries",
+        ):
+            self.assertIn(key_name, snap)
+            self.assertIsInstance(snap[key_name], int)
+
+    async def test_incremental_sync_rust_runtime(self) -> None:
+        """Coordinator _sync_rust_runtime diffs net cfg, mesh devices, MiBeacon keys, and proxies."""
+        from unittest.mock import MagicMock
+
+        saved, _store_backend = _install_ha_stubs()
+        try:
+            cc_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.core.coordinator")
+            mesh_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.mesh._mesh_crypto")
+            const = importlib.import_module("custom_components.esphome_xiaomi_mesh.const")
+            ha_ce = sys.modules["homeassistant.config_entries"]
+
+            nk_hex = _GOLDEN["mesh"]["net_key"]
+            ak_hex = _GOLDEN["mesh"]["app_key"]
+            bkey16 = _GOLDEN["mibeacon"]["bkey16"]
+            mb_mac = _GOLDEN["mibeacon"]["mac"].upper()
+
+            hass = _FakeHass(asyncio.get_running_loop())
+            entry = ha_ce.ConfigEntry(
+                "entry_inc_sync",
+                {
+                    const.CONF_NET_KEY: nk_hex,
+                    const.CONF_APP_KEY: ak_hex,
+                    const.CONF_IV_INDEX: 2,
+                    const.CONF_UNICAST_ADDRESS: 0x7E88,
+                    const.CONF_SEQ: 50,
+                    const.CONF_DEVICES: [
+                        {
+                            "did": "d1",
+                            "name": "Switch 1",
+                            "mac": "AA:BB:CC:11:22:01",
+                            "pri_address": 0x0010,
+                            "ele_num": 1,
+                            "model": "090615.switch.09dh2",
+                            "category": "switch",
+                        }
+                    ],
+                    const.CONF_MIBEACON_DEVICES: [
+                        {"mac": mb_mac, "name": "HT", "model": "miaomiaoce.sensor_ht.t2", "beaconkey": bkey16}
+                    ],
+                },
+            )
+            coord = cc_mod.XiaomiMeshCoordinator(hass, entry)
+
+            # Wrap coordinator.runtime with a spy that forwards to real MeshRuntime
+            real_rt = coord.runtime
+            spy_rt = MagicMock(wraps=real_rt)
+            coord.runtime = spy_rt
+
+            # Initial sync registers everything once
+            coord._rust_synced_net_cfg = None
+            coord._rust_synced_seq_ceiling = 0
+            coord._rust_synced_mesh_devs.clear()
+            coord._rust_synced_mb_keys.clear()
+            coord._sync_rust_runtime()
+
+            self.assertEqual(spy_rt.configure.call_count, 1)
+            self.assertEqual(spy_rt.register_mesh_device.call_count, 1)
+            self.assertEqual(spy_rt.register_mibeacon_key.call_count, 1)
+            self.assertEqual(spy_rt.unregister_mesh_device.call_count, 0)
+            self.assertEqual(spy_rt.unregister_mibeacon_key.call_count, 0)
+
+            # No-op repeat sync performs zero calls
+            spy_rt.reset_mock()
+            coord._sync_rust_runtime()
+            self.assertEqual(spy_rt.configure.call_count, 0)
+            self.assertEqual(spy_rt.register_mesh_device.call_count, 0)
+            self.assertEqual(spy_rt.register_mibeacon_key.call_count, 0)
+            self.assertEqual(spy_rt.unregister_mesh_device.call_count, 0)
+            self.assertEqual(spy_rt.unregister_mibeacon_key.call_count, 0)
+
+            # Increasing mesh.seq / ceiling calls configure only (no device re-registration)
+            coord.mesh.seq = 200
+            spy_rt.reset_mock()
+            coord._sync_rust_runtime()
+            self.assertEqual(spy_rt.configure.call_count, 1)
+            self.assertEqual(spy_rt.configure.call_args.kwargs["committed_watermark"], 200)
+            self.assertEqual(spy_rt.register_mesh_device.call_count, 0)
+            self.assertEqual(spy_rt.register_mibeacon_key.call_count, 0)
+
+            # Adding d2 and removing d1, removing mb_mac
+            coord.mesh.devices_by_did.pop("d1")
+            d2 = mesh_mod.MeshDevice(
+                did="d2",
+                name="Switch 2",
+                mac="AA:BB:CC:11:22:02",
+                pri_address=0x0011,
+                model="090615.switch.09dh2",
+                category="switch",
+            )
+            coord.mesh.register_device(d2)
+            coord._mibeacon_key_bytes.pop(mb_mac, None)
+            spy_rt.reset_mock()
+            coord._sync_rust_runtime()
+            spy_rt.unregister_mesh_device.assert_called_once_with("d1")
+            spy_rt.register_mesh_device.assert_called_once()
+            self.assertEqual(spy_rt.register_mesh_device.call_args.args[0], "d2")
+            spy_rt.unregister_mibeacon_key.assert_called_once_with(mb_mac)
+            self.assertEqual(spy_rt.register_mibeacon_key.call_count, 0)
+
+            # Changing iv_index clears _rust_synced_mesh_devs and re-registers d2
+            coord.mesh.iv_index = 3
+            spy_rt.reset_mock()
+            coord._sync_rust_runtime()
+            self.assertEqual(spy_rt.configure.call_count, 1)
+            self.assertEqual(spy_rt.register_mesh_device.call_count, 1)
+            self.assertEqual(spy_rt.register_mesh_device.call_args.args[0], "d2")
+            self.assertEqual(real_rt.network_generation(), 1)
+        finally:
+            _restore_modules(saved)
+
 
 if __name__ == "__main__":
     unittest.main()

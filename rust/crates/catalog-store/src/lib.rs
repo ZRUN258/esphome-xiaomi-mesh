@@ -2,8 +2,9 @@
 //!
 //! Zero runtime disk reads and zero Python heap overhead for catalog storage.
 
+pub use catalog_engine::CatalogStats;
 use catalog_engine::{
-    extract_entity_slot_specs, CachedCatalog, CatalogArchive, CatalogStats, EntitySlotSpec,
+    extract_entity_slot_specs, CachedCatalog, CatalogArchive, EntitySlotSpec,
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -229,5 +230,10 @@ mod tests {
         assert!(BUNDLED_URNS.get().is_none());
         let slots = extract_template_slot_specs(&tpl).unwrap();
         assert!(!slots.is_empty());
+        let st = stats();
+        assert!(st.total_entries > 0);
+        assert!(st.rodata_bytes > 0);
+        assert!(st.entry_cached_bytes > 0);
+        assert!(st.block_cached_bytes >= st.block_allocated_bytes || st.block_cached_entries > 0);
     }
 }

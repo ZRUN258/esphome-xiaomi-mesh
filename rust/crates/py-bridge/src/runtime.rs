@@ -403,6 +403,10 @@ impl MeshRuntime {
             .register_mesh_device(did, pri_address, mac, dev_key, rules);
     }
 
+    pub fn unregister_mesh_device(&self, did: &str) -> bool {
+        self.lock_core().unregister_mesh_device(did)
+    }
+
     #[pyo3(signature = (mac, bindkey, model=""))]
     pub fn register_mibeacon_key(&self, mac: &str, bindkey: &[u8], model: &str) -> PyResult<()> {
         self.lock_core()
@@ -410,10 +414,34 @@ impl MeshRuntime {
             .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
+    pub fn unregister_mibeacon_key(&self, mac: &str) -> bool {
+        self.lock_core().unregister_mibeacon_key(mac)
+    }
+
     #[pyo3(signature = (proxy_id, gatt_online, adv_tx_capable=false))]
     pub fn set_proxy_gatt_state(&self, proxy_id: &str, gatt_online: bool, adv_tx_capable: bool) {
         self.lock_core()
             .set_proxy_gatt_state(proxy_id, gatt_online, adv_tx_capable);
+    }
+
+    #[pyo3(signature = (proxy_id, online, gatt_online, adv_tx_capable = None))]
+    pub fn set_proxy_state(
+        &self,
+        proxy_id: &str,
+        online: bool,
+        gatt_online: bool,
+        adv_tx_capable: Option<bool>,
+    ) {
+        self.lock_core()
+            .set_proxy_state(proxy_id, online, gatt_online, adv_tx_capable);
+    }
+
+    pub fn remove_proxy(&self, proxy_id: &str) -> bool {
+        self.lock_core().remove_proxy(proxy_id)
+    }
+
+    pub fn network_generation(&self) -> u64 {
+        self.lock_core().network_generation()
     }
 
     pub fn last_ingest_status(&self) -> u8 {
@@ -720,6 +748,7 @@ impl MeshRuntime {
     pub fn diagnostics_snapshot(&self, py: Python<'_>) -> PyResult<PyObject> {
         let diag = self.lock_core().diagnostics();
         let cat_counts = catalog_store::counts();
+        let cat_stats = catalog_store::stats();
         let d = PyDict::new_bound(py);
         let core_rev = crate::resolved_core_rev();
         let short_rev = &core_rev[..core_rev.len().min(7)];
@@ -732,6 +761,16 @@ impl MeshRuntime {
         d.set_item("catalog_models", cat_counts.total_models)?;
         d.set_item("catalog_bundled_specs", cat_counts.bundled_specs)?;
         d.set_item("catalog_rodata_bytes", catalog_store::rodata_bytes())?;
+        d.set_item("catalog_entry_cached_bytes", cat_stats.entry_cached_bytes)?;
+        d.set_item("catalog_block_cached_bytes", cat_stats.block_cached_bytes)?;
+        d.set_item(
+            "catalog_block_allocated_bytes",
+            cat_stats.block_allocated_bytes,
+        )?;
+        d.set_item(
+            "catalog_block_cached_entries",
+            cat_stats.block_cached_entries,
+        )?;
         d.set_item("total_adv_ingested", diag.total_adv_in)?;
         d.set_item("ble_engine_total", diag.ble_engine_total)?;
         d.set_item("ble_engine_duplicates", diag.ble_engine_duplicates)?;
@@ -758,12 +797,14 @@ impl MeshRuntime {
         )?;
         d.set_item("seq_current", diag.seq_current)?;
         d.set_item("seq_watermark", diag.seq_watermark)?;
+        d.set_item("network_generation", diag.network_generation)?;
         d.set_item("coalesce_queue_len", diag.coalesce_queue_len)?;
 
         let proxy_dict = PyDict::new_bound(py);
         for p in diag.proxies {
             let pd = PyDict::new_bound(py);
             pd.set_item("id", p.id)?;
+            pd.set_item("online", p.online)?;
             pd.set_item("gatt_online", p.gatt_online)?;
             pd.set_item("adv_tx_capable", p.adv_tx_capable)?;
             proxy_dict.set_item(&p.name, pd)?;

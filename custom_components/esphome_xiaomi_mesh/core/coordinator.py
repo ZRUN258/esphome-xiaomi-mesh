@@ -281,6 +281,10 @@ class XiaomiMeshCoordinator:
         self.mesh = MeshEngine()
         self.runtime = load_native().MeshRuntime(2048)
         self._rust_gatt_proxies: set[str] = set()
+        self._rust_synced_net_cfg: tuple[bytes, bytes, int, int] | None = None
+        self._rust_synced_seq_ceiling: int = 0
+        self._rust_synced_mesh_devs: dict[str, tuple[Any, ...]] = {}
+        self._rust_synced_mb_keys: dict[str, tuple[bytes, str]] = {}
         self.spec_registry = MiotSpecRegistry()
         store_key = runtime_store_key(entry.entry_id)
         self._store: Store[dict[str, Any]] = Store(
@@ -541,44 +545,112 @@ class XiaomiMeshCoordinator:
         self._sync_rust_runtime()
 
     def _sync_rust_runtime(self) -> None:
-        """Mirror keys, devices, bindkeys, and GATT proxy state into Rust `MeshRuntime`."""
+        """Incrementally mirror keys, devices, bindkeys, and GATT proxy state into Rust `MeshRuntime`."""
         rt = getattr(self, "runtime", None)
         if rt is None:
             return
+        synced_mesh_devs = getattr(self, "_rust_synced_mesh_devs", None)
+        if synced_mesh_devs is None:
+            synced_mesh_devs = {}
+            self._rust_synced_mesh_devs = synced_mesh_devs
+        synced_mb_keys = getattr(self, "_rust_synced_mb_keys", None)
+        if synced_mb_keys is None:
+            synced_mb_keys = {}
+            self._rust_synced_mb_keys = synced_mb_keys
+        synced_proxies = getattr(self, "_rust_gatt_proxies", None)
+        if synced_proxies is None:
+            synced_proxies = set()
+            self._rust_gatt_proxies = synced_proxies
+
         with contextlib.suppress(Exception):
             if self.mesh.keys_ready:
-                rt.configure(
-                    bytes(self.mesh.net_key),
-                    bytes(self.mesh.app_key),
-                    iv_index=int(self.mesh.iv_index),
-                    unicast_address=int(self.mesh.unicast_address),
-                    seq=int(self.mesh.seq),
-                    committed_watermark=int(self.mesh.seq),
+                nk_bytes = bytes(self.mesh.net_key)
+                ak_bytes = bytes(self.mesh.app_key)
+                iv_idx = int(self.mesh.iv_index)
+                uni_addr = int(self.mesh.unicast_address)
+                mesh_seq = int(self.mesh.seq)
+                seq_ceiling = max(
+                    mesh_seq,
+                    int(getattr(self.mesh, "seq_ceiling", mesh_seq)),
                 )
+                net_cfg = (nk_bytes, ak_bytes, iv_idx, uni_addr)
+                prev_net_cfg = getattr(self, "_rust_synced_net_cfg", None)
+                prev_ceiling = int(getattr(self, "_rust_synced_seq_ceiling", 0) or 0)
+                if net_cfg != prev_net_cfg or seq_ceiling > prev_ceiling:
+                    rt.configure(
+                        nk_bytes,
+                        ak_bytes,
+                        iv_index=iv_idx,
+                        unicast_address=uni_addr,
+                        seq=mesh_seq,
+                        committed_watermark=seq_ceiling,
+                    )
+                    if prev_net_cfg is not None and (
+                        prev_net_cfg[0] != nk_bytes
+                        or prev_net_cfg[2] != iv_idx
+                        or prev_net_cfg[3] != uni_addr
+                    ):
+                        synced_mesh_devs.clear()
+                    self._rust_synced_net_cfg = net_cfg
+                    self._rust_synced_seq_ceiling = seq_ceiling
+
+            cur_mesh_devs: dict[str, tuple[Any, ...]] = {}
             for dev in self.mesh.devices_by_did.values():
                 if not (1 <= dev.pri_address <= 0xFFFF):
                     continue
-                dk = bytes.fromhex(dev.dev_key) if len(dev.dev_key) == 32 else None
-                rules = [(r.siid, r.piid, r.fmt, r.notify) for r in dev.learned_rules.values()]
-                rt.register_mesh_device(
-                    dev.did,
+                dk: bytes | None = None
+                if len(dev.dev_key) == 32:
+                    with contextlib.suppress(ValueError):
+                        dk = bytes.fromhex(dev.dev_key)
+                rules = tuple(sorted((r.siid, r.piid, r.fmt, r.notify) for r in dev.learned_rules.values()))
+                cur_mesh_devs[dev.did] = (
                     int(dev.pri_address),
-                    mac=dev.mac or "",
-                    model=dev.model or "",
-                    category=dev.category or "switch",
-                    dev_key=dk,
-                    rules=rules,
+                    dev.mac or "",
+                    dev.model or "",
+                    dev.category or "switch",
+                    dk,
+                    rules,
                 )
+            for removed_did in list(synced_mesh_devs.keys() - cur_mesh_devs.keys()):
+                rt.unregister_mesh_device(removed_did)
+                synced_mesh_devs.pop(removed_did, None)
+            for did, spec in cur_mesh_devs.items():
+                if synced_mesh_devs.get(did) == spec:
+                    continue
+                pri_addr, mac_s, model_s, cat_s, dk, rules = spec
+                rt.register_mesh_device(
+                    did,
+                    pri_addr,
+                    mac=mac_s,
+                    model=model_s,
+                    category=cat_s,
+                    dev_key=dk,
+                    rules=list(rules),
+                )
+                synced_mesh_devs[did] = spec
+
+            cur_mb_keys: dict[str, tuple[bytes, str]] = {}
             for mac, bk_bytes in self._mibeacon_key_bytes.items():
                 meta = self._mibeacon_keys.get(mac) or {}
                 model_s = str(meta.get("model") or "") if isinstance(meta, Mapping) else ""
-                rt.register_mibeacon_key(mac, bytes(bk_bytes), model=model_s)
+                cur_mb_keys[mac] = (bytes(bk_bytes), model_s)
+            for removed_mac in list(synced_mb_keys.keys() - cur_mb_keys.keys()):
+                rt.unregister_mibeacon_key(removed_mac)
+                synced_mb_keys.pop(removed_mac, None)
+            for mac, mb_spec in cur_mb_keys.items():
+                if synced_mb_keys.get(mac) == mb_spec:
+                    continue
+                bk_bytes, model_s = mb_spec
+                with contextlib.suppress(Exception):
+                    rt.register_mibeacon_key(mac, bk_bytes, model=model_s)
+                    synced_mb_keys[mac] = mb_spec
+
             cur_proxies = {str(p) for p in self.pool.connected_proxy_keys}
             if self.active_proxy_source == "ha_bluetooth" and self.active_proxy_mac:
                 cur_proxies.add(self.active_proxy_mac)
-            for pkey in self._rust_gatt_proxies - cur_proxies:
+            for pkey in synced_proxies - cur_proxies:
                 rt.set_proxy_gatt_state(pkey, False, False)
-            for pkey in cur_proxies:
+            for pkey in cur_proxies - synced_proxies:
                 rt.set_proxy_gatt_state(pkey, True, False)
             self._rust_gatt_proxies = cur_proxies
 
