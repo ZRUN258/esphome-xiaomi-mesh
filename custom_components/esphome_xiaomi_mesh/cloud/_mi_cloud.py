@@ -45,6 +45,20 @@ except ImportError:
     from ..mesh._mesh_self_heal import is_ble_mesh_gateway_model, is_valid_gateway_ip, is_valid_miio_token
     from ..mesh._mibeacon import is_placeholder_beaconkey
 
+_NATIVE = load_native()
+_CLOUD_RC4_CRYPT = _NATIVE.cloud_rc4_crypt
+_CLOUD_MAKE_NONCE = _NATIVE.cloud_make_nonce
+_CLOUD_SIGN_NONCE = _NATIVE.cloud_sign_nonce
+_CLOUD_SIGNATURE = _NATIVE.cloud_signature
+_CLOUD_ENCRYPT_PARAMS = _NATIVE.cloud_encrypt_params
+_CLOUD_DECRYPT_RESPONSE_JSON = _NATIVE.cloud_decrypt_response_json
+_CLOUD_ORIGIN_TUPLE = _NATIVE.cloud_origin_tuple
+_CLOUD_VALIDATE_URL = _NATIVE.cloud_validate_url
+_CLOUD_START_QR_LOGIN = _NATIVE.cloud_start_qr_login
+_CLOUD_FINISH_STS = _NATIVE.cloud_finish_sts
+_CLOUD_API_POST_RC4 = _NATIVE.cloud_api_post_rc4
+_CLOUD_POLL_LP_ONCE = _NATIVE.cloud_poll_lp_once
+
 CLOUD_REGIONS: tuple[str, ...] = ("cn", "de", "us", "ru", "sg", "in", "i2", "tw")
 SID = "xiaomiio"
 STS_CALLBACK = "https://sts.api.io.mi.com/sts"
@@ -196,7 +210,7 @@ class _NativeRc4:
         self._sn = signed_nonce
 
     def crypt(self, data: bytes) -> bytes:
-        return bytes(load_native().cloud_rc4_crypt(self._sn, bytes(data)))
+        return bytes(_CLOUD_RC4_CRYPT(self._sn, bytes(data)))
 
 
 def _rc4_stream(signed_nonce: str) -> _NativeRc4:
@@ -205,18 +219,18 @@ def _rc4_stream(signed_nonce: str) -> _NativeRc4:
 
 def make_nonce(now: float | None = None, rand: Callable[[int], bytes] = os.urandom) -> str:
     if now is None and rand is os.urandom:
-        return str(load_native().cloud_make_nonce())
+        return str(_CLOUD_MAKE_NONCE())
     minutes = int((time.time() if now is None else now) // 60)
     return base64.b64encode(rand(8) + minutes.to_bytes(4, "big")).decode("ascii")
 
 
 def sign_nonce(ssecurity: str, nonce: str) -> str:
-    return str(load_native().cloud_sign_nonce(ssecurity, nonce))
+    return str(_CLOUD_SIGN_NONCE(ssecurity, nonce))
 
 
 def signature(method: str, path: str, signed_nonce: str, params: dict[str, str]) -> str:
     return str(
-        load_native().cloud_signature(
+        _CLOUD_SIGNATURE(
             method,
             path,
             signed_nonce,
@@ -233,7 +247,7 @@ def encrypt_params(
     params: dict[str, str],
 ) -> tuple[dict[str, str], str]:
     """Sign and RC4-encrypt query/body params via Rust `xiaomi_mesh_native`."""
-    wire, sn = load_native().cloud_encrypt_params(
+    wire, sn = _CLOUD_ENCRYPT_PARAMS(
         method,
         path,
         ssecurity,
@@ -251,7 +265,7 @@ def _strip_json_prefix(text: str) -> str:
 def decrypt_response(signed_nonce: str, raw_b64: bytes) -> Any:
     """Decrypt base64 RC4 response payload via Rust `xiaomi_mesh_native`."""
     raw = bytes(raw_b64).strip()
-    return json.loads(load_native().cloud_decrypt_response_json(signed_nonce, raw))
+    return json.loads(_CLOUD_DECRYPT_RESPONSE_JSON(signed_nonce, raw))
 
 
 def _default_api_base(region: str) -> str:
@@ -259,7 +273,7 @@ def _default_api_base(region: str) -> str:
 
 
 def _origin_tuple(raw_url: str) -> tuple[str, str, int] | None:
-    return load_native().cloud_origin_tuple(raw_url)
+    return _CLOUD_ORIGIN_TUPLE(raw_url)
 
 
 def _custom_allowed_origins(endpoints: CloudRegionEndpoints) -> frozenset[tuple[str, str, int]]:
@@ -283,7 +297,7 @@ def validate_cloud_url(
         raise MiCloudError("小米云端地址格式无效或过长")
     try:
         return str(
-            load_native().cloud_validate_url(
+            _CLOUD_VALIDATE_URL(
                 raw_url,
                 list(allowed_origins) if allowed_origins else None,
             )
@@ -759,7 +773,7 @@ class MiCloudQrManager:
         """Request a fresh Mi Home QR login session via Rust `rustls` and start background polling."""
         endpoints = CloudRegionEndpoints.for_region(region, account_base=account_base, api_base=api_base)
         try:
-            native_res = load_native().cloud_start_qr_login(
+            native_res = _CLOUD_START_QR_LOGIN(
                 endpoints.region,
                 account_base=account_base,
                 api_base=api_base,
@@ -817,7 +831,7 @@ class MiCloudQrManager:
     ) -> str:
         del timeout  # enforced inside Rust finish_sts client
         try:
-            res = load_native().cloud_finish_sts(
+            res = _CLOUD_FINISH_STS(
                 location,
                 ua,
                 allowed_origins=list(allowed_origins) if allowed_origins else None,
@@ -869,7 +883,7 @@ class MiCloudQrManager:
         del conn_holder
         payload_json = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
         try:
-            raw_result_json = load_native().cloud_api_post_rc4(
+            raw_result_json = _CLOUD_API_POST_RC4(
                 endpoints.region,
                 endpoints.account_base,
                 endpoints.api_base,
@@ -1861,7 +1875,7 @@ class MiCloudQrManager:
                 if left <= 0:
                     self._finish_session(sess, {"state": "expired", "error": "二维码已过期，请点击重新生成二维码"})
                     return
-                outcome = load_native().cloud_poll_lp_once(
+                outcome = _CLOUD_POLL_LP_ONCE(
                     sess.lp,
                     sess.user_agent,
                     timeout_secs=max(2.0, min(10.0, left)),
@@ -1957,7 +1971,7 @@ class MiCloudQrManager:
 
         # Synchronous single-poll when `auto_poll=False`
         allowed = list(_custom_allowed_origins(sess.endpoints)) or None
-        outcome = load_native().cloud_poll_lp_once(
+        outcome = _CLOUD_POLL_LP_ONCE(
             sess.lp,
             sess.user_agent,
             timeout_secs=max(1.5, min(float(poll_timeout), left)),

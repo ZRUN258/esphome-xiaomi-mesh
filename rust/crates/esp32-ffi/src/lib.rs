@@ -2,10 +2,11 @@
 
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 
+use core::ptr;
 use core::slice;
 use mesh_nostd::{
     encode_mesh_adv_ltv, validate_mesh_pdu, AdvFrame, SchedulerActionKind, TxBurstScheduler,
-    DEFAULT_QUEUE_CAP, MAX_BLE_ADV_LEN,
+    DEFAULT_QUEUE_CAP, MAX_BLE_ADV_LEN, MAX_MESH_PDU_LEN, MIN_MESH_PDU_LEN,
 };
 
 #[repr(C)]
@@ -47,7 +48,7 @@ unsafe fn sched_ref<'a>(ctx: *const XmAdvContext) -> Option<&'a TxBurstScheduler
 
 #[no_mangle]
 pub unsafe extern "C" fn xm_adv_validate_pdu(pdu_ptr: *const u8, pdu_len: usize) -> bool {
-    if pdu_ptr.is_null() || pdu_len == 0 {
+    if pdu_ptr.is_null() || pdu_len < MIN_MESH_PDU_LEN || pdu_len > MAX_MESH_PDU_LEN {
         return false;
     }
     let s = slice::from_raw_parts(pdu_ptr, pdu_len);
@@ -60,12 +61,20 @@ pub unsafe extern "C" fn xm_adv_build_ltv(
     pdu_len: usize,
     out_adv31: *mut u8,
 ) -> u8 {
-    if pdu_ptr.is_null() || out_adv31.is_null() || pdu_len == 0 {
+    if pdu_ptr.is_null()
+        || out_adv31.is_null()
+        || pdu_len < MIN_MESH_PDU_LEN
+        || pdu_len > MAX_MESH_PDU_LEN
+    {
         return 0;
     }
     let s = slice::from_raw_parts(pdu_ptr, pdu_len);
-    let out = &mut *(out_adv31 as *mut [u8; MAX_BLE_ADV_LEN]);
-    encode_mesh_adv_ltv(s, out).unwrap_or(0)
+    let mut buf = [0u8; MAX_BLE_ADV_LEN];
+    let Some(total) = encode_mesh_adv_ltv(s, &mut buf) else {
+        return 0;
+    };
+    ptr::copy_nonoverlapping(buf.as_ptr(), out_adv31, total as usize);
+    total
 }
 
 #[no_mangle]
@@ -88,7 +97,7 @@ pub unsafe extern "C" fn xm_adv_enqueue(
     let Some(sched) = sched_mut(ctx) else {
         return false;
     };
-    if pdu_ptr.is_null() || pdu_len == 0 {
+    if pdu_ptr.is_null() || pdu_len < MIN_MESH_PDU_LEN || pdu_len > MAX_MESH_PDU_LEN {
         return false;
     }
     let s = slice::from_raw_parts(pdu_ptr, pdu_len);
@@ -109,12 +118,12 @@ pub unsafe extern "C" fn xm_adv_tick(
     };
     let act = sched.tick(now_ms);
     if !out.is_null() {
-        *out = XmAdvTickOut {
+        out.write(XmAdvTickOut {
             action: act.kind as u8,
             adv_len: act.adv_len,
             duration_ms: act.duration_ms,
             adv_raw: act.adv_raw,
-        };
+        });
     }
     act.kind as u8
 }
@@ -135,15 +144,17 @@ pub unsafe extern "C" fn xm_adv_on_stopped(
     let Some(sched) = sched_mut(ctx) else {
         return SchedulerActionKind::Noop as u8;
     };
-    let act = sched.on_adv_stopped(now_ms);
-    if !out.is_null() {
-        *out = XmAdvTickOut {
-            action: act.kind as u8,
-            adv_len: act.adv_len,
-            duration_ms: act.duration_ms,
-            adv_raw: act.adv_raw,
-        };
+    if out.is_null() {
+        sched.reset_to_idle();
+        return SchedulerActionKind::Noop as u8;
     }
+    let act = sched.on_adv_stopped(now_ms);
+    out.write(XmAdvTickOut {
+        action: act.kind as u8,
+        adv_len: act.adv_len,
+        duration_ms: act.duration_ms,
+        adv_raw: act.adv_raw,
+    });
     act.kind as u8
 }
 
@@ -193,6 +204,25 @@ mod tests {
             let act3 = xm_adv_on_stopped(&mut ctx, 200, &mut tick_out);
             assert_eq!(act3, SchedulerActionKind::StartAdv as u8);
             assert_eq!(xm_adv_queue_len(&ctx), 0);
+
+            // Null-out xm_adv_on_stopped must keep phase=Idle and NOT drop queued frame
+            let pdu2 = [0xBBu8; 16];
+            assert!(xm_adv_enqueue(&mut ctx, pdu2.as_ptr(), pdu2.len(), 90, 1));
+            assert_eq!(xm_adv_queue_len(&ctx), 1);
+            let act_null = xm_adv_on_stopped(&mut ctx, 210, ptr::null_mut());
+            assert_eq!(act_null, SchedulerActionKind::Noop as u8);
+            assert_eq!(xm_adv_queue_len(&ctx), 1);
+            let act_next = xm_adv_tick(&mut ctx, 211, &mut tick_out);
+            assert_eq!(act_next, SchedulerActionKind::StartAdv as u8);
+            assert_eq!(tick_out.adv_raw[2], 0xBB);
+            assert_eq!(xm_adv_queue_len(&ctx), 0);
+
+            // Bounds checks reject oversized lengths without reading out of bounds
+            assert!(!xm_adv_validate_pdu(pdu.as_ptr(), usize::MAX));
+            let mut adv_buf = [0u8; MAX_BLE_ADV_LEN];
+            assert_eq!(xm_adv_build_ltv(pdu.as_ptr(), usize::MAX, adv_buf.as_mut_ptr()), 0);
+            assert_eq!(xm_adv_build_ltv(pdu.as_ptr(), pdu.len(), adv_buf.as_mut_ptr()), 18);
+            assert!(!xm_adv_enqueue(&mut ctx, pdu.as_ptr(), MAX_MESH_PDU_LEN + 1, 90, 1));
         }
     }
 }

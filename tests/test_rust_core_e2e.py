@@ -408,6 +408,100 @@ class TestRustCoreEndToEnd(unittest.IsolatedAsyncioTestCase):
         finally:
             _restore_modules(saved)
 
+    async def test_wave2b_concurrency_strict_parsing_and_sig_light(self) -> None:
+        import concurrent.futures
+
+        native = load_native()
+        nk = bytes.fromhex(_GOLDEN["mesh"]["net_key"])
+        ak = bytes.fromhex(_GOLDEN["mesh"]["app_key"])
+
+        # 1. Multi-threaded large-payload ingest vs diagnostics_snapshot never raises Already borrowed
+        rt = native.MeshRuntime(256)
+        rt.configure(nk, ak, iv_index=0, unicast_address=0x7E88, seq=10, committed_watermark=100)
+        large_blob = b"\x00" * 8192
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            futs = []
+            for i in range(40):
+                futs.append(pool.submit(rt.ingest_ble_adv, "p0", "AA:BB:CC:DD:EE:FF", -60, 0x002A, large_blob, i + 1))
+                futs.append(pool.submit(rt.diagnostics_snapshot))
+            for f in futs:
+                f.result()
+
+        # 2. Strict prepare_commands parsing & ValueError on oversized payloads
+        with self.assertRaises(ValueError):
+            rt.prepare_commands(0x0020, {"op": "unknown_op"})
+        with self.assertRaises(TypeError):
+            rt.prepare_commands(0x0020, {"op": "onoff", "on": "not_bool"})
+        with self.assertRaises(ValueError):
+            native.encrypt_network_pdu(0, nk, ak, 0, False, 7, 1, 1, 2, b"\x00" * 70000, False)
+        with self.assertRaises(ValueError):
+            native.encrypt_access_payload(ak, 0, 1, 1, 2, b"\x00" * 70000, 0, False)
+
+        # 3. Dual-import native loader shares sys.modules["xiaomi_mesh_native"] & SigLight applies without re-decryption
+        saved, _store_backend = _install_ha_stubs()
+        try:
+            cc_loader = importlib.import_module("custom_components.esphome_xiaomi_mesh.core._native_loader")
+            self.assertIs(native, cc_loader.load_native())
+            self.assertIs(sys.modules.get("xiaomi_mesh_native"), native)
+
+            cc = importlib.import_module("custom_components.esphome_xiaomi_mesh")
+            const = importlib.import_module("custom_components.esphome_xiaomi_mesh.const")
+            ha_ce = sys.modules["homeassistant.config_entries"]
+            hass = _FakeHass(asyncio.get_running_loop())
+            entry = ha_ce.ConfigEntry(
+                "entry_sig_light_w2b",
+                {
+                    const.CONF_NET_KEY: nk.hex(),
+                    const.CONF_APP_KEY: ak.hex(),
+                    const.CONF_IV_INDEX: 0,
+                    const.CONF_UNICAST_ADDRESS: 0x7E88,
+                    const.CONF_DEVICES: [
+                        {
+                            "did": "sig_cct_1",
+                            "name": "SIG CCT Light",
+                            "mac": "AA:BB:CC:22:33:44",
+                            "pri_address": 0x0030,
+                            "ele_num": 1,
+                            "category": "cct_light",
+                            "proto": "sig",
+                        }
+                    ],
+                },
+            )
+            entry.version = 1
+            hass.register_entry(entry)
+            self.assertTrue(await cc.async_setup_entry(hass, entry))
+            coord = entry.runtime_data
+            changed: dict[str, bool] = {}
+            ok = coord._apply_runtime_mesh_mutations(
+                [
+                    {
+                        "source": "mesh",
+                        "did": "sig_cct_1",
+                        "mac": "AA:BB:CC:22:33:44",
+                        "kind": "ctl_status",
+                        "siid": 2,
+                        "piid": 2,
+                        "eiid": None,
+                        "key": "8260",
+                        "value": {"lightness": 32768, "temp_k": 4200},
+                        "component": "sig",
+                        "rssi": -55,
+                        "proxy_id": "esp-living",
+                        "nearest_proxy": "esp-living",
+                    }
+                ],
+                123.0,
+                changed,
+            )
+            self.assertTrue(ok)
+            self.assertIn("sig_cct_1", changed)
+            dev = coord.mesh.devices_by_did["sig_cct_1"]
+            self.assertEqual(dev.last_values.get((2, 3)), 4200)
+            await cc.async_unload_entry(hass, entry)
+        finally:
+            _restore_modules(saved)
+
 
 if __name__ == "__main__":
     unittest.main()

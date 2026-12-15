@@ -10,6 +10,13 @@ try:
 except ImportError:
     from ..core._native_loader import load_native
 
+_NATIVE = load_native()
+_NORMALIZE_PROXY_KEY = _NATIVE.normalize_proxy_key
+_NORMALIZE_ROOM_KEY = _NATIVE.normalize_room_key
+_CANONICALIZE_ROOM_NAME = _NATIVE.canonicalize_room_name
+_INFER_PROXY_ROOM_FROM_PEERS = _NATIVE.infer_proxy_room_from_peers
+_INFER_NEAREST_ROOM = _NATIVE.infer_nearest_room
+
 __all__ = [
     "PeerRoomSample",
     "canonicalize_room_name",
@@ -58,15 +65,15 @@ def _serialize_peers(peers: Iterable[PeerRoomSample]) -> list[tuple[str, str, li
 
 
 def normalize_proxy_key(raw: str) -> str:
-    return load_native().normalize_proxy_key(str(raw or ""))
+    return _NORMALIZE_PROXY_KEY(str(raw or ""))
 
 
 def normalize_room_key(name: str) -> str:
-    return load_native().normalize_room_key(str(name or ""))
+    return _NORMALIZE_ROOM_KEY(str(name or ""))
 
 
 def canonicalize_room_name(candidate: str, known_rooms: Iterable[str] = ()) -> str:
-    return load_native().canonicalize_room_name(
+    return _CANONICALIZE_ROOM_NAME(
         str(candidate or ""), [str(r or "") for r in known_rooms]
     )
 
@@ -91,7 +98,7 @@ def infer_proxy_room_from_peers(
             continue
         if math.isfinite(fr):
             fwd.append((str(room or ""), fr))
-    return load_native().infer_proxy_room_from_peers(
+    return _INFER_PROXY_ROOM_FROM_PEERS(
         raw_aliases,
         _serialize_peers(peers),
         fwd,
@@ -111,7 +118,7 @@ def infer_nearest_room(
     if not sc:
         return None
     p_rooms = [(str(k), str(v)) for k, v in (proxy_rooms or {}).items()]
-    return load_native().infer_nearest_room(
+    return _INFER_NEAREST_ROOM(
         str(target_key or ""),
         sc,
         p_rooms,

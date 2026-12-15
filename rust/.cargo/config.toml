@@ -7,7 +7,6 @@ rustflags = [
     "-C", "link-arg=dynamic_lookup",
     "-C", "target-feature=+aes,+sha2",
     "--cfg", "aes_armv8",
-    "--cfg", "polyval_armv8",
 ]
 
 [target.x86_64-apple-darwin]
@@ -17,10 +16,10 @@ rustflags = ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"]
 rustflags = ["-C", "target-feature=-crt-static"]
 
 [target.aarch64-unknown-linux-musl]
-rustflags = ["-C", "target-feature=-crt-static", "--cfg", "aes_armv8", "--cfg", "polyval_armv8"]
+rustflags = ["-C", "target-feature=-crt-static", "--cfg", "aes_armv8"]
 
 [target.aarch64-unknown-linux-gnu]
-rustflags = ["--cfg", "aes_armv8", "--cfg", "polyval_armv8"]
+rustflags = ["--cfg", "aes_armv8"]
 
 [target.armv7-unknown-linux-musleabihf]
 rustflags = ["-C", "target-feature=-crt-static"]

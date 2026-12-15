@@ -39,6 +39,15 @@ try:
 except ImportError:
     from ..core._native_loader import load_native
 
+_NATIVE = load_native()
+_CATALOG_BUNDLED_URNS = _NATIVE.catalog_bundled_urns
+_CATALOG_HAS_TEMPLATE = _NATIVE.catalog_has_template
+_CATALOG_COUNTS = _NATIVE.catalog_counts
+_CATALOG_LOOKUP_MODEL_URN = _NATIVE.catalog_lookup_model_urn
+_CATALOG_ALL_MODELS = _NATIVE.catalog_all_models
+_CATALOG_LOOKUP_TEMPLATE_BY_URN = _NATIVE.catalog_lookup_template_by_urn
+_CATALOG_CLEAR_CACHE = _NATIVE.catalog_clear_cache
+
 try:
     from .remote_catalog import community_catalog_pr_url, fetch_remote_model_entry
 except ImportError:
@@ -2499,16 +2508,16 @@ class _NativeBundledUrnMapping(Mapping[str, int]):
         if not self._bound:
             return {}
         if self._urn_cache is None:
-            self._urn_cache = dict(load_native().catalog_bundled_urns())
+            self._urn_cache = dict(_CATALOG_BUNDLED_URNS())
         return self._urn_cache
 
     def __getitem__(self, key: str) -> int:
-        if self._bound and load_native().catalog_has_template(key):
+        if self._bound and _CATALOG_HAS_TEMPLATE(key):
             return self._map().get(key, 0)
         raise KeyError(key)
 
     def get(self, key: str, default: Any = None) -> Any:
-        if self._bound and load_native().catalog_has_template(key):
+        if self._bound and _CATALOG_HAS_TEMPLATE(key):
             return self._map().get(key, 0)
         return default
 
@@ -2516,7 +2525,7 @@ class _NativeBundledUrnMapping(Mapping[str, int]):
         return bool(
             self._bound
             and isinstance(key, str)
-            and load_native().catalog_has_template(key)
+            and _CATALOG_HAS_TEMPLATE(key)
         )
 
     def __iter__(self) -> Iterator[str]:
@@ -2525,7 +2534,7 @@ class _NativeBundledUrnMapping(Mapping[str, int]):
     def __len__(self) -> int:
         if not self._bound:
             return 0
-        return int(load_native().catalog_counts()["bundled_specs"])
+        return int(_CATALOG_COUNTS()["bundled_specs"])
 
 
 class _CatalogModelMapping(Mapping[str, str]):
@@ -2544,7 +2553,7 @@ class _CatalogModelMapping(Mapping[str, str]):
         if key in self._extra:
             return self._extra[key]
         if self._bound:
-            val = load_native().catalog_lookup_model_urn(key)
+            val = _CATALOG_LOOKUP_MODEL_URN(key)
             if val is not None:
                 return val
         raise KeyError(key)
@@ -2553,7 +2562,7 @@ class _CatalogModelMapping(Mapping[str, str]):
         if key in self._extra:
             return self._extra[key]
         if self._bound:
-            val = load_native().catalog_lookup_model_urn(key)
+            val = _CATALOG_LOOKUP_MODEL_URN(key)
             if val is not None:
                 return val
         return default
@@ -2564,26 +2573,26 @@ class _CatalogModelMapping(Mapping[str, str]):
         return bool(
             self._bound
             and isinstance(key, str)
-            and load_native().catalog_lookup_model_urn(key) is not None
+            and _CATALOG_LOOKUP_MODEL_URN(key) is not None
         )
 
     def __iter__(self) -> Iterator[str]:
         if self._bound:
-            models = load_native().catalog_all_models()
+            models = _CATALOG_ALL_MODELS()
             yield from models
         if self._extra:
             for k in self._extra:
-                if not (self._bound and load_native().catalog_lookup_model_urn(k) is not None):
+                if not (self._bound and _CATALOG_LOOKUP_MODEL_URN(k) is not None):
                     yield k
 
     def __len__(self) -> int:
-        base = int(load_native().catalog_counts()["total_models"]) if self._bound else 0
+        base = int(_CATALOG_COUNTS()["total_models"]) if self._bound else 0
         if not self._extra:
             return base
         extra_only = sum(
             1
             for k in self._extra
-            if not (self._bound and load_native().catalog_lookup_model_urn(k) is not None)
+            if not (self._bound and _CATALOG_LOOKUP_MODEL_URN(k) is not None)
         )
         return base + extra_only
 
@@ -2594,7 +2603,7 @@ class _CatalogModelMapping(Mapping[str, str]):
         if key in self._extra:
             return self._extra[key]
         if self._bound:
-            val = load_native().catalog_lookup_model_urn(key)
+            val = _CATALOG_LOOKUP_MODEL_URN(key)
             if val is not None:
                 return val
         self._extra[key] = default
@@ -2652,7 +2661,7 @@ class MiotSpecRegistry:
         if cached is not None:
             self._template_lru.move_to_end(eff_urn)
             return cached
-        raw_tpl = load_native().catalog_lookup_template_by_urn(eff_urn)
+        raw_tpl = _CATALOG_LOOKUP_TEMPLATE_BY_URN(eff_urn)
         if raw_tpl is None:
             return None
         comp = _json_loads(bytes(raw_tpl))
@@ -2705,7 +2714,7 @@ class MiotSpecRegistry:
             while len(_VR_POOL) > _MAX_VR_POOL:
                 _VR_POOL.pop(next(iter(_VR_POOL)))
         with contextlib.suppress(Exception):
-            load_native().catalog_clear_cache()
+            _CATALOG_CLEAR_CACHE()
 
     @property
     def catalog_model_count(self) -> int:

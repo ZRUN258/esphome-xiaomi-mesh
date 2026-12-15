@@ -24,6 +24,15 @@ try:
 except ImportError:
     from ..core._native_loader import load_native
 
+_NATIVE = load_native()
+_AES128_CCM_DECRYPT = _NATIVE.aes128_ccm_decrypt
+_HAS_RELEVANT_BLE_AD = _NATIVE.has_relevant_ble_ad
+_PARSE_RAW_BLE_ADV = _NATIVE.parse_raw_ble_adv
+_PARSE_MIBEACON = _NATIVE.parse_mibeacon
+_DECRYPT_MIBEACON_PARTS = _NATIVE.decrypt_mibeacon_parts
+_DECODE_MIBEACON_EID = _NATIVE.decode_mibeacon_eid
+_DECODE_MIBEACON_PAYLOAD = _NATIVE.decode_mibeacon_payload
+
 PASSIVE_BLE_SVC_UUIDS: tuple[int, ...] = (
     0xFCD2,
     0x181C,
@@ -200,7 +209,7 @@ _EID_ITEM = tuple[str, object, str, Mapping[str, Any]]
 def _decrypt_bthome_ccm(bindkey: bytes, nonce: bytes, ct_payload: bytes, tag: bytes) -> bytes | None:
     if len(bindkey) != 16 or len(tag) != 4:
         return None
-    return load_native().aes128_ccm_decrypt(bytes(bindkey), nonce, b"", bytes(ct_payload), bytes(tag))
+    return _AES128_CCM_DECRYPT(bytes(bindkey), nonce, b"", bytes(ct_payload), bytes(tag))
 
 
 def _unprov_beacon_uuid(beacons: Sequence[bytes]) -> str:
@@ -345,7 +354,7 @@ def mac_str_to_int(mac: str) -> int:
 
 def _has_relevant_ble_ad(mv: bytes | bytearray | memoryview) -> bool:
     """Delegate raw BLE AD relevance screening to Rust."""
-    return bool(mv) and bool(load_native().has_relevant_ble_ad(bytes(mv)))
+    return bool(mv) and bool(_HAS_RELEVANT_BLE_AD(bytes(mv)))
 
 
 def _parsed_adv_from_native(
@@ -357,7 +366,7 @@ def _parsed_adv_from_native(
     address: int,
     require_relevant: bool,
 ) -> ParsedBleAdv | None:
-    data = load_native().parse_raw_ble_adv(bytes(raw_ad), require_relevant=require_relevant)
+    data = _PARSE_RAW_BLE_ADV(bytes(raw_ad), require_relevant=require_relevant)
     if data is None:
         return None
     svc16 = data.get("service_data_16") or _EMPTY_DICT
@@ -421,7 +430,7 @@ def parse_raw_ble_adv_fast(
 
 def parse_mesh_raw_ad(raw_ad: bytes | memoryview) -> tuple[list[bytes], list[bytes]]:
     """Extract only `0x2A` Mesh PDUs and `0x2B` Mesh Beacons via Rust."""
-    data = load_native().parse_raw_ble_adv(bytes(raw_ad), require_relevant=False)
+    data = _PARSE_RAW_BLE_ADV(bytes(raw_ad), require_relevant=False)
     if not data:
         return [], []
     return list(data.get("mesh_message") or ()), list(data.get("mesh_beacon") or ())
@@ -460,7 +469,7 @@ def parse_mibeacon(raw: bytes, rssi: int = -70, fallback_mac: str = "") -> MiBea
     """Parse raw Xiaomi `0xFE95` service data bytes via Rust `xiaomi_mesh_native`."""
     if not raw:
         return None
-    info = load_native().parse_mibeacon(bytes(raw), fallback_mac)
+    info = _PARSE_MIBEACON(bytes(raw), fallback_mac)
     if info is None:
         return None
     version = int(info["version"])
@@ -742,7 +751,7 @@ def decrypt_mibeacon(frame: MiBeaconFrame, beaconkey: bytes) -> tuple[bytes, int
         return payload, frame.frame_cnt
     if len(beaconkey) not in (12, 16) or is_placeholder_beaconkey(beaconkey):
         return None
-    return load_native().decrypt_mibeacon_parts(
+    return _DECRYPT_MIBEACON_PARTS(
         frame.version,
         frame.frame_ctrl,
         frame.pdid,
@@ -806,12 +815,12 @@ def _map_native_eid_items(raw_items: list[tuple[str, Any, str, str]]) -> list[_E
 
 def decode_mibeacon_eid(eid: int, edata: bytes | memoryview, *, model: str = "") -> list[_EID_ITEM]:
     """Decode a MiBeacon `(eid, edata)` object via Rust `xiaomi_mesh_native`."""
-    return _map_native_eid_items(load_native().decode_mibeacon_eid(int(eid), bytes(edata), model))
+    return _map_native_eid_items(_DECODE_MIBEACON_EID(int(eid), bytes(edata), model))
 
 
 def decode_mibeacon_payload(plaintext: bytes | memoryview, *, model: str = "") -> list[_EID_ITEM]:
     """Single-pass TLV parse and EID decode over decrypted MiBeacon payload bytes via Rust."""
-    return _map_native_eid_items(load_native().decode_mibeacon_payload(bytes(plaintext), model))
+    return _map_native_eid_items(_DECODE_MIBEACON_PAYLOAD(bytes(plaintext), model))
 
 
 @dataclass(frozen=True, slots=True)

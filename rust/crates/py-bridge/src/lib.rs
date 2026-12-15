@@ -3,11 +3,11 @@
 mod cloud;
 mod runtime;
 
-use mesh_core::esphome::{decode_esphome_raw_advs, has_relevant_ble_ad};
+use mesh_core::esphome::has_relevant_ble_ad;
 use mesh_core::mibeacon::{
     build_mibeacon_v2_nonce, build_mibeacon_v4_nonce, decrypt_mibeacon_frame,
-    expand_legacy_beaconkey, extract_fe95_dedup_fields, is_placeholder_beaconkey, parse_mibeacon,
-    parse_mibeacon_objects, MiBeaconFrame,
+    expand_legacy_beaconkey, is_placeholder_beaconkey, parse_mibeacon, parse_mibeacon_objects,
+    MiBeaconFrame,
 };
 use mesh_proto::access::{
     decode_access_message, decode_miot_value, encode_config_appkey_add,
@@ -15,12 +15,12 @@ use mesh_proto::access::{
     encode_miot_action, encode_miot_get_property, encode_miot_set_property,
     encode_miot_typed_value, encode_miot_value, hsl16_to_rgb, hsl16_to_rgb24,
     pack_two_key_indexes, parse_composition_data_page0, rgb24_to_hsl16, CompositionDataPage0,
-    MiotValue,
+    DecodedAccessMessage, MiotValue,
 };
 use mesh_proto::crypto::{
     aes128_ccm_decrypt, aes128_cmac, aes128_ecb_encrypt, derive_beacon_key, derive_identity_key,
-    hkdf_sha256, match_proxy_service_data, mesh_k1, mesh_k2, mesh_k3, mesh_k4, mesh_s1,
-    rgb_to_hsl16, sar_encode, verify_secure_network_beacon,
+    match_proxy_service_data, mesh_k1, mesh_k2, mesh_k3, mesh_k4, mesh_s1, rgb_to_hsl16,
+    sar_encode, verify_secure_network_beacon,
 };
 use mesh_proto::mibeacon::{decode_mibeacon_eid, decode_mibeacon_payload, parse_raw_ble_adv, EidVal};
 use mesh_proto::net_pdu::{decrypt_network_pdu, encrypt_network_pdu};
@@ -28,9 +28,7 @@ use mesh_proto::proximity::{
     canonicalize_room_name, infer_nearest_room, infer_proxy_room_from_peers, normalize_proxy_key,
     normalize_room_key, PeerRoomSample,
 };
-use mesh_proto::transport::{
-    build_segment_ack_pdu, decrypt_access_payload, encrypt_access_payload, segment_access_pdu,
-};
+use mesh_proto::transport::{build_segment_ack_pdu, decrypt_access_payload, encrypt_access_payload};
 use pyo3::exceptions::PyValueError;
 use pyo3::intern;
 use pyo3::prelude::*;
@@ -48,7 +46,7 @@ fn miot_val_to_py(py: Python<'_>, v: MiotValue) -> PyObject {
     }
 }
 
-fn py_to_miot_val(obj: &Bound<'_, PyAny>) -> PyResult<MiotValue> {
+pub(crate) fn py_to_miot_val(obj: &Bound<'_, PyAny>) -> PyResult<MiotValue> {
     if let Ok(b) = obj.extract::<bool>() {
         return Ok(MiotValue::Bool(b));
     }
@@ -170,6 +168,7 @@ fn aes_cmac<'py>(py: Python<'py>, key: &[u8], msg: &[u8]) -> PyResult<Bound<'py,
 }
 
 #[pyfunction]
+#[pyo3(name = "aes_ecb")]
 fn aes_ecb<'py>(py: Python<'py>, key: &[u8], block: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
     let k: &[u8; 16] = key
         .try_into()
@@ -178,19 +177,6 @@ fn aes_ecb<'py>(py: Python<'py>, key: &[u8], block: &[u8]) -> PyResult<Bound<'py
         .try_into()
         .map_err(|_| PyValueError::new_err("block must be 16 bytes"))?;
     Ok(PyBytes::new_bound(py, &aes128_ecb_encrypt(k, b)))
-}
-
-#[pyfunction]
-fn hkdf_sha256_bytes<'py>(
-    py: Python<'py>,
-    salt: &[u8],
-    ikm: &[u8],
-    info: &[u8],
-    out_len: usize,
-) -> PyResult<Bound<'py, PyBytes>> {
-    let out = hkdf_sha256(salt, ikm, info, out_len)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(PyBytes::new_bound(py, &out))
 }
 
 #[pyfunction]
@@ -301,7 +287,8 @@ fn py_encrypt_network_pdu<'py>(
         dst,
         transport_pdu,
         is_proxy_config,
-    );
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(PyBytes::new_bound(py, &pdu))
 }
 
@@ -348,10 +335,9 @@ fn py_encrypt_access_payload<'py>(
     is_dev_key: bool,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let k: &[u8; 16] = app_key.try_into().map_err(|_| PyValueError::new_err("bad key"))?;
-    Ok(PyBytes::new_bound(
-        py,
-        &encrypt_access_payload(k, iv_index, seq, src, dst, access_payload, aszmic, is_dev_key),
-    ))
+    let enc = encrypt_access_payload(k, iv_index, seq, src, dst, access_payload, aszmic, is_dev_key)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new_bound(py, &enc))
 }
 
 #[pyfunction]
@@ -376,21 +362,6 @@ fn py_decrypt_access_payload<'py>(
 }
 
 #[pyfunction]
-#[pyo3(name = "segment_access_pdu", signature = (aid, seq_zero, szmic, enc_access))]
-fn py_segment_access_pdu<'py>(
-    py: Python<'py>,
-    aid: Option<u8>,
-    seq_zero: u16,
-    szmic: u8,
-    enc_access: &[u8],
-) -> Vec<Bound<'py, PyBytes>> {
-    segment_access_pdu(aid, seq_zero, szmic, enc_access)
-        .into_iter()
-        .map(|v| PyBytes::new_bound(py, &v))
-        .collect()
-}
-
-#[pyfunction]
 #[pyo3(name = "build_segment_ack_pdu")]
 fn py_build_segment_ack_pdu<'py>(
     py: Python<'py>,
@@ -401,17 +372,10 @@ fn py_build_segment_ack_pdu<'py>(
     PyBytes::new_bound(py, &build_segment_ack_pdu(obo, seq_zero, block_ack))
 }
 
-#[pyfunction]
-#[pyo3(name = "decode_access_message")]
-fn py_decode_access_message(
+pub(crate) fn decoded_access_message_to_py(
     py: Python<'_>,
-    src: u16,
-    dst: u16,
-    access: &[u8],
-) -> PyResult<Option<PyObject>> {
-    let Some(msg) = decode_access_message(src, dst, access) else {
-        return Ok(None);
-    };
+    msg: DecodedAccessMessage,
+) -> PyResult<PyObject> {
     let d = PyDict::new_bound(py);
     d.set_item(intern!(py, "kind"), msg.kind)?;
     d.set_item(intern!(py, "notify"), msg.notify)?;
@@ -513,7 +477,21 @@ fn py_decode_access_message(
     if let Some(comp) = msg.composition {
         d.set_item(intern!(py, "composition"), comp_to_py(py, comp)?)?;
     }
-    Ok(Some(d.into()))
+    Ok(d.into())
+}
+
+#[pyfunction]
+#[pyo3(name = "decode_access_message")]
+fn py_decode_access_message(
+    py: Python<'_>,
+    src: u16,
+    dst: u16,
+    access: &[u8],
+) -> PyResult<Option<PyObject>> {
+    let Some(msg) = decode_access_message(src, dst, access) else {
+        return Ok(None);
+    };
+    Ok(Some(decoded_access_message_to_py(py, msg)?))
 }
 
 fn comp_to_py(py: Python<'_>, comp: CompositionDataPage0) -> PyResult<PyObject> {
@@ -886,13 +864,6 @@ fn py_decode_mibeacon_payload(
 }
 
 #[pyfunction]
-#[pyo3(name = "extract_fe95_dedup_fields", signature = (raw, fallback_mac_u64=0))]
-fn py_extract_fe95_dedup_fields(raw: &[u8], fallback_mac_u64: u64) -> Option<(u64, u16, u8, u8)> {
-    extract_fe95_dedup_fields(raw, fallback_mac_u64)
-        .map(|f| (f.mac_u64, f.pkt_id, f.version, f.frame_cnt))
-}
-
-#[pyfunction]
 #[pyo3(name = "has_relevant_ble_ad")]
 fn py_has_relevant_ble_ad(raw: &[u8]) -> bool {
     has_relevant_ble_ad(raw)
@@ -923,19 +894,6 @@ fn py_parse_raw_ble_adv(py: Python<'_>, raw_ad: &[u8], require_relevant: bool) -
     d.set_item(intern!(py, "local_name"), p.local_name)?;
     d.set_item(intern!(py, "relevant"), p.relevant)?;
     Ok(Some(d.into()))
-}
-
-#[pyfunction]
-#[pyo3(name = "decode_esphome_raw_advs", signature = (payload, relevant_only=true))]
-fn py_decode_esphome_raw_advs<'py>(
-    py: Python<'py>,
-    payload: &[u8],
-    relevant_only: bool,
-) -> Vec<(u64, i32, u32, Bound<'py, PyBytes>)> {
-    decode_esphome_raw_advs(payload, relevant_only)
-        .into_iter()
-        .map(|a| (a.address, a.rssi, a.address_type, PyBytes::new_bound(py, &a.data)))
-        .collect()
 }
 
 #[pyfunction]
@@ -1049,23 +1007,8 @@ fn catalog_bundled_urns(py: Python<'_>) -> PyResult<PyObject> {
 }
 
 #[pyfunction]
-fn catalog_rodata_bytes() -> usize {
-    catalog_store::rodata_bytes()
-}
-
-#[pyfunction]
 fn catalog_clear_cache() {
     catalog_store::clear_cache();
-}
-
-#[pyfunction]
-fn catalog_extract_entity_slots(compact_or_spec_json: &[u8]) -> PyResult<Vec<(u32, u32, String, String, u8)>> {
-    let slots = catalog_store::extract_template_slot_specs(compact_or_spec_json)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(slots
-        .into_iter()
-        .map(|s| (s.siid, s.piid, s.prop_name, s.format, s.access_mask))
-        .collect())
 }
 
 #[pymodule]
@@ -1080,7 +1023,6 @@ fn xiaomi_mesh_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(k4, m)?)?;
     m.add_function(wrap_pyfunction!(aes_cmac, m)?)?;
     m.add_function(wrap_pyfunction!(aes_ecb, m)?)?;
-    m.add_function(wrap_pyfunction!(hkdf_sha256_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(py_derive_identity_key, m)?)?;
     m.add_function(wrap_pyfunction!(py_derive_beacon_key, m)?)?;
     m.add_function(wrap_pyfunction!(py_verify_secure_network_beacon, m)?)?;
@@ -1090,7 +1032,6 @@ fn xiaomi_mesh_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_decrypt_network_pdu, m)?)?;
     m.add_function(wrap_pyfunction!(py_encrypt_access_payload, m)?)?;
     m.add_function(wrap_pyfunction!(py_decrypt_access_payload, m)?)?;
-    m.add_function(wrap_pyfunction!(py_segment_access_pdu, m)?)?;
     m.add_function(wrap_pyfunction!(py_build_segment_ack_pdu, m)?)?;
     m.add_function(wrap_pyfunction!(py_decode_access_message, m)?)?;
     m.add_function(wrap_pyfunction!(py_parse_composition_data_page0, m)?)?;
@@ -1120,10 +1061,8 @@ fn xiaomi_mesh_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_parse_mibeacon_objects, m)?)?;
     m.add_function(wrap_pyfunction!(py_decode_mibeacon_eid, m)?)?;
     m.add_function(wrap_pyfunction!(py_decode_mibeacon_payload, m)?)?;
-    m.add_function(wrap_pyfunction!(py_extract_fe95_dedup_fields, m)?)?;
     m.add_function(wrap_pyfunction!(py_has_relevant_ble_ad, m)?)?;
     m.add_function(wrap_pyfunction!(py_parse_raw_ble_adv, m)?)?;
-    m.add_function(wrap_pyfunction!(py_decode_esphome_raw_advs, m)?)?;
     m.add_function(wrap_pyfunction!(py_normalize_proxy_key, m)?)?;
     m.add_function(wrap_pyfunction!(py_normalize_room_key, m)?)?;
     m.add_function(wrap_pyfunction!(py_canonicalize_room_name, m)?)?;
@@ -1136,14 +1075,10 @@ fn xiaomi_mesh_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(catalog_counts, m)?)?;
     m.add_function(wrap_pyfunction!(catalog_all_models, m)?)?;
     m.add_function(wrap_pyfunction!(catalog_bundled_urns, m)?)?;
-    m.add_function(wrap_pyfunction!(catalog_rodata_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(catalog_clear_cache, m)?)?;
-    m.add_function(wrap_pyfunction!(catalog_extract_entity_slots, m)?)?;
     m.add_function(wrap_pyfunction!(cloud::cloud_make_nonce, m)?)?;
     m.add_function(wrap_pyfunction!(cloud::py_cloud_sign_nonce, m)?)?;
     m.add_function(wrap_pyfunction!(cloud::py_cloud_signature, m)?)?;
-    m.add_function(wrap_pyfunction!(cloud::py_cloud_encrypt_b64, m)?)?;
-    m.add_function(wrap_pyfunction!(cloud::py_cloud_decrypt_b64, m)?)?;
     m.add_function(wrap_pyfunction!(cloud::py_cloud_rc4_crypt, m)?)?;
     m.add_function(wrap_pyfunction!(cloud::py_cloud_encrypt_params, m)?)?;
     m.add_function(wrap_pyfunction!(cloud::py_cloud_decrypt_response_json, m)?)?;

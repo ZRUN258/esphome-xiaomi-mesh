@@ -9,6 +9,35 @@ try:
 except ImportError:
     from ..core._native_loader import load_native
 
+_NATIVE = load_native()
+_AES_ECB = _NATIVE.aes_ecb
+_AES_CMAC = _NATIVE.aes_cmac
+_S1 = _NATIVE.s1
+_K1 = _NATIVE.k1
+_K2 = _NATIVE.k2
+_K3 = _NATIVE.k3
+_K4 = _NATIVE.k4
+_DERIVE_IDENTITY_KEY = _NATIVE.derive_identity_key
+_DERIVE_BEACON_KEY = _NATIVE.derive_beacon_key
+_VERIFY_SECURE_NETWORK_BEACON = _NATIVE.verify_secure_network_beacon
+_SAR_ENCODE = _NATIVE.sar_encode
+_RGB_TO_HSL16 = _NATIVE.rgb_to_hsl16
+_HSL16_TO_RGB = _NATIVE.hsl16_to_rgb
+_RGB24_TO_HSL16 = _NATIVE.rgb24_to_hsl16
+_HSL16_TO_RGB24 = _NATIVE.hsl16_to_rgb24
+_ENCODE_HSL_SET = _NATIVE.encode_hsl_set
+_ENCODE_MIOT_VALUE = _NATIVE.encode_miot_value
+_ENCODE_MIOT_TYPED_VALUE = _NATIVE.encode_miot_typed_value
+_DECODE_MIOT_VALUE = _NATIVE.decode_miot_value
+_ENCODE_MIOT_GET_PROPERTY = _NATIVE.encode_miot_get_property
+_ENCODE_MIOT_SET_PROPERTY = _NATIVE.encode_miot_set_property
+_ENCODE_MIOT_ACTION = _NATIVE.encode_miot_action
+_IS_PLACEHOLDER_BEACONKEY = _NATIVE.is_placeholder_beaconkey
+_EXPAND_LEGACY_BEACONKEY = _NATIVE.expand_legacy_beaconkey
+_BUILD_MIBEACON_V4_NONCE = _NATIVE.build_mibeacon_v4_nonce
+_BUILD_MIBEACON_V2_NONCE = _NATIVE.build_mibeacon_v2_nonce
+_PARSE_MIBEACON_OBJECTS = _NATIVE.parse_mibeacon_objects
+
 XIAOMI_COMPANY_ID = 0x038F
 XIAOMI_COMPANY_LE = b"\x8f\x03"
 
@@ -39,47 +68,47 @@ LEGACY_MIBEACON_KEY_PAD = b"\x8d\x3d\x3c\x97"
 
 def has_crypto() -> bool:
     """Return True when the compiled Rust crypto engine is available."""
-    return load_native() is not None
+    return _NATIVE is not None
 
 
 def aes_ecb(key: bytes, block: bytes, *, _aes_alg: Any = None, _encryptor: Any = None) -> bytes:
     """Encrypt one 16-byte AES-128-ECB block via Rust."""
     del _aes_alg, _encryptor
-    return load_native().aes_ecb(key, block)
+    return _AES_ECB(key, block)
 
 
 def aes_cmac(key: bytes, msg: bytes, *, _aes_alg: Any = None) -> bytes:
     """Compute RFC 4493 AES-128-CMAC via Rust."""
     del _aes_alg
-    return load_native().aes_cmac(key, msg)
+    return _AES_CMAC(key, msg)
 
 
 def s1(m: bytes) -> bytes:
-    return load_native().s1(m)
+    return _S1(m)
 
 
 def k1(n: bytes, salt: bytes, p: bytes) -> bytes:
-    return load_native().k1(n, salt, p)
+    return _K1(n, salt, p)
 
 
 def k2(net_key: bytes, p: bytes = b"\x00") -> tuple[int, bytes, bytes]:
-    return load_native().k2(net_key, p)
+    return _K2(net_key, p)
 
 
 def k3(net_key: bytes) -> bytes:
-    return load_native().k3(net_key)
+    return _K3(net_key)
 
 
 def k4(app_key: bytes) -> int:
-    return load_native().k4(app_key)
+    return _K4(app_key)
 
 
 def derive_identity_key(net_key: bytes) -> bytes:
-    return load_native().derive_identity_key(net_key)
+    return _DERIVE_IDENTITY_KEY(net_key)
 
 
 def derive_beacon_key(net_key: bytes) -> bytes:
-    return load_native().derive_beacon_key(net_key)
+    return _DERIVE_BEACON_KEY(net_key)
 
 
 def verify_secure_network_beacon(
@@ -89,11 +118,11 @@ def verify_secure_network_beacon(
 ) -> dict[str, Any] | None:
     if len(network_id) != 8 or len(beacon_key) != 16:
         return None
-    return load_native().verify_secure_network_beacon(bytes(beacon), network_id, beacon_key)
+    return _VERIFY_SECURE_NETWORK_BEACON(bytes(beacon), network_id, beacon_key)
 
 
 def sar_encode(msg_type: int, payload: bytes, mtu: int = 23) -> list[bytes]:
-    return load_native().sar_encode(msg_type, bytes(payload), mtu)
+    return _SAR_ENCODE(msg_type, bytes(payload), mtu)
 
 
 def is_group_address(addr: int) -> bool:
@@ -173,23 +202,23 @@ def mesh_values_match(
 
 
 def rgb_to_hsl16(r: int, g: int, b: int) -> tuple[int, int, int]:
-    return load_native().rgb_to_hsl16(max(0, min(255, int(r))), max(0, min(255, int(g))), max(0, min(255, int(b))))
+    return _RGB_TO_HSL16(max(0, min(255, int(r))), max(0, min(255, int(g))), max(0, min(255, int(b))))
 
 
 def hsl16_to_rgb(hue16: int, sat16: int, light16: int) -> tuple[int, int, int]:
-    return load_native().hsl16_to_rgb(int(hue16) & 0xFFFF, max(0, min(65535, int(sat16))), max(0, min(65535, int(light16))))
+    return _HSL16_TO_RGB(int(hue16) & 0xFFFF, max(0, min(65535, int(sat16))), max(0, min(65535, int(light16))))
 
 
 def rgb24_to_hsl16(rgb24: int) -> tuple[int, int, int]:
-    return load_native().rgb24_to_hsl16(int(rgb24) & 0xFFFFFF)
+    return _RGB24_TO_HSL16(int(rgb24) & 0xFFFFFF)
 
 
 def hsl16_to_rgb24(hue16: int, sat16: int, light16: int) -> int:
-    return load_native().hsl16_to_rgb24(int(hue16) & 0xFFFF, max(0, min(65535, int(sat16))), max(0, min(65535, int(light16))))
+    return _HSL16_TO_RGB24(int(hue16) & 0xFFFF, max(0, min(65535, int(sat16))), max(0, min(65535, int(light16))))
 
 
 def encode_hsl_set(lightness: int, hue: int, saturation: int, tid: int, *, ack: bool = True) -> bytes:
-    return load_native().encode_hsl_set(max(0, min(65535, int(lightness))), int(hue) & 0xFFFF, max(0, min(65535, int(saturation))), tid & 0xFF, ack)
+    return _ENCODE_HSL_SET(max(0, min(65535, int(lightness))), int(hue) & 0xFFFF, max(0, min(65535, int(saturation))), tid & 0xFF, ack)
 
 
 def encode_miot_value(fmt: str, value: Any, *, strict: bool = False) -> bytes | None:
@@ -197,7 +226,7 @@ def encode_miot_value(fmt: str, value: Any, *, strict: bool = False) -> bytes | 
         f = (fmt or "").strip().lower()
         if f in ("uint8", "int8", "uint16", "int16", "uint32", "int32") and isinstance(value, bool):
             pass
-    out = load_native().encode_miot_value(str(fmt or ""), value)
+    out = _ENCODE_MIOT_VALUE(str(fmt or ""), value)
     if strict and out is None:
         raise KeyError(fmt)
     return out
@@ -213,7 +242,7 @@ def encode_miot_typed_value(
         fv = float(value)
         if not math.isfinite(fv):
             raise ValueError(f"non-finite float value: {value!r}")
-    return load_native().encode_miot_typed_value(str(fmt or ""), value)
+    return _ENCODE_MIOT_TYPED_VALUE(str(fmt or ""), value)
 
 
 def decode_miot_value(
@@ -223,11 +252,11 @@ def decode_miot_value(
     miot_type: int | None = None,
     strict_len: bool = True,
 ) -> Any:
-    return load_native().decode_miot_value(str(fmt or ""), bytes(raw), miot_type, strict_len)
+    return _DECODE_MIOT_VALUE(str(fmt or ""), bytes(raw), miot_type, strict_len)
 
 
 def encode_miot_get_property(siid: int, piid: int) -> bytes:
-    return load_native().encode_miot_get_property(siid & 0xFF, piid & 0xFF)
+    return _ENCODE_MIOT_GET_PROPERTY(siid & 0xFF, piid & 0xFF)
 
 
 def encode_miot_set_property(
@@ -241,7 +270,7 @@ def encode_miot_set_property(
     pad_to_4: bool = True,
     omit_tail_when_no_tid: bool = True,
 ) -> bytes:
-    return load_native().encode_miot_set_property(
+    return _ENCODE_MIOT_SET_PROPERTY(
         siid & 0xFF,
         piid & 0xFF,
         bytes(value),
@@ -261,14 +290,14 @@ def encode_miot_action(
     *,
     tid_after: bool = True,
 ) -> bytes:
-    return load_native().encode_miot_action(siid & 0xFF, aiid & 0xFF, tid & 0xFF, bytes(in_bytes), tid_after)
+    return _ENCODE_MIOT_ACTION(siid & 0xFF, aiid & 0xFF, tid & 0xFF, bytes(in_bytes), tid_after)
 
 
 def is_placeholder_beaconkey(raw: str | bytes | bytearray | memoryview | None) -> bool:
     if raw is None:
         return False
     if isinstance(raw, (bytes, bytearray, memoryview)):
-        return load_native().is_placeholder_beaconkey(bytes(raw))
+        return _IS_PLACEHOLDER_BEACONKEY(bytes(raw))
     if isinstance(raw, str):
         s = raw.strip().lower()
         return len(s) in (24, 32) and (set(s) <= {"0"} or set(s) <= {"f"})
@@ -276,7 +305,7 @@ def is_placeholder_beaconkey(raw: str | bytes | bytearray | memoryview | None) -
 
 
 def expand_legacy_beaconkey(beaconkey: bytes, *, strict: bool = False) -> bytes:
-    return load_native().expand_legacy_beaconkey(bytes(beaconkey), strict)
+    return _EXPAND_LEGACY_BEACONKEY(bytes(beaconkey), strict)
 
 
 def build_mibeacon_v4_nonce(
@@ -287,7 +316,7 @@ def build_mibeacon_v4_nonce(
     ext1: int,
     ext2: int,
 ) -> bytes:
-    return load_native().build_mibeacon_v4_nonce(
+    return _BUILD_MIBEACON_V4_NONCE(
         bytes(mac_le), pdid & 0xFFFF, frame_cnt & 0xFF, ext0 & 0xFF, ext1 & 0xFF, ext2 & 0xFF
     )
 
@@ -301,7 +330,7 @@ def build_mibeacon_v2_nonce(
     ext2: int,
     mac_le: bytes,
 ) -> bytes:
-    return load_native().build_mibeacon_v2_nonce(
+    return _BUILD_MIBEACON_V2_NONCE(
         frame_ctrl & 0xFFFF,
         pdid & 0xFFFF,
         frame_cnt & 0xFF,
@@ -317,7 +346,7 @@ def parse_mibeacon_objects(
     *,
     stop_on_zero_len: bool = True,
 ) -> list[tuple[int, bytes]]:
-    return load_native().parse_mibeacon_objects(bytes(plaintext), stop_on_zero_len)
+    return _PARSE_MIBEACON_OBJECTS(bytes(plaintext), stop_on_zero_len)
 
 
 __all__ = [

@@ -2,7 +2,6 @@
 //!
 //! Zero runtime disk reads and zero Python heap overhead for catalog storage.
 
-use anyhow::Result;
 use catalog_engine::{
     extract_entity_slot_specs, CachedCatalog, CatalogArchive, CatalogStats, EntitySlotSpec,
 };
@@ -88,7 +87,15 @@ pub fn all_models_slice() -> &'static [String] {
 
 #[inline]
 pub fn has_template(urn: &str) -> bool {
-    bundled_urns_map().contains_key(urn.trim())
+    let trimmed = urn.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(map) = BUNDLED_URNS.get() {
+        return map.contains_key(trimmed);
+    }
+    let ti_key = format!("ti:{trimmed}");
+    archive().contains_key(&ti_key).unwrap_or(false)
 }
 
 pub fn lookup_template_arc_by_urn(urn: &str) -> Option<Arc<[u8]>> {
@@ -120,11 +127,11 @@ pub fn lookup_template_for_model(model: &str) -> Option<(String, Vec<u8>)> {
     Some((urn, tpl))
 }
 
-pub fn all_models() -> Result<Vec<String>> {
+pub fn all_models() -> serde_json::Result<Vec<String>> {
     Ok(all_models_slice().to_vec())
 }
 
-pub fn bundled_urns() -> Result<BTreeMap<String, usize>> {
+pub fn bundled_urns() -> serde_json::Result<BTreeMap<String, usize>> {
     Ok(bundled_urns_map().clone())
 }
 
@@ -158,7 +165,7 @@ struct CompactProp<'a> {
 
 /// Convert compact template `{"s": [{"i":..., "t":..., "p": [...]}]}` into `extract_entity_slot_specs` input
 /// or parse directly from a full MIoT spec JSON document using borrowed zero-DOM serde structs.
-pub fn extract_template_slot_specs(compact_json: &[u8]) -> Result<Vec<EntitySlotSpec>> {
+pub fn extract_template_slot_specs(compact_json: &[u8]) -> serde_json::Result<Vec<EntitySlotSpec>> {
     let doc: CompactDoc<'_> = serde_json::from_slice(compact_json)?;
     if doc.services.is_some() {
         return extract_entity_slot_specs(compact_json);
@@ -218,6 +225,8 @@ mod tests {
         assert!(c2_urn.contains("curtain"));
         assert!(has_template(&c2_urn));
         assert!(!has_template("urn:miot-spec-v2:device:nonexistent:0000:1"));
+        // Verify has_template did not force deserializing all 337 URNs into BUNDLED_URNS
+        assert!(BUNDLED_URNS.get().is_none());
         let slots = extract_template_slot_specs(&tpl).unwrap();
         assert!(!slots.is_empty());
     }

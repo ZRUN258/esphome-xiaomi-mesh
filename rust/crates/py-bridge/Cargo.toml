@@ -10,12 +10,9 @@ name = "xiaomi_mesh_native"
 crate-type = ["cdylib"]
 
 [dependencies]
-anyhow.workspace = true
 catalog-store = { path = "../catalog-store" }
 hex.workspace = true
 mesh-core.workspace = true
 mesh-proto.workspace = true
 pyo3.workspace = true
-rustc-hash.workspace = true
-serde_json.workspace = true
 xiaomi-cloud-auth.workspace = true

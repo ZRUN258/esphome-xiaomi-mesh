@@ -328,6 +328,11 @@ impl<const N: usize> TxBurstScheduler<N> {
         }
     }
 
+    #[inline]
+    pub fn reset_to_idle(&mut self) {
+        self.phase = BurstPhase::Idle;
+    }
+
     pub fn on_adv_stopped(&mut self, now_ms: u32) -> SchedulerAction {
         self.phase = BurstPhase::Idle;
         self.try_start_next(now_ms)

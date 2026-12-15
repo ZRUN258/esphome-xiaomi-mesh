@@ -186,6 +186,7 @@ enum class AdvTxState : uint8_t {
   STOPPING,
 };
 
+#ifndef USE_XIAOMI_MESH_ADV_RUST_FFI
 struct AdvFrame {
   static constexpr size_t MAX_PDU_LEN = 29;
   uint8_t data[MAX_PDU_LEN]{};
@@ -237,6 +238,7 @@ class StaticRingQueue {
   uint8_t count_{0};
   uint32_t dropped_{0};
 };
+#endif
 
 /// Transmits pre-encrypted SIG BLE Mesh Network PDUs as raw `AD Type 0x2A`
 /// (Mesh Message) non-connectable BLE advertisements (`ADV_NONCONN_IND`) on ESP32
@@ -287,16 +289,18 @@ class XiaomiMeshAdvComponent : public Component
 
  protected:
   static constexpr uint8_t MAX_QUEUE_LEN = 16;
-  static constexpr size_t MAX_MESH_PDU_LEN = AdvFrame::MAX_PDU_LEN;  // 31-byte BLE ADV cap minus [len][0x2A]
+  static constexpr size_t MAX_MESH_PDU_LEN = 29;  // 31-byte BLE ADV cap minus [len][0x2A]
 
   bool enqueue_pdu_(const uint8_t *data, size_t len, uint16_t duration_ms = 0);
   void clear_queue_() {
 #ifdef USE_XIAOMI_MESH_ADV_RUST_FFI
     xm_adv_init(&this->rust_ctx_, this->tx_duration_ms_);
-#endif
+#else
     this->queue_.clear();
+#endif
     this->config_retry_count_ = 0;
   }
+  void reset_idle_state_();
   bool start_next_tx_();
   void stop_current_tx_();
 
@@ -306,9 +310,10 @@ class XiaomiMeshAdvComponent : public Component
   AdvTxState state_{AdvTxState::IDLE};
   uint8_t config_retry_count_{0};
   uint32_t state_deadline_ms_{0};
-  StaticRingQueue<AdvFrame, MAX_QUEUE_LEN> queue_{};
 #ifdef USE_XIAOMI_MESH_ADV_RUST_FFI
   XmAdvContext rust_ctx_{};
+#else
+  StaticRingQueue<AdvFrame, MAX_QUEUE_LEN> queue_{};
 #endif
 };
 
@@ -366,6 +371,13 @@ void XiaomiMeshAdvComponent::setup() {
   ESP_LOGE(TAG, "CONFIG_BT_BLUEDROID_ENABLED is not enabled; 0x2A Mesh ADV TX is unavailable");
 #endif
   this->disable_loop();
+}
+
+void XiaomiMeshAdvComponent::reset_idle_state_() {
+  this->state_ = AdvTxState::IDLE;
+#ifdef USE_XIAOMI_MESH_ADV_RUST_FFI
+  xm_adv_on_stopped(&this->rust_ctx_, millis(), nullptr);
+#endif
 }
 
 void XiaomiMeshAdvComponent::on_shutdown() {
@@ -502,13 +514,13 @@ void XiaomiMeshAdvComponent::gap_event_handler(esp_gap_ble_cb_event_t event, esp
         return;
       if (param != nullptr && param->adv_data_raw_cmpl.status != ESP_BT_STATUS_SUCCESS) {
         ESP_LOGW(TAG, "GAP raw adv data set failed: status=%d", static_cast<int>(param->adv_data_raw_cmpl.status));
-        this->state_ = AdvTxState::IDLE;
+        this->reset_idle_state_();
         return;
       }
       esp_err_t err = esp_ble_gap_start_advertising(const_cast<esp_ble_adv_params_t *>(&ADV_PARAMS));
       if (err != ESP_OK) {
         ESP_LOGW(TAG, "esp_ble_gap_start_advertising failed: %d", static_cast<int>(err));
-        this->state_ = AdvTxState::IDLE;
+        this->reset_idle_state_();
         return;
       }
       this->state_ = AdvTxState::STARTING;
@@ -525,7 +537,7 @@ void XiaomiMeshAdvComponent::gap_event_handler(esp_gap_ble_cb_event_t event, esp
       }
       if (param != nullptr && param->adv_start_cmpl.status != ESP_BT_STATUS_SUCCESS) {
         ESP_LOGW(TAG, "GAP adv start failed: status=%d", static_cast<int>(param->adv_start_cmpl.status));
-        this->state_ = AdvTxState::IDLE;
+        this->reset_idle_state_();
         return;
       }
       const uint32_t now = millis();
@@ -542,9 +554,8 @@ void XiaomiMeshAdvComponent::gap_event_handler(esp_gap_ble_cb_event_t event, esp
       if (param != nullptr && param->adv_stop_cmpl.status != ESP_BT_STATUS_SUCCESS) {
         ESP_LOGW(TAG, "GAP adv stop completed with status=%d", static_cast<int>(param->adv_stop_cmpl.status));
       }
-      this->state_ = AdvTxState::IDLE;
+      this->reset_idle_state_();
 #ifdef USE_XIAOMI_MESH_ADV_RUST_FFI
-      xm_adv_on_stopped(&this->rust_ctx_, millis(), nullptr);
       if (xm_adv_queue_len(&this->rust_ctx_) > 0) {
 #else
       if (!this->queue_.empty()) {
@@ -563,7 +574,7 @@ void XiaomiMeshAdvComponent::loop() {
 #if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
   if (this->state_ != AdvTxState::IDLE &&
       (esp32_ble::global_ble == nullptr || !esp32_ble::global_ble->is_active())) {
-    this->state_ = AdvTxState::IDLE;
+    this->reset_idle_state_();
     return;
   }
 #endif
@@ -583,13 +594,13 @@ void XiaomiMeshAdvComponent::loop() {
     case AdvTxState::CONFIGURING_DATA:
       if (static_cast<int32_t>(now - this->state_deadline_ms_) >= 0) {
         ESP_LOGW(TAG, "GAP TX state CONFIGURING_DATA watchdog timeout, resetting to IDLE");
-        this->state_ = AdvTxState::IDLE;
+        this->reset_idle_state_();
       }
       return;
     case AdvTxState::STOPPING:
       if (static_cast<int32_t>(now - this->state_deadline_ms_) >= 0) {
         ESP_LOGW(TAG, "GAP TX state STOPPING watchdog timeout, resetting to IDLE");
-        this->state_ = AdvTxState::IDLE;
+        this->reset_idle_state_();
       }
       return;
     case AdvTxState::IDLE:
@@ -622,8 +633,7 @@ bool XiaomiMeshAdvComponent::start_next_tx_() {
   this->state_deadline_ms_ = millis() + GAP_OP_WATCHDOG_MS;
   esp_err_t err = esp_ble_gap_config_adv_data_raw(tick_out.adv_raw, tick_out.adv_len);
   if (err != ESP_OK) {
-    this->state_ = AdvTxState::IDLE;
-    xm_adv_on_stopped(&this->rust_ctx_, millis(), nullptr);
+    this->reset_idle_state_();
     ESP_LOGW(TAG, "esp_ble_gap_config_adv_data_raw failed (%d)", static_cast<int>(err));
     return false;
   }
@@ -681,10 +691,10 @@ void XiaomiMeshAdvComponent::stop_current_tx_() {
   esp_err_t err = esp_ble_gap_stop_advertising();
   if (err != ESP_OK) {
     ESP_LOGW(TAG, "esp_ble_gap_stop_advertising failed: %d", static_cast<int>(err));
-    this->state_ = AdvTxState::IDLE;
+    this->reset_idle_state_();
   }
 #else
-  this->state_ = AdvTxState::IDLE;
+  this->reset_idle_state_();
 #endif
 }
 

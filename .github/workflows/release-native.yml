@@ -3,6 +3,7 @@ name: Release Native Rust Core
 on:
   push:
     branches:
+      - main
       - perf/all-in-rust-core
     tags:
       - "v*"

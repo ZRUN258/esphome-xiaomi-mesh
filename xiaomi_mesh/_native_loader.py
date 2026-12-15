@@ -6,6 +6,7 @@ import glob
 import importlib
 import importlib.machinery
 import importlib.util
+import os
 import platform
 import sys
 from pathlib import Path
@@ -18,16 +19,29 @@ def _detect_linux_libc() -> str:
     global _LINUX_LIBC
     if _LINUX_LIBC is not None:
         return _LINUX_LIBC
-    if glob.glob("/lib/ld-musl-*.so*"):
-        _LINUX_LIBC = "musl"
-        return _LINUX_LIBC
+    try:
+        conf_fn = getattr(os, "confstr", None)
+        if callable(conf_fn):
+            ver = conf_fn("CS_GNU_LIBC_VERSION")
+            if ver and "glibc" in ver.lower():
+                _LINUX_LIBC = "gnu"
+                return _LINUX_LIBC
+    except (OSError, ValueError):
+        pass
     try:
         libc_ver = platform.libc_ver()
-        if libc_ver and "musl" in (libc_ver[0] or "").lower():
+        libc_name = (libc_ver[0] or "").lower() if libc_ver else ""
+        if "glibc" in libc_name:
+            _LINUX_LIBC = "gnu"
+            return _LINUX_LIBC
+        if "musl" in libc_name:
             _LINUX_LIBC = "musl"
             return _LINUX_LIBC
     except Exception:
         pass
+    if glob.glob("/lib/ld-musl-*.so*"):
+        _LINUX_LIBC = "musl"
+        return _LINUX_LIBC
     _LINUX_LIBC = "gnu"
     return _LINUX_LIBC
 
@@ -76,6 +90,9 @@ def _candidate_binary_paths(tag: str) -> list[Path]:
 @functools.lru_cache(maxsize=1)
 def load_native() -> Any:
     """Load the Rust `xiaomi_mesh_native` extension module (fail-fast if unavailable)."""
+    existing = sys.modules.get("xiaomi_mesh_native")
+    if existing is not None:
+        return existing
     tag = native_platform_tag()
     for cand in _candidate_binary_paths(tag):
         if cand.is_file():
@@ -83,10 +100,17 @@ def load_native() -> Any:
             spec = importlib.util.spec_from_loader("xiaomi_mesh_native", loader)
             if spec is not None:
                 mod = importlib.util.module_from_spec(spec)
-                loader.exec_module(mod)
+                sys.modules["xiaomi_mesh_native"] = mod
+                try:
+                    loader.exec_module(mod)
+                except BaseException:
+                    sys.modules.pop("xiaomi_mesh_native", None)
+                    raise
                 return mod
     try:
-        return importlib.import_module("xiaomi_mesh_native")
+        mod = importlib.import_module("xiaomi_mesh_native")
+        sys.modules.setdefault("xiaomi_mesh_native", mod)
+        return mod
     except Exception as exc:
         searched = ", ".join(str(p) for p in _candidate_binary_paths(tag)) or "<none>"
         raise RuntimeError(

@@ -6,14 +6,13 @@ license.workspace = true
 description = "Compile-time embedded UHCB .rodata MIoT BLE Mesh catalog index"
 
 [dependencies]
-anyhow.workspace = true
 catalog-engine.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
 [build-dependencies]
-anyhow.workspace = true
-catalog-engine.workspace = true
+anyhow = "1"
+catalog-engine = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "e3aa8f34fb8eec377513c0c817cd8dd6d05ed093", default-features = false, features = ["builder", "spec-extract"] }
 flate2.workspace = true
 serde.workspace = true
 serde_json.workspace = true

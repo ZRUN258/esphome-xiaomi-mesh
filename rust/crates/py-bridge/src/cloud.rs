@@ -2,12 +2,12 @@
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict};
+use pyo3::types::PyDict;
 use std::collections::BTreeMap;
 use xiaomi_cloud_auth::{
-    api_post_rc4, cloud_decrypt_b64, cloud_encrypt_b64, cloud_rc4_crypt, cloud_sign_nonce,
-    cloud_signature, decrypt_response_json, encrypt_params_map, finish_sts, make_nonce,
-    origin_tuple, poll_lp_once, start_qr_login, validate_cloud_url, RegionEndpoints,
+    api_post_rc4, cloud_decrypt_b64, cloud_rc4_crypt, cloud_sign_nonce, cloud_signature,
+    encrypt_params_map, finish_sts, make_nonce, origin_tuple, poll_lp_once, start_qr_login,
+    strip_json_prefix, validate_cloud_url, RegionEndpoints,
 };
 
 #[pyfunction]
@@ -33,33 +33,15 @@ pub fn py_cloud_signature(
 }
 
 #[pyfunction]
-#[pyo3(name = "cloud_encrypt_b64")]
-pub fn py_cloud_encrypt_b64(signed_nonce: &str, data: &[u8]) -> PyResult<String> {
-    cloud_encrypt_b64(signed_nonce, data).map_err(|e| PyValueError::new_err(e.to_string()))
-}
-
-#[pyfunction]
-#[pyo3(name = "cloud_decrypt_b64")]
-pub fn py_cloud_decrypt_b64<'py>(
-    py: Python<'py>,
-    signed_nonce: &str,
-    data_b64: &[u8],
-) -> PyResult<Bound<'py, PyBytes>> {
-    let out = cloud_decrypt_b64(signed_nonce, data_b64)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(PyBytes::new_bound(py, &out))
-}
-
-#[pyfunction]
 #[pyo3(name = "cloud_rc4_crypt")]
 pub fn py_cloud_rc4_crypt<'py>(
     py: Python<'py>,
     signed_nonce: &str,
     data: &[u8],
-) -> PyResult<Bound<'py, PyBytes>> {
+) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
     let out = cloud_rc4_crypt(signed_nonce, data)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(PyBytes::new_bound(py, &out))
+    Ok(pyo3::types::PyBytes::new_bound(py, &out))
 }
 
 #[pyfunction]
@@ -78,9 +60,20 @@ pub fn py_cloud_encrypt_params(
 #[pyfunction]
 #[pyo3(name = "cloud_decrypt_response_json")]
 pub fn py_cloud_decrypt_response_json(signed_nonce: &str, raw_b64: &[u8]) -> PyResult<String> {
-    let v = decrypt_response_json(signed_nonce, raw_b64)
+    let trimmed = std::str::from_utf8(raw_b64)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?
+        .trim();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return Ok(trimmed.to_string());
+    }
+    if let Some(stripped) = trimmed.strip_prefix("&&&START&&&") {
+        return Ok(stripped.to_string());
+    }
+    let plain = cloud_decrypt_b64(signed_nonce, trimmed.as_bytes())
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    serde_json::to_string(&v).map_err(|e| PyValueError::new_err(e.to_string()))
+    let plain_str = std::str::from_utf8(&plain)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(strip_json_prefix(plain_str).to_string())
 }
 
 #[pyfunction]
@@ -194,7 +187,7 @@ pub fn py_cloud_api_post_rc4(
     let val = py
         .allow_threads(move || api_post_rc4(&ep, &ua, &uid, &cuid, &ssec, &st, &p, &body, timeout_secs))
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    serde_json::to_string(&val).map_err(|e| PyValueError::new_err(e.to_string()))
+    Ok(val.to_string())
 }
 
 #[pyfunction]

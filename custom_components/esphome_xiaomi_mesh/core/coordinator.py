@@ -280,6 +280,7 @@ class XiaomiMeshCoordinator:
         self.entry = entry
         self.mesh = MeshEngine()
         self.runtime = load_native().MeshRuntime(2048)
+        self._rust_gatt_proxies: set[str] = set()
         self.spec_registry = MiotSpecRegistry()
         store_key = runtime_store_key(entry.entry_id)
         self._store: Store[dict[str, Any]] = Store(
@@ -572,8 +573,23 @@ class XiaomiMeshCoordinator:
                 meta = self._mibeacon_keys.get(mac) or {}
                 model_s = str(meta.get("model") or "") if isinstance(meta, Mapping) else ""
                 rt.register_mibeacon_key(mac, bytes(bk_bytes), model=model_s)
-            for pkey in self.pool.connected_proxy_keys:
-                rt.set_proxy_gatt_state(str(pkey), True, False)
+            cur_proxies = {str(p) for p in self.pool.connected_proxy_keys}
+            if self.active_proxy_source == "ha_bluetooth" and self.active_proxy_mac:
+                cur_proxies.add(self.active_proxy_mac)
+            for pkey in self._rust_gatt_proxies - cur_proxies:
+                rt.set_proxy_gatt_state(pkey, False, False)
+            for pkey in cur_proxies:
+                rt.set_proxy_gatt_state(pkey, True, False)
+            self._rust_gatt_proxies = cur_proxies
+
+    def _mark_rust_proxy_disconnected(self, proxy_key: str) -> None:
+        if not proxy_key:
+            return
+        self._rust_gatt_proxies.discard(proxy_key)
+        rt = getattr(self, "runtime", None)
+        if rt is not None:
+            with contextlib.suppress(Exception):
+                rt.set_proxy_gatt_state(proxy_key, False, False)
 
     def is_device_exposed(self, dev: MeshDevice) -> bool:
         """Whether `dev` should currently create Home Assistant entities."""
@@ -1173,6 +1189,7 @@ class XiaomiMeshCoordinator:
         nk = str(data.get(CONF_NET_KEY) or "").strip()
         ak = str(data.get(CONF_APP_KEY) or "").strip()
         if not (nk and ak and self.mesh.keys_ready):
+            self._sync_rust_runtime()
             return
 
         base_seq = max(1, int(self.mesh.seq))
@@ -1275,6 +1292,7 @@ class XiaomiMeshCoordinator:
         self.mesh.seq = max(1, bumped)
         self._reserved_seq = 0
         await self.async_save_runtime_state(fsync=True)
+        self._sync_rust_runtime()
 
     @callback
     def _schedule_runtime_save(self, *, force: bool = False) -> None:
@@ -1818,9 +1836,11 @@ class XiaomiMeshCoordinator:
 
         if self._client is not None:
             client = self._client
+            disc_mac = self.active_proxy_mac if self.active_proxy_source == "ha_bluetooth" else ""
             self._client = None
             self.active_proxy_mac = ""
             self.active_proxy_source = ""
+            self._mark_rust_proxy_disconnected(disc_mac)
             with contextlib.suppress(BaseException):
                 await finish_cleanup(self._safe_disconnect_client(client), grace=_DISCONNECT_TIMEOUT_S)
 
@@ -2416,6 +2436,7 @@ class XiaomiMeshCoordinator:
         self._mibeacon_keys[norm] = rec
         self._auto_mibeacon_macs.add(norm)
         self._watch_raw_adv_mac(norm)
+        self._sync_rust_runtime()
         self._runtime_dirty = True
         self._schedule_runtime_save()
         self._schedule_room_assignment(delay_s=0.5)
@@ -2590,6 +2611,7 @@ class XiaomiMeshCoordinator:
                         if self.mesh.ingest_adv_beacon(beacon) is not None:
                             should_watch = True
                     if self.mesh.iv_index != prev_iv:
+                        self._sync_rust_runtime()
                         self._schedule_runtime_save(force=True)
                 if mesh_pdus:
                     changed_dids: dict[str, bool] = {}
@@ -2653,10 +2675,19 @@ class XiaomiMeshCoordinator:
         changed_dids: dict[str, bool],
     ) -> bool:
         """Apply pre-decoded Rust `MeshRuntime` mutations for known devices without Python re-decryption."""
+        sig_light_kinds = (
+            "gen_level_status",
+            "lightness_status",
+            "ctl_status",
+            "ctl_temp_status",
+            "light_hsl_status",
+        )
         resolved: list[tuple[MeshDevice, Mapping[str, Any]]] = []
         for m in rt_muts:
             kind = m.get("kind")
-            if kind not in ("prop", "sig", "event"):
+            if kind not in ("prop", "sig", "event") and not (
+                kind in sig_light_kinds and isinstance(m.get("value"), Mapping)
+            ):
                 return False
             did = str(m.get("did") or "")
             dev = self.mesh.devices_by_did.get(did)
@@ -2665,13 +2696,41 @@ class XiaomiMeshCoordinator:
             resolved.append((dev, m))
 
         for dev, m in resolved:
+            kind = str(m["kind"])
+            if kind in sig_light_kinds:
+                val_map = m["value"]
+                evt: dict[str, Any] = {
+                    "kind": kind,
+                    "src": dev.pri_address,
+                    "adv_mac": str(m.get("mac") or dev.mac or ""),
+                    "adv_rssi": int(m.get("rssi") or 0),
+                    "bearer": "ha_adv_0x2a",
+                    "proxy": str(m.get("proxy_id") or "ha_bluetooth"),
+                }
+                if "lightness" in val_map:
+                    evt["present_lightness"] = val_map["lightness"]
+                if "temp_k" in val_map:
+                    evt["present_temperature"] = val_map["temp_k"]
+                if "hue" in val_map:
+                    evt["present_hue"] = val_map["hue"]
+                if "sat" in val_map:
+                    evt["present_saturation"] = val_map["sat"]
+                if "rgb24" in val_map:
+                    evt["rgb24"] = val_map["rgb24"]
+                if "level" in val_map:
+                    evt["present_level"] = val_map["level"]
+                if "on" in val_map:
+                    evt["present_onoff"] = 1 if val_map["on"] else 0
+                ok_evt, did_evt, disc_evt = self._apply_resolved_event_did_info(evt, now)
+                if ok_evt and did_evt:
+                    changed_dids[did_evt] = changed_dids.get(did_evt, False) or disc_evt
+                continue
             dev.last_seen = now
             if dev.mac:
                 self._watch_raw_adv_mac(dev.mac)
             if dev.did in self._unreachable_dids:
                 self._unreachable_dids.discard(dev.did)
                 self._notify_hub_listeners()
-            kind = m["kind"]
             if kind in ("prop", "sig"):
                 siid = int(m["siid"])
                 piid = int(m["piid"])
@@ -2760,6 +2819,7 @@ class XiaomiMeshCoordinator:
                 removed_orphans=(),
             )
         elif meta_changed:
+            self._sync_rust_runtime()
             self._runtime_dirty = True
             self._schedule_runtime_save()
             self._recheck_node_identity_matches()
@@ -3202,6 +3262,7 @@ class XiaomiMeshCoordinator:
         kind = str(evt.get("kind") or "")
         if kind == "mesh_beacon":
             if self.mesh.iv_index != self._persisted_iv:
+                self._sync_rust_runtime()
                 self._schedule_runtime_save(force=True)
             return
         if kind == "unprov_sig":
@@ -3262,8 +3323,10 @@ class XiaomiMeshCoordinator:
         if not self._has_ha_bleak_gatt():
             self.active_proxy_mac = sess.ble_mac
             self.active_proxy_source = "esphome_pool"
+            pkey = str(sess.proxy_key)
+            self._rust_gatt_proxies.add(pkey)
             with contextlib.suppress(Exception):
-                self.runtime.set_proxy_gatt_state(sess.proxy_key, True, False)
+                self.runtime.set_proxy_gatt_state(pkey, True, False)
             self.last_gatt_error = ""
             self._schedule_runtime_save()
             self._notify_hub_listeners()
@@ -3278,6 +3341,13 @@ class XiaomiMeshCoordinator:
         if not self._running:
             return
         self._sync_repair_issues()
+        cur_proxies = {str(p) for p in self.pool.connected_proxy_keys}
+        if self.active_proxy_source == "ha_bluetooth" and self.active_proxy_mac:
+            cur_proxies.add(self.active_proxy_mac)
+        for pkey in list(self._rust_gatt_proxies - cur_proxies):
+            with contextlib.suppress(Exception):
+                self.runtime.set_proxy_gatt_state(pkey, False, False)
+        self._rust_gatt_proxies = cur_proxies
         if self.active_proxy_source == "esphome_pool" and not self._has_ha_bleak_gatt():
             self.active_proxy_mac = ""
             self.active_proxy_source = ""
@@ -3339,6 +3409,7 @@ class XiaomiMeshCoordinator:
                 def _on_disc(cl) -> None:
                     def _clear() -> None:
                         if self._client is cl:
+                            disc_mac = self.active_proxy_mac if self.active_proxy_source == "ha_bluetooth" else ""
                             self._client = None
                             if self.active_proxy_source == "ha_bluetooth":
                                 sess = self.pool.active_session
@@ -3348,6 +3419,7 @@ class XiaomiMeshCoordinator:
                                 else:
                                     self.active_proxy_mac = ""
                                     self.active_proxy_source = ""
+                            self._mark_rust_proxy_disconnected(disc_mac)
                             self._wake_gatt_loop()
                             self._notify_hub_listeners()
 
@@ -3402,6 +3474,9 @@ class XiaomiMeshCoordinator:
                 self._client = client
                 self.active_proxy_mac = mac
                 self.active_proxy_source = "ha_bluetooth"
+                self._rust_gatt_proxies.add(mac)
+                with contextlib.suppress(Exception):
+                    self.runtime.set_proxy_gatt_state(mac, True, False)
                 self._ha_gatt_connected_at = time.monotonic()
                 self._ha_gatt_rssi = int(rssi)
                 self._ha_gatt_last_tx_at = 0.0
@@ -3475,9 +3550,11 @@ class XiaomiMeshCoordinator:
                         and roam_cands[0][2] >= (self._ha_gatt_rssi + 8)
                     ):
                         old_client = self._client
+                        old_mac = self.active_proxy_mac
                         self._client = None
                         self.active_proxy_mac = ""
                         self.active_proxy_source = ""
+                        self._mark_rust_proxy_disconnected(old_mac)
                         if old_client is not None:
                             await self._safe_disconnect_client(old_client)
                         try:
@@ -3645,6 +3722,7 @@ class XiaomiMeshCoordinator:
             self._dispatch_waiters(evt)
             if kind == "mesh_beacon":
                 if self.mesh.iv_index != self._persisted_iv:
+                    self._sync_rust_runtime()
                     self._schedule_runtime_save(force=True)
                 continue
             evt.setdefault("bearer", "ha_gatt_proxy")
@@ -3702,6 +3780,7 @@ class XiaomiMeshCoordinator:
                     if self.active_proxy_source == "ha_bluetooth":
                         self.active_proxy_mac = ""
                         self.active_proxy_source = ""
+                    self._mark_rust_proxy_disconnected(mac)
                     if mac:
                         self._record_cand_failure(mac)
                     self._wake_gatt_loop()
@@ -4341,6 +4420,7 @@ class XiaomiMeshCoordinator:
             return False
         dev.pri_address = min(matched_srcs)
         self.mesh.register_device(dev)
+        self._sync_rust_runtime()
         self._runtime_dirty = True
         self._schedule_runtime_save()
         return True
@@ -4848,6 +4928,7 @@ class XiaomiMeshCoordinator:
         dev.saved = True
         self.suppressed_dids.discard(did)
         self.mesh.register_device(dev)
+        self._sync_rust_runtime()
         if model_changed:
             dev.spec = None
             self._attach_cached_spec(dev)
@@ -5016,6 +5097,7 @@ class XiaomiMeshCoordinator:
             self._watch_raw_adv_mac(mac)
 
         result = list(by_mac.values())
+        self._sync_rust_runtime()
         if update_entry:
             new_data = dict(self.entry.data)
             new_options = dict(self.entry.options)
@@ -5089,6 +5171,7 @@ class XiaomiMeshCoordinator:
         if removed_orphans:
             self._cleanup_stale_device_registry(tuple(removed_orphans))
         self._persist_rebound_device_to_entry(dev)
+        self._sync_rust_runtime()
         self._runtime_dirty = True
         self._schedule_runtime_save()
         self._recheck_node_identity_matches()
@@ -5570,6 +5653,7 @@ class XiaomiMeshCoordinator:
             existing_saved.dev_key = res.device_key.hex()
             self._persist_rebound_device_to_entry(existing_saved, dev_key_hex=existing_saved.dev_key)
         self.mesh.set_device_key(res.pri_address, res.device_key)
+        self._sync_rust_runtime()
 
         inferred_cat = category
         ele_num = res.ele_num

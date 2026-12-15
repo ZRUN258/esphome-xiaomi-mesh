@@ -29,6 +29,19 @@ try:
 except ImportError:
     from ..core._native_loader import load_native
 
+_NATIVE = load_native()
+_MATCH_PROXY_SERVICE_DATA = _NATIVE.match_proxy_service_data
+_ENCRYPT_NETWORK_PDU = _NATIVE.encrypt_network_pdu
+_DECRYPT_NETWORK_PDU = _NATIVE.decrypt_network_pdu
+_ENCRYPT_ACCESS_PAYLOAD = _NATIVE.encrypt_access_payload
+_DECRYPT_ACCESS_PAYLOAD = _NATIVE.decrypt_access_payload
+_PACK_TWO_KEY_INDEXES = _NATIVE.pack_two_key_indexes
+_ENCODE_CONFIG_COMPOSITION_DATA_GET = _NATIVE.encode_config_composition_data_get
+_ENCODE_CONFIG_APPKEY_ADD = _NATIVE.encode_config_appkey_add
+_ENCODE_CONFIG_MODEL_APP_BIND = _NATIVE.encode_config_model_app_bind
+_PARSE_COMPOSITION_DATA_PAGE0 = _NATIVE.parse_composition_data_page0
+_DECODE_ACCESS_MESSAGE = _NATIVE.decode_access_message
+
 GATT_PROV_SERVICE_UUID = "00001827-0000-1000-8000-00805f9b34fb"
 GATT_PROV_DATA_IN_UUID = "00002adb-0000-1000-8000-00805f9b34fb"
 GATT_PROV_DATA_OUT_UUID = "00002adc-0000-1000-8000-00805f9b34fb"
@@ -259,7 +272,7 @@ def match_proxy_service_data(
         return False, None
     ik = identity_key if len(identity_key) == 16 else None
     addrs = [int(a) & 0xFFFF for a in known_addresses] if known_addresses else None
-    return load_native().match_proxy_service_data(bytes(service_data), bytes(network_id), ik, addrs)
+    return _MATCH_PROXY_SERVICE_DATA(bytes(service_data), bytes(network_id), ik, addrs)
 
 
 @functools.lru_cache(maxsize=64)
@@ -353,7 +366,7 @@ def encrypt_network_pdu(
 ) -> bytes:
     """Encrypt & obfuscate a SIG Mesh Network PDU or Proxy Configuration PDU via Rust."""
     del enc_ccm, priv_ecb, priv_enc, scratch_in, scratch_out
-    return load_native().encrypt_network_pdu(
+    return _ENCRYPT_NETWORK_PDU(
         nid & 0x7F,
         enc_key,
         priv_key,
@@ -397,7 +410,7 @@ def decrypt_network_pdu(
 ) -> DecryptedNetworkPdu | None:
     """De-obfuscate & decrypt a SIG Mesh Network or Proxy Configuration PDU via Rust."""
     del enc_ccm4, enc_ccm8, priv_ecb, priv_enc, scratch_in, scratch_out
-    res = load_native().decrypt_network_pdu(
+    res = _DECRYPT_NETWORK_PDU(
         bytes(pdu),
         nid & 0x7F,
         enc_key,
@@ -433,7 +446,7 @@ def encrypt_access_payload(
 ) -> bytes:
     """Encrypt Upper Transport Access payload with `AppKey` (0x01) or `DevKey` (0x02) via Rust."""
     del ccm
-    return load_native().encrypt_access_payload(
+    return _ENCRYPT_ACCESS_PAYLOAD(
         app_key,
         iv_index & 0xFFFFFFFF,
         seq & 0xFFFFFF,
@@ -459,7 +472,7 @@ def decrypt_access_payload(
 ) -> bytes | None:
     """Decrypt Upper Transport Access payload with `AppKey` (0x01) or `DevKey` (0x02) via Rust."""
     del ccm
-    return load_native().decrypt_access_payload(
+    return _DECRYPT_ACCESS_PAYLOAD(
         app_key,
         iv_index & 0xFFFFFFFF,
         seq & 0xFFFFFF,
@@ -819,19 +832,19 @@ def encode_property_set(
 
 def pack_two_key_indexes(first: int, second: int) -> bytes:
     """Pack two 12-bit SIG Mesh key indexes into 3 octets (Section 4.3.1.1)."""
-    return load_native().pack_two_key_indexes(first & 0x0FFF, second & 0x0FFF)
+    return _PACK_TWO_KEY_INDEXES(first & 0x0FFF, second & 0x0FFF)
 
 
 def encode_config_composition_data_get(page: int = 0) -> bytes:
     """Encode `Config Composition Data Get` (`0x8008`, page 0)."""
-    return load_native().encode_config_composition_data_get(page & 0xFF)
+    return _ENCODE_CONFIG_COMPOSITION_DATA_GET(page & 0xFF)
 
 
 def encode_config_appkey_add(app_key: bytes, *, net_key_idx: int = 0, app_key_idx: int = 0) -> bytes:
     """Encode `Config AppKey Add` (`0x00`, 20 bytes total)."""
     if len(app_key) != 16:
         raise ValueError("app_key must be 16 bytes")
-    return load_native().encode_config_appkey_add(bytes(app_key), net_key_idx & 0x0FFF, app_key_idx & 0x0FFF)
+    return _ENCODE_CONFIG_APPKEY_ADD(bytes(app_key), net_key_idx & 0x0FFF, app_key_idx & 0x0FFF)
 
 
 def encode_config_model_app_bind(
@@ -842,7 +855,7 @@ def encode_config_model_app_bind(
     company_id: int | None = None,
 ) -> bytes:
     """Encode `Config Model App Bind` (`0x803D`) for a SIG (2B) or Vendor (4B) model."""
-    return load_native().encode_config_model_app_bind(
+    return _ENCODE_CONFIG_MODEL_APP_BIND(
         elem_addr & 0x7FFF,
         model_id & 0xFFFF,
         app_key_idx & 0x0FFF,
@@ -852,12 +865,12 @@ def encode_config_model_app_bind(
 
 def parse_composition_data_page0(data: bytes) -> dict | None:
     """Parse SIG Mesh Composition Data Page 0 (`CID/PID/VID/CRPL/Features/Elements`)."""
-    return load_native().parse_composition_data_page0(bytes(data))
+    return _PARSE_COMPOSITION_DATA_PAGE0(bytes(data))
 
 
 def decode_access_message(src: int, dst: int, access: bytes) -> dict | None:
     """Decode Xiaomi `0x038F` MIoT Spec, SIG Mesh models, or Foundation Config status messages."""
-    return load_native().decode_access_message(src & 0xFFFF, dst & 0xFFFF, bytes(access))
+    return _DECODE_ACCESS_MESSAGE(src & 0xFFFF, dst & 0xFFFF, bytes(access))
 
 
 def generate_local_mesh_keys() -> dict:

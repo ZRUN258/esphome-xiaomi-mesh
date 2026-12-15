@@ -30,6 +30,7 @@ enum class AdvTxState : uint8_t {
   STOPPING,
 };
 
+#ifndef USE_XIAOMI_MESH_ADV_RUST_FFI
 struct AdvFrame {
   static constexpr size_t MAX_PDU_LEN = 29;
   uint8_t data[MAX_PDU_LEN]{};
@@ -81,6 +82,7 @@ class StaticRingQueue {
   uint8_t count_{0};
   uint32_t dropped_{0};
 };
+#endif
 
 /// Transmits pre-encrypted SIG BLE Mesh Network PDUs as raw `AD Type 0x2A`
 /// (Mesh Message) non-connectable BLE advertisements (`ADV_NONCONN_IND`) on ESP32
@@ -131,16 +133,18 @@ class XiaomiMeshAdvComponent : public Component
 
  protected:
   static constexpr uint8_t MAX_QUEUE_LEN = 16;
-  static constexpr size_t MAX_MESH_PDU_LEN = AdvFrame::MAX_PDU_LEN;  // 31-byte BLE ADV cap minus [len][0x2A]
+  static constexpr size_t MAX_MESH_PDU_LEN = 29;  // 31-byte BLE ADV cap minus [len][0x2A]
 
   bool enqueue_pdu_(const uint8_t *data, size_t len, uint16_t duration_ms = 0);
   void clear_queue_() {
 #ifdef USE_XIAOMI_MESH_ADV_RUST_FFI
     xm_adv_init(&this->rust_ctx_, this->tx_duration_ms_);
-#endif
+#else
     this->queue_.clear();
+#endif
     this->config_retry_count_ = 0;
   }
+  void reset_idle_state_();
   bool start_next_tx_();
   void stop_current_tx_();
 
@@ -150,9 +154,10 @@ class XiaomiMeshAdvComponent : public Component
   AdvTxState state_{AdvTxState::IDLE};
   uint8_t config_retry_count_{0};
   uint32_t state_deadline_ms_{0};
-  StaticRingQueue<AdvFrame, MAX_QUEUE_LEN> queue_{};
 #ifdef USE_XIAOMI_MESH_ADV_RUST_FFI
   XmAdvContext rust_ctx_{};
+#else
+  StaticRingQueue<AdvFrame, MAX_QUEUE_LEN> queue_{};
 #endif
 };
 

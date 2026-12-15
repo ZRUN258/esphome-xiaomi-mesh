@@ -37,8 +37,9 @@ fn host_git_rev() -> String {
 fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
     let lock_path = manifest_dir.join("../../Cargo.lock");
+    let git_head_path = manifest_dir.join("../../../.git/HEAD");
     println!("cargo:rerun-if-changed={}", lock_path.display());
-    println!("cargo:rerun-if-changed=../../.git/HEAD");
+    println!("cargo:rerun-if-changed={}", git_head_path.display());
 
     let core_rev = fs::read_to_string(&lock_path)
         .map(|s| extract_core_rev(&s))
