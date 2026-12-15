@@ -1,0 +1,26 @@
+{
+  "loc": {
+    "custom_components_python_loc": 33904,
+    "xiaomi_mesh_python_loc": 37469,
+    "total_python_loc": 71373,
+    "rust_loc": 0
+  },
+  "mount_50_devices": {
+    "mount_time_ms": 38.14,
+    "heap_net_kb": 1031.58,
+    "heap_peak_kb": 2885.68,
+    "catalog_io_reads": 1,
+    "resolved_specs": 50
+  },
+  "storm_20k_adv": {
+    "frames": 20000,
+    "elapsed_ms": 245.15,
+    "heap_peak_kb": 4.58,
+    "emitted_mutations": 4982,
+    "backend": "python"
+  },
+  "mesh_crypto_10k": {
+    "cycles": 10000,
+    "elapsed_ms": 87.59
+  }
+}
