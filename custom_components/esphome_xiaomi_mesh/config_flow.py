@@ -425,7 +425,9 @@ async def _handle_qr_step(
                 "云端已发现 Mesh 设备，但未返回该家庭的 NetKey/AppKey（如当前账号为共享家庭成员，请改用家庭创建者账号扫码或手动导入密钥）。"
             )
             errors["base"] = "cloud_sync_failed"
-            sess, start_err = await _try_start_qr_session(hass, region, replace_flow_id=flow_id)
+            sess, start_err = await _try_start_qr_session(
+                hass, region, replace_flow_id=flow_id, known_bindkeys=known_bindkeys
+            )
             if sess is not None:
                 flow_id = sess.flow_id
             else:
@@ -446,7 +448,9 @@ async def _handle_qr_step(
         _LOGGER.warning("%s %s (%s): %s", log_prefix, state, region, err_msg)
         detail = err_msg
     errors["base"] = "qr_expired" if state == "expired" else "cloud_sync_failed"
-    sess, start_err = await _try_start_qr_session(hass, region, replace_flow_id=flow_id)
+    sess, start_err = await _try_start_qr_session(
+        hass, region, replace_flow_id=flow_id, known_bindkeys=known_bindkeys
+    )
     if sess is not None:
         flow_id = sess.flow_id
     else:

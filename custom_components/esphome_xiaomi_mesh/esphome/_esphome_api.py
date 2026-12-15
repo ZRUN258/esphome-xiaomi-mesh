@@ -1409,13 +1409,13 @@ class EspHomeProxyClient:
                     arg_pb = pb_field_str(4, pdu_hex, force=True)
                     hex_emitted = True
                 elif lname in ("duration_ms", "duration", "tx_duration_ms"):
-                    arg_pb = pb_field_varint(2, eff_dur, force=True) + pb_field_sint32(9, eff_dur, force=True)
+                    arg_pb = pb_field_varint(2, eff_dur, force=True) + pb_field_sint32(5, eff_dur, force=True)
                 elif lname in ("repeats", "repeat", "repeat_count"):
-                    arg_pb = pb_field_varint(2, eff_rep, force=True) + pb_field_sint32(9, eff_rep, force=True)
+                    arg_pb = pb_field_varint(2, eff_rep, force=True) + pb_field_sint32(5, eff_rep, force=True)
                 elif arg_type == 0:
                     arg_pb = pb_field_varint(1, 0, force=True)
                 elif arg_type == 1:
-                    arg_pb = pb_field_varint(2, 0, force=True) + pb_field_sint32(9, 0, force=True)
+                    arg_pb = pb_field_varint(2, 0, force=True) + pb_field_sint32(5, 0, force=True)
                 elif arg_type == 2:
                     arg_pb = pb_field_fixed32(3, 0, force=True)
                 else:

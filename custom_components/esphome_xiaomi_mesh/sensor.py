@@ -191,6 +191,16 @@ _DYNAMIC_MIBEACON_SENSOR_DESCRIPTIONS: tuple[tuple[SensorEntityDescription, str]
     ),
     (
         SensorEntityDescription(
+            key="has_someone_seconds",
+            translation_key="has_someone_seconds",
+            device_class=SensorDeviceClass.DURATION,
+            native_unit_of_measurement=UnitOfTime.SECONDS,
+            state_class=SensorStateClass.MEASUREMENT,
+        ),
+        "has_someone_seconds",
+    ),
+    (
+        SensorEntityDescription(
             key="lock_action",
             translation_key="lock_action",
         ),
@@ -209,6 +219,22 @@ _DYNAMIC_MIBEACON_SENSOR_DESCRIPTIONS: tuple[tuple[SensorEntityDescription, str]
             translation_key="lock_key_id",
         ),
         "lock_key_id",
+    ),
+    (
+        SensorEntityDescription(
+            key="lock_position",
+            translation_key="lock_position",
+            icon="mdi:door",
+        ),
+        "lock_position",
+    ),
+    (
+        SensorEntityDescription(
+            key="lock_error",
+            translation_key="lock_error",
+            icon="mdi:lock-alert",
+        ),
+        "lock_error",
     ),
     (
         SensorEntityDescription(

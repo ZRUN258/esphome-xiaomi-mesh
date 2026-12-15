@@ -1168,12 +1168,12 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         m_keys = list(manifest.keys())
         self.assertEqual(m_keys[:2], ["domain", "name"])
         self.assertEqual(m_keys[2:], sorted(m_keys[2:]), "manifest.json keys after domain/name must be sorted")
-        self.assertEqual(manifest["version"], "0.12.10")
+        self.assertEqual(manifest["version"], "0.12.11")
         self.assertEqual(manifest["dependencies"], [])
         self.assertIn("bluetooth", manifest["after_dependencies"])
-        self.assertIn('version = "0.12.10"', (root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('__version__ = "0.12.10"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
-        self.assertIn('version: "0.12.10"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.12.11"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('__version__ = "0.12.11"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn('version: "0.12.11"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
         deploy_mod = importlib.import_module("xiaomi_mesh.deploy_gen")
         adv_dir = root / "esphome" / "components" / "xiaomi_mesh_adv"
         for fname, embedded in deploy_mod._EMBEDDED_COMPONENT_FILES.items():
@@ -4287,6 +4287,87 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
             prev_raw = cfg.read_bytes()
             app._maybe_persist_mesh_state()
             self.assertEqual(cfg.read_bytes(), prev_raw)  # zero disk writes inside reserved block
+
+    async def test_pr7_miot_lock_and_es5b_dynamic_sensor_entities(self) -> None:
+        saved, _ = _install_ha_stubs()
+        try:
+            import struct
+            from cryptography.hazmat.primitives.ciphers.aead import AESCCM
+
+            cc = importlib.import_module("custom_components.esphome_xiaomi_mesh")
+            const = importlib.import_module("custom_components.esphome_xiaomi_mesh.const")
+            sn_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.sensor")
+            ha_ce = sys.modules["homeassistant.config_entries"]
+
+            lock_mac = "AA:BB:CC:22:33:44"
+            es5b_mac = "AA:BB:CC:22:33:55"
+            bkey_hex = "00112233445566778899aabbccddeeff"
+            hass = _FakeHass(asyncio.get_running_loop())
+            entry = ha_ce.ConfigEntry(
+                "entry_pr7",
+                {
+                    const.CONF_NET_KEY: "00" * 16,
+                    const.CONF_APP_KEY: "11" * 16,
+                    const.CONF_MIBEACON_DEVICES: [
+                        {
+                            "mac": lock_mac,
+                            "did": "ble_lock_s20pro",
+                            "name": "Front Lock",
+                            "model": "xiaomi.lock.s20pro",
+                            "beaconkey": bkey_hex,
+                        },
+                        {
+                            "mac": es5b_mac,
+                            "did": "ble_es5b",
+                            "name": "Study Presence",
+                            "model": "linp.sensor_occupy.es5b",
+                            "beaconkey": "",
+                        },
+                    ],
+                },
+            )
+            hass.register_entry(entry)
+            self.assertTrue(await cc.async_setup_entry(hass, entry))
+            coord = entry.runtime_data
+            try:
+                # 1. Dynamic sensor descriptions registered in sensor.py for PR #7 keys
+                dyn_keys = {desc.key for desc, _ in sn_mod._DYNAMIC_MIBEACON_SENSOR_DESCRIPTIONS}
+                self.assertTrue({"has_someone_seconds", "lock_position", "lock_error"}.issubset(dyn_keys))
+
+                # 2. Coordinator passes device model into decode_mibeacon_eid for Xiaomi V2 lock
+                mac_le = bytes(int(x, 16) for x in lock_mac.split(":"))[::-1]
+                plain = struct.pack("<HB", 0x4A14, 9) + struct.pack("<BHIBB", 5, 9, 1_750_000_000, 1, 7)
+                nonce = mac_le + struct.pack("<HB", 0x1111, 1) + b"\x00\x00\x00"
+                ct_mic = AESCCM(bytes.fromhex(bkey_hex), tag_length=4).encrypt(nonce, plain, b"\x11")
+                raw_svc = struct.pack("<HHB", 0x5058, 0x1111, 1) + mac_le + ct_mic[:-4] + b"\x00\x00\x00" + ct_mic[-4:]
+                coord._handle_mibeacon(lock_mac, -50, raw_svc, time.monotonic())
+                st_lock = coord.mibeacon_states[lock_mac]
+                self.assertEqual(st_lock["lock_action"], "away_mode_on")
+                self.assertEqual(st_lock["lock_position"], "indoor")
+                self.assertEqual(st_lock["armed"], "ON")
+
+                # 3. ES5B has_someone_seconds instantiates dynamic HA Sensor entity cleanly
+                plain_es5b = struct.pack("<HBB", 0x4851, 1, 4)
+                raw_es5b = (
+                    struct.pack("<HHB", 0x5050, 0x2222, 2)
+                    + bytes(int(x, 16) for x in es5b_mac.split(":"))[::-1]
+                    + plain_es5b
+                )
+                coord._handle_mibeacon(es5b_mac, -55, raw_es5b, time.monotonic())
+                self.assertEqual(coord.mibeacon_states[es5b_mac]["has_someone_seconds"], 240)
+                added: list[Any] = []
+                await sn_mod.async_setup_entry(hass, entry, lambda ents: added.extend(ents))
+                keys_by_uid = {
+                    e.entity_description.key: e
+                    for e in added
+                    if getattr(e, "entity_description", None) is not None
+                }
+                self.assertIn("has_someone_seconds", keys_by_uid)
+                self.assertEqual(keys_by_uid["has_someone_seconds"].native_value, 240)
+            finally:
+                await cc.async_unload_entry(hass, entry)
+        finally:
+            _restore_modules(saved)
 
 
 if __name__ == "__main__":

@@ -1589,7 +1589,7 @@ class _ProxyClientSession:
                 for af, aw, aval in pb_iter_views(val):  # type: ignore[arg-type]
                     if af == 4 and aw == 2:
                         arg_str = bytes(aval).decode("utf-8", errors="ignore").strip()  # type: ignore[arg-type]
-                    elif af == 9 and aw == 0:
+                    elif af in (5, 9) and aw == 0:
                         arg_int = pb_zigzag_decode(int(aval))  # type: ignore[arg-type]
                     elif af == 2 and aw == 0 and arg_int is None:
                         arg_int = int(aval)  # type: ignore[arg-type]

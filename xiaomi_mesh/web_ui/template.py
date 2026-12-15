@@ -3295,7 +3295,11 @@ $('btnCloseCloudQr').addEventListener('click', () => cloudQrDialog.close());
 cloudQrDialog.addEventListener('close', () => {
   qrStartSeq++;
   stopQrPoll();
+  const oldFid = qrFlowId;
   qrFlowId = '';
+  if(oldFid){
+    api('api/cloud/qr/cancel', { method: 'POST', body: JSON.stringify({ flow_id: oldFid }) }).catch(() => {});
+  }
 });
 
 // Device form: add / edit / fill next free address

@@ -22,6 +22,7 @@ import contextlib
 import hashlib
 import http.client
 import http.cookiejar
+import ipaddress
 import json
 import os
 import re
@@ -58,8 +59,33 @@ _RC4_DROP = 1024
 _MAX_QR_BYTES = 256 * 1024
 _MAX_RESP_BYTES = 2 * 1024 * 1024
 _MAX_DEVICES_DETAIL = 200
-_DONE_RESULT_TTL_S = 60.0
+_DONE_RESULT_TTL_S = 180.0
 _MAX_STS_HOPS = 4
+_MAX_CLOUD_URL_LEN = 2048
+_ALLOWED_CLOUD_HOSTS = frozenset(
+    {
+        "account.xiaomi.com",
+        "lp.account.xiaomi.com",
+        "id.mi.com",
+        "sts.api.io.mi.com",
+        "api.io.mi.com",
+        "de.api.io.mi.com",
+        "us.api.io.mi.com",
+        "ru.api.io.mi.com",
+        "sg.api.io.mi.com",
+        "in.api.io.mi.com",
+        "i2.api.io.mi.com",
+        "tw.api.io.mi.com",
+    }
+)
+_ALLOWED_CLOUD_SUFFIXES: tuple[str, ...] = (
+    "account.xiaomi.com",
+    "id.mi.com",
+    "api.io.mi.com",
+    "fds.api.xiaomi.com",
+)
+_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_INVALID_TOKEN_VALUES = frozenset({"", "expired", "deleted", "null", "none"})
 _SET_COOKIE_TOKEN_RE = re.compile(r"(?:^|[,;\s])(serviceToken|yetAnotherServiceToken)=([^;,\s]+)")
 
 _HEX8_RE = re.compile(r"^[0-9a-fA-F]{8}$")
@@ -306,10 +332,92 @@ def _strip_start_prefix(text: str) -> dict[str, Any]:
     return data
 
 
+def _default_api_base(region: str) -> str:
+    return "https://api.io.mi.com/app" if region == "cn" else f"https://{region}.api.io.mi.com/app"
+
+
+def _origin_tuple(raw_url: str) -> tuple[str, str, int] | None:
+    parsed = urllib.parse.urlsplit(raw_url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").strip().lower()
+    if scheme not in ("http", "https") or not host:
+        return None
+    port = parsed.port or (443 if scheme == "https" else 80)
+    return scheme, host, port
+
+
+def _custom_allowed_origins(endpoints: CloudRegionEndpoints) -> frozenset[tuple[str, str, int]]:
+    origins: set[tuple[str, str, int]] = set()
+    if endpoints.account_base != _ACCOUNT_BASE:
+        if orig := _origin_tuple(endpoints.account_base):
+            origins.add(orig)
+    if endpoints.api_base != _default_api_base(endpoints.region):
+        if orig := _origin_tuple(endpoints.api_base):
+            origins.add(orig)
+    return frozenset(origins)
+
+
+def _is_allowed_cloud_host(host: str) -> bool:
+    """Validate DNS label syntax and match trusted Xiaomi auth/cloud host suffixes."""
+    if not host or len(host) > 253 or host.startswith(".") or host.endswith("."):
+        return False
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return False
+    except ValueError:
+        pass
+    labels = host.split(".")
+    if any(not _DNS_LABEL_RE.fullmatch(lbl) for lbl in labels):
+        return False
+    return host in _ALLOWED_CLOUD_HOSTS or any(
+        host == sfx or host.endswith(f".{sfx}") for sfx in _ALLOWED_CLOUD_SUFFIXES
+    )
+
+
+def validate_cloud_url(
+    raw_url: str,
+    *,
+    allowed_origins: frozenset[tuple[str, str, int]] = frozenset(),
+) -> str:
+    """Enforce HTTPS and strict Xiaomi Cloud host allowlist (plus optional test-overridden origins)."""
+    if not isinstance(raw_url, str) or not raw_url.strip() or len(raw_url) > _MAX_CLOUD_URL_LEN:
+        raise MiCloudError("小米云端地址格式无效或过长")
+    parsed = urllib.parse.urlsplit(raw_url)
+    if parsed.username or parsed.password:
+        raise MiCloudError("已拦截包含认证凭据的小米云端地址")
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").strip().lower()
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise MiCloudError("小米云端地址端口无效") from exc
+    if allowed_origins and scheme in ("http", "https") and host:
+        eff_port = port or (443 if scheme == "https" else 80)
+        if (scheme, host, eff_port) in allowed_origins:
+            return raw_url
+    if scheme != "https" or port not in (None, 443) or not _is_allowed_cloud_host(host):
+        raise MiCloudError(f"已拦截不受信任的小米云端地址: {host or '<empty>'}")
+    return raw_url
+
+
 def _is_timeout_exc(exc: BaseException) -> bool:
     if isinstance(exc, TimeoutError):
         return True
-    return isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError)
+    if isinstance(exc, ssl.SSLError) and "timed out" in str(exc).lower():
+        return True
+    return isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, BaseException) and _is_timeout_exc(exc.reason)
+
+
+def _is_transient_lp_exc(exc: BaseException) -> bool:
+    if _is_timeout_exc(exc):
+        return True
+    if isinstance(exc, (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError, http.client.IncompleteRead)):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, BaseException) and _is_transient_lp_exc(reason):
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -469,47 +577,181 @@ class MiCloudQrSession:
     expire_timer: threading.Timer | None = field(default=None, repr=False)
 
 
-def _extract_set_cookie_token(headers: Any) -> str:
-    """Extract `serviceToken` or `yetAnotherServiceToken` directly from `Set-Cookie` headers."""
+def _is_valid_token_value(val: str) -> bool:
+    v = val.strip().strip('"')
+    return len(v) >= 4 and v.lower() not in _INVALID_TOKEN_VALUES
+
+
+def _extract_set_cookie_tokens(headers: Any) -> list[tuple[str, str]]:
+    """Extract `(cookie_name, value)` pairs for `serviceToken` / `yetAnotherServiceToken`."""
     if headers is None:
-        return ""
+        return []
     raw_cookies = headers.get_all("Set-Cookie") if hasattr(headers, "get_all") else []
+    found: list[tuple[str, str]] = []
     for hdr in raw_cookies or ():
-        m = _SET_COOKIE_TOKEN_RE.search(str(hdr))
-        if m:
+        for m in _SET_COOKIE_TOKEN_RE.finditer(str(hdr)):
+            name = m.group(1)
             val = m.group(2).strip().strip('"')
-            if val:
-                return val
-    return ""
+            if _is_valid_token_value(val):
+                found.append((name, val))
+    return found
 
 
 class _TokenCaptureRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Capture `Set-Cookie` service tokens on every 3xx redirect hop."""
+    """Validate 3xx targets and capture `Set-Cookie` service tokens on every hop."""
 
-    def __init__(self, captured: list[str]) -> None:
+    def __init__(
+        self,
+        captured: list[tuple[str, str, str]],
+        *,
+        allowed_origins: frozenset[tuple[str, str, int]] = frozenset(),
+    ) -> None:
         super().__init__()
         self._captured = captured
+        self._allowed_origins = allowed_origins
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
-        tok = _extract_set_cookie_token(headers)
-        if tok:
-            self._captured.append(tok)
+        source_url = str(getattr(req, "full_url", "") or "")
+        for name, val in _extract_set_cookie_tokens(headers):
+            self._captured.append((source_url, name, val))
+        resolved = urllib.parse.urljoin(source_url, str(newurl or ""))
+        validate_cloud_url(resolved, allowed_origins=self._allowed_origins)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _extract_ctl_key(ctl: dict[str, Any], obj_key: str, flat_keys: tuple[str, ...], list_key: str) -> str:
-    obj = ctl.get(obj_key)
-    raw = obj.get("key") if isinstance(obj, dict) else next((ctl.get(k) for k in flat_keys if ctl.get(k)), "")
-    if not raw and isinstance(ctl.get(list_key), list) and ctl[list_key]:
-        first = ctl[list_key][0]
-        raw = first.get("key") if isinstance(first, dict) else first
-    return _parse_hex_key(raw, _HEX32_RE)
+def _host_matches(host: str, preferred_hosts: tuple[str, ...]) -> bool:
+    h = host.strip().lstrip(".").lower()
+    if not h:
+        return False
+    return any(h == p or h.endswith(f".{p}") for p in preferred_hosts if p)
+
+
+def _pick_best_service_token(
+    cj: http.cookiejar.CookieJar,
+    captured: list[tuple[str, str, str]],
+    preferred_hosts: tuple[str, ...],
+) -> str:
+    """Select the highest-priority valid token, preferring `.api.io.mi.com` `serviceToken`."""
+    best: tuple[int, int, str] | None = None
+    seq = 0
+
+    def _consider(host: str, name: str, val: str) -> None:
+        nonlocal best, seq
+        if not _is_valid_token_value(val):
+            return
+        seq += 1
+        pref_dom = _host_matches(host, preferred_hosts)
+        is_st = name == "serviceToken"
+        if pref_dom and is_st:
+            tier = 4
+        elif pref_dom:
+            tier = 3
+        elif is_st:
+            tier = 2
+        else:
+            tier = 1
+        cand = (tier, seq, val)
+        if best is None or (cand[0], cand[1]) > (best[0], best[1]):
+            best = cand
+
+    cj_lock = getattr(cj, "_cookies_lock", None)
+    with (cj_lock if cj_lock is not None else contextlib.nullcontext()):
+        snap_cookies = list(cj)
+    for cookie in snap_cookies:
+        if cookie.name in ("serviceToken", "yetAnotherServiceToken") and cookie.value:
+            _consider(str(cookie.domain or ""), str(cookie.name), str(cookie.value))
+    for src_url, name, val in captured:
+        host = (urllib.parse.urlsplit(src_url).hostname or "") if src_url else ""
+        _consider(host, name, val)
+    return best[2] if best is not None else ""
+
+
+def _extract_mesh_key_hex(raw: Any, _depth: int = 0) -> str:
+    """Extract a validated 32-hex BLE Mesh key from a string, bytes, or nested dict."""
+    if isinstance(raw, str):
+        return _parse_hex_key(raw, _HEX32_RE)
+    if isinstance(raw, (bytes, bytearray)):
+        b = bytes(raw)
+        return b.hex() if len(b) == 16 else ""
+    if isinstance(raw, Mapping) and _depth < 2:
+        for k in (
+            "key",
+            "net_key",
+            "primary_netkey",
+            "netkey",
+            "app_key",
+            "ctl_appkey",
+            "appkey",
+            "dev_key",
+            "device_key",
+            "value",
+        ):
+            if k in raw:
+                got = _extract_mesh_key_hex(raw.get(k), _depth + 1)
+                if got:
+                    return got
+    return ""
+
+
+def _unwrap_qdev(raw: Any, did: str) -> dict[str, Any]:
+    """Unwrap `/v2/blemesh/query_dev` payloads returned as `dev_info` or list wrappers."""
+    if not isinstance(raw, dict):
+        return {}
+    dev_info = raw.get("dev_info")
+    if isinstance(dev_info, dict):
+        return dev_info
+    for lk in ("list", "devices"):
+        items = raw.get(lk)
+        if isinstance(items, list):
+            dicts = [item for item in items if isinstance(item, dict)]
+            for item in dicts:
+                if str(item.get("did") or item.get("dev_id") or "").strip() == did:
+                    return item
+            return dicts[0] if dicts else {}
+    return raw
+
+
+def _extract_ctl_key(
+    ctl: dict[str, Any],
+    obj_key: str,
+    flat_keys: tuple[str, ...],
+    list_keys: str | tuple[str, ...],
+) -> str:
+    if khex := _extract_mesh_key_hex(ctl.get(obj_key)):
+        return khex
+    for k in flat_keys:
+        if khex := _extract_mesh_key_hex(ctl.get(k)):
+            return khex
+    keys_seq = (list_keys,) if isinstance(list_keys, str) else list_keys
+    for lk in keys_seq:
+        items = ctl.get(lk)
+        if isinstance(items, list):
+            for item in items:
+                if khex := _extract_mesh_key_hex(item):
+                    return khex
+        elif isinstance(items, Mapping):
+            if khex := _extract_mesh_key_hex(items):
+                return khex
+    return ""
 
 
 def _norm_key_id(raw: Any) -> str:
     if raw is None or isinstance(raw, bool):
         return ""
     return str(raw).strip().lower()
+
+
+def _parse_key_id_int(norm: str) -> int | None:
+    if not norm:
+        return None
+    try:
+        if norm.startswith("0x"):
+            return int(norm, 16)
+        if norm.isdigit():
+            return int(norm, 10)
+        return int(norm, 16)
+    except ValueError:
+        return None
 
 
 def _same_key_id(a: Any, b: Any) -> bool:
@@ -519,20 +761,17 @@ def _same_key_id(a: Any, b: Any) -> bool:
         return False
     if na == nb:
         return True
-    try:
-        return int(na, 16) == int(nb, 16)
-    except ValueError:
-        return False
+    ia = _parse_key_id_int(na)
+    ib = _parse_key_id_int(nb)
+    return ia is not None and ib is not None and ia == ib
 
 
 def _canon_key_id(raw: Any) -> str:
     n = _norm_key_id(raw)
     if not n:
         return ""
-    try:
-        return f"0x{int(n, 16):x}"
-    except ValueError:
-        return n
+    val = _parse_key_id_int(n)
+    return f"0x{val:x}" if val is not None else n
 
 
 def _collect_key_map(
@@ -540,18 +779,26 @@ def _collect_key_map(
     *,
     primary_obj: Any = None,
     id_field: str = "id",
+    id_fields: tuple[str, ...] = ("id", "netkey_id", "net_id", "appkey_id", "app_id", "index"),
     bind_field: str = "",
 ) -> dict[str, tuple[str, str]]:
     """Index validated 32-hex Mesh keys as `{id_str: (key_hex, bind_id_str)}`."""
     out: dict[str, tuple[str, str]] = {}
+    search_ids = (id_field, *(f for f in id_fields if f != id_field))
 
     def _add(obj: Any, *, fallback_id: str = "") -> None:
-        if not isinstance(obj, dict):
+        if not isinstance(obj, Mapping):
             return
-        khex = _parse_hex_key(obj.get("key"), _HEX32_RE)
+        khex = _extract_mesh_key_hex(obj)
         if not khex:
             return
-        kid = _norm_key_id(obj.get(id_field)) or fallback_id
+        kid = ""
+        for fname in search_ids:
+            kid = _norm_key_id(obj.get(fname))
+            if kid:
+                break
+        if not kid:
+            kid = fallback_id
         bind_val = _norm_key_id(obj.get(bind_field)) if bind_field else ""
         if kid and kid not in out:
             out[kid] = (khex, bind_val)
@@ -559,10 +806,10 @@ def _collect_key_map(
     _add(primary_obj, fallback_id="primary")
     if isinstance(items, list):
         for idx, item in enumerate(items):
-            if isinstance(item, dict):
+            if isinstance(item, Mapping):
                 _add(item, fallback_id=f"#{idx}")
             else:
-                khex = _parse_hex_key(item, _HEX32_RE)
+                khex = _extract_mesh_key_hex(item)
                 if khex:
                     out.setdefault(f"#{idx}", (khex, ""))
     return out
@@ -824,21 +1071,23 @@ class MiCloudQrManager:
                 code=body.get("code"),
             )
 
+        allowed_origins = _custom_allowed_origins(endpoints)
+        raw_lp = validate_cloud_url(str(body["lp"]), allowed_origins=allowed_origins)
+        raw_login = validate_cloud_url(str(body["loginUrl"]), allowed_origins=allowed_origins)
+
         qr_url = str(body.get("qr") or "")
         qr_data_uri = ""
-        if qr_url.startswith("http"):
+        if qr_url:
             try:
+                qr_url = validate_cloud_url(qr_url, allowed_origins=allowed_origins)
                 img_bytes = self._http_get_bytes(qr_url, ua, timeout=8.0, max_bytes=_MAX_QR_BYTES, cookie_jar=cj)
                 if img_bytes:
                     qr_data_uri = "data:image/png;base64," + base64.b64encode(img_bytes).decode("ascii")
             except Exception:
+                qr_url = ""
                 qr_data_uri = ""
 
         clean_home_id = str(home_id).strip() or None if home_id is not None else None
-        raw_lp = str(body["lp"])
-        raw_login = str(body["loginUrl"])
-        if urllib.parse.urlsplit(raw_lp).scheme.lower() not in ("http", "https"):
-            raise MiCloudError("小米扫码轮询地址协议无效")
         clean_bindkeys: dict[str, str] = {}
         if isinstance(known_bindkeys, Mapping):
             for k, v in known_bindkeys.items():
@@ -884,54 +1133,43 @@ class MiCloudQrManager:
         timeout: float = 12.0,
         *,
         cookie_jar: http.cookiejar.CookieJar | None = None,
+        allowed_origins: frozenset[tuple[str, str, int]] = frozenset(),
+        preferred_hosts: tuple[str, ...] = ("api.io.mi.com",),
     ) -> str:
         cj = cookie_jar if cookie_jar is not None else http.cookiejar.CookieJar()
-        captured: list[str] = []
+        captured: list[tuple[str, str, str]] = []
         opener = urllib.request.build_opener(
             urllib.request.HTTPCookieProcessor(cj),
-            _TokenCaptureRedirectHandler(captured),
+            _TokenCaptureRedirectHandler(captured, allowed_origins=allowed_origins),
         )
         visited: set[str] = set()
-        current_url = location
+        current_url = validate_cloud_url(location, allowed_origins=allowed_origins)
         for _ in range(_MAX_STS_HOPS + 1):
             if not current_url or current_url in visited:
                 break
-            if urllib.parse.urlsplit(current_url).scheme.lower() not in ("http", "https"):
-                break
+            validate_cloud_url(current_url, allowed_origins=allowed_origins)
             visited.add(current_url)
-            req = urllib.request.Request(
-                current_url,
-                headers={
-                    "User-Agent": ua,
-                    "Content-Type": "application/x-www-form-urlencoded",
-                },
-            )
+            req = urllib.request.Request(current_url, headers={"User-Agent": ua})
             final_url = current_url
             http_status = 0
             try:
                 with opener.open(req, timeout=timeout) as resp:
                     http_status = int(resp.status)
                     final_url = str(resp.geturl() or current_url)
-                    tok = _extract_set_cookie_token(resp.headers)
-                    if tok:
-                        captured.append(tok)
+                    for name, val in _extract_set_cookie_tokens(resp.headers):
+                        captured.append((final_url, name, val))
                     resp.read(4096)
             except urllib.error.HTTPError as exc:
                 with contextlib.closing(exc):
-                    tok = _extract_set_cookie_token(exc.headers)
-                    if tok:
-                        captured.append(tok)
+                    err_url = str(exc.geturl() or current_url)
+                    for name, val in _extract_set_cookie_tokens(exc.headers):
+                        captured.append((err_url, name, val))
                     _ = exc.read(1024)
                 break
 
-            cj_lock = getattr(cj, "_cookies_lock", None)
-            with (cj_lock if cj_lock is not None else contextlib.nullcontext()):
-                snap_cookies = list(cj)
-            for cookie in snap_cookies:
-                if cookie.name in ("serviceToken", "yetAnotherServiceToken") and cookie.value:
-                    return str(cookie.value)
-            if captured:
-                return captured[-1]
+            tok = _pick_best_service_token(cj, captured, preferred_hosts)
+            if tok:
+                return tok
 
             if http_status != 200:
                 break
@@ -941,21 +1179,17 @@ class MiCloudQrManager:
                 skip_vals = qs.get("skipUrl") or qs.get("skip_url")
                 if skip_vals and str(skip_vals[0]).strip():
                     resolved = urllib.parse.urljoin(cand_url, str(skip_vals[0]).strip())
-                    if urllib.parse.urlsplit(resolved).scheme.lower() in ("http", "https") and resolved not in visited:
+                    if resolved not in visited:
+                        validate_cloud_url(resolved, allowed_origins=allowed_origins)
                         next_skip = resolved
                         break
             if not next_skip:
                 break
             current_url = next_skip
 
-        cj_lock = getattr(cj, "_cookies_lock", None)
-        with (cj_lock if cj_lock is not None else contextlib.nullcontext()):
-            snap_cookies_end = list(cj)
-        for cookie in snap_cookies_end:
-            if cookie.name in ("serviceToken", "yetAnotherServiceToken") and cookie.value:
-                return str(cookie.value)
-        if captured:
-            return captured[-1]
+        tok = _pick_best_service_token(cj, captured, preferred_hosts)
+        if tok:
+            return tok
         raise MiCloudError("STS 登录回调未返回 serviceToken（请重新扫码确认）")
 
     def _api_post_with_conn(
@@ -970,6 +1204,7 @@ class MiCloudQrManager:
         payload: dict[str, Any],
         timeout: float = 12.0,
         conn_holder: _KeepAliveHostPool | None = None,
+        c_user_id: str = "",
     ) -> Any:
         nonce = make_nonce()
         wire_params, sn = encrypt_params(
@@ -980,9 +1215,13 @@ class MiCloudQrManager:
             {"data": json.dumps(payload, separators=(",", ":"), ensure_ascii=False)},
         )
         form_bytes = urllib.parse.urlencode(wire_params).encode("utf-8")
-        cookie_hdr = "; ".join(
+        cookie_parts: list[str] = []
+        if user_id:
+            cookie_parts.append(f"userId={user_id}")
+        if c_user_id:
+            cookie_parts.append(f"cUserId={c_user_id}")
+        cookie_parts.extend(
             [
-                f"userId={user_id}",
                 f"yetAnotherServiceToken={service_token}",
                 f"serviceToken={service_token}",
                 "locale=zh_CN",
@@ -992,6 +1231,7 @@ class MiCloudQrManager:
                 "channel=MI_APP_STORE",
             ]
         )
+        cookie_hdr = "; ".join(cookie_parts)
         headers = {
             "User-Agent": user_agent,
             "Accept-Encoding": "identity",
@@ -1027,6 +1267,7 @@ class MiCloudQrManager:
         service_token: str,
         home_id: str | None = None,
         known_bindkeys: Mapping[str, str] | None = None,
+        c_user_id: str = "",
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         norm_known_bk: dict[str, str] = {}
         if isinstance(known_bindkeys, Mapping):
@@ -1049,6 +1290,7 @@ class MiCloudQrManager:
                 path=path,
                 payload=payload,
                 conn_holder=conn_pool,
+                c_user_id=c_user_id,
             )
 
         try:
@@ -1092,21 +1334,31 @@ class MiCloudQrManager:
                     ctl = None
                     ctl_err = str(exc)[:120]
                 if isinstance(ctl, dict):
-                    net_key = _extract_ctl_key(ctl, "primary_netkey", ("net_key", "netkey"), "net_keys")
-                    app_key = _extract_ctl_key(ctl, "ctl_appkey", ("app_key", "appkey"), "app_keys")
+                    net_key = _extract_ctl_key(
+                        ctl,
+                        "primary_netkey",
+                        ("net_key", "netkey"),
+                        ("net_keys", "netkey_list", "list", "keys", "ctl_netkey"),
+                    )
+                    app_key = _extract_ctl_key(
+                        ctl,
+                        "ctl_appkey",
+                        ("app_key", "appkey"),
+                        ("app_keys", "appkey_list", "list", "keys", "ctl_appkey"),
+                    )
                     iv_index = _parse_iv_index(ctl.get("iv_index"))
                     pn_obj = ctl.get("primary_netkey")
                     ca_obj = ctl.get("ctl_appkey")
                     if isinstance(pn_obj, dict):
-                        primary_net_id = _norm_key_id(pn_obj.get("id"))
+                        primary_net_id = _norm_key_id(pn_obj.get("id") or pn_obj.get("netkey_id") or pn_obj.get("net_id"))
                     if isinstance(ca_obj, dict):
-                        primary_app_id = _norm_key_id(ca_obj.get("id"))
+                        primary_app_id = _norm_key_id(ca_obj.get("id") or ca_obj.get("appkey_id") or ca_obj.get("app_id"))
                     netkey_map = _collect_key_map(
-                        ctl.get("net_keys") or ctl.get("netkey_list"),
+                        ctl.get("net_keys") or ctl.get("netkey_list") or ctl.get("ctl_netkey"),
                         primary_obj=pn_obj,
                     )
                     appkey_map = _collect_key_map(
-                        ctl.get("app_keys") or ctl.get("appkey_list"),
+                        ctl.get("app_keys") or ctl.get("appkey_list") or ctl.get("ctl_appkey"),
                         primary_obj=ca_obj,
                         bind_field="bind_id",
                     )
@@ -1347,12 +1599,11 @@ class MiCloudQrManager:
 
                 qdev_results: dict[int, dict[str, Any]] = {}
                 needed_pdids: set[int] = set()
-                for idx, r, _did in mesh_work:
+                for idx, r, did in mesh_work:
                     qdev: dict[str, Any] = {}
                     with contextlib.suppress(Exception):
                         qd = qdev_futs[idx].result()
-                        if isinstance(qd, dict):
-                            qdev = qd
+                        qdev = _unwrap_qdev(qd, did)
                     qdev_results[idx] = qdev
                     pdid = _extract_row_pdid(r)
                     if pdid <= 0 and isinstance(qdev.get("pdid"), int):
@@ -1420,19 +1671,26 @@ class MiCloudQrManager:
                         with contextlib.suppress(Exception):
                             n_res = _call("/v2/blemesh/ctl_netkey_get", {"offset": 0, "limit": 20})
                             if isinstance(n_res, dict):
-                                netkey_map.update(
-                                    _collect_key_map(n_res.get("netkey_list") or n_res.get("net_keys"))
+                                net_items = (
+                                    n_res.get("netkey_list")
+                                    or n_res.get("net_keys")
+                                    or n_res.get("list")
+                                    or n_res.get("keys")
+                                    or n_res.get("ctl_netkey")
                                 )
+                                netkey_map.update(_collect_key_map(net_items))
                     if need_app_rpc:
                         with contextlib.suppress(Exception):
                             a_res = _call("/v2/blemesh/ctl_appkey_get", {"offset": 0, "limit": 20})
                             if isinstance(a_res, dict):
-                                appkey_map.update(
-                                    _collect_key_map(
-                                        a_res.get("appkey_list") or a_res.get("app_keys"),
-                                        bind_field="bind_id",
-                                    )
+                                app_items = (
+                                    a_res.get("appkey_list")
+                                    or a_res.get("app_keys")
+                                    or a_res.get("list")
+                                    or a_res.get("keys")
+                                    or a_res.get("ctl_appkey")
                                 )
+                                appkey_map.update(_collect_key_map(app_items, bind_field="bind_id"))
 
                     cand_nk = ""
                     cand_ak = ""
@@ -1603,7 +1861,7 @@ class MiCloudQrManager:
                             if pri > 0:
                                 break
 
-                        dkey = _parse_hex_key(qdev.get("dev_key") or qdev.get("device_key"), _HEX32_RE)
+                        dkey = _extract_mesh_key_hex(qdev.get("dev_key") or qdev.get("device_key"))
                         raw_pid = _norm_pid(r.get("pid"))
                         has_ak_list = bool(isinstance(qdev.get("appkey_id_list"), list) and qdev.get("appkey_id_list"))
                         confirmed_mesh = (
@@ -1870,14 +2128,33 @@ class MiCloudQrManager:
 
         location = str(body.get("location") or "").strip()
         ssecurity = str(body.get("ssecurity") or "").strip()
-        user_id = str(body.get("userId") or body.get("cUserId") or "").strip()
+        user_id = str(body.get("userId") or "").strip()
+        c_user_id = str(body.get("cUserId") or "").strip()
         if not location or not ssecurity:
             return None
 
         sess.status = "confirmed"
         service_token = ""
         try:
-            service_token = self._finish_sts(location, sess.user_agent, timeout=12.0, cookie_jar=sess.cookie_jar)
+            allowed_origins = _custom_allowed_origins(sess.endpoints)
+            api_host = (urllib.parse.urlsplit(sess.endpoints.api_base).hostname or "").strip().lower()
+            pref_hosts = (api_host, "api.io.mi.com") if api_host and api_host != "api.io.mi.com" else ("api.io.mi.com",)
+            service_token = self._finish_sts(
+                location,
+                sess.user_agent,
+                timeout=12.0,
+                cookie_jar=sess.cookie_jar,
+                allowed_origins=allowed_origins,
+                preferred_hosts=pref_hosts,
+            )
+            if not user_id or not c_user_id:
+                cj_lock = getattr(sess.cookie_jar, "_cookies_lock", None)
+                with (cj_lock if cj_lock is not None else contextlib.nullcontext()):
+                    for cookie in sess.cookie_jar:
+                        if not user_id and cookie.name == "userId" and cookie.value:
+                            user_id = str(cookie.value).strip()
+                        elif not c_user_id and cookie.name == "cUserId" and cookie.value:
+                            c_user_id = str(cookie.value).strip()
             bundle, summary = self._extract_bundle(
                 endpoints=sess.endpoints,
                 user_agent=sess.user_agent,
@@ -1886,6 +2163,7 @@ class MiCloudQrManager:
                 service_token=service_token,
                 home_id=sess.home_id,
                 known_bindkeys=sess.known_bindkeys,
+                c_user_id=c_user_id,
             )
             return {"state": "done", "bundle": bundle, "summary": summary}
         except MiCloudError as exc:
@@ -1950,6 +2228,11 @@ class MiCloudQrManager:
                             {"state": "error", "error": f"小米扫码轮询被拒绝 (HTTP {exc_code})，请检查网络或代理设置后重试"},
                         )
                         return
+                    if exc_code in (408, 502, 504):
+                        consecutive_errs = 0
+                        if sess.stop_event.wait(0.5):
+                            return
+                        continue
                     consecutive_errs += 1
                     sess.last_error = f"HTTP {exc_code}"
                     if consecutive_errs >= 5:
@@ -1963,6 +2246,13 @@ class MiCloudQrManager:
                     continue
                 except Exception as exc:
                     if _is_timeout_exc(exc):
+                        consecutive_errs = 0
+                        continue
+                    if _is_transient_lp_exc(exc):
+                        consecutive_errs = 0
+                        if sess.stop_event.wait(0.5):
+                            return
+                        continue
                         consecutive_errs = 0
                         continue
                     consecutive_errs += 1
@@ -2038,7 +2328,7 @@ class MiCloudQrManager:
             sess.ready_event.wait(timeout=wait_s)
             if sess.done_result is None and sess.status == "confirmed":
                 # Phone already confirmed; allow STS + device extraction to finish cleanly
-                sess.ready_event.wait(timeout=max(0.5, min(15.0, max(0.0, sess.deadline - time.monotonic()))))
+                sess.ready_event.wait(timeout=max(0.5, min(25.0, max(0.0, sess.deadline - time.monotonic()))))
             done_res = self._pop_done_result(flow_id, sess)
             if done_res is not None:
                 return done_res
@@ -2069,9 +2359,11 @@ class MiCloudQrManager:
                 with self._lock:
                     self._flows.pop(flow_id, None)
                 return res
+            if exc_code in (408, 502, 504):
+                return {"state": "pending"}
             return {"state": "pending", "warning": f"HTTP {exc_code}"}
         except Exception as exc:
-            if _is_timeout_exc(exc):
+            if _is_transient_lp_exc(exc):
                 return {"state": "pending"}
             if time.monotonic() >= sess.deadline:
                 with self._lock:

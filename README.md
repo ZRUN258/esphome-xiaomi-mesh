@@ -47,11 +47,11 @@
 1. **零固件魔改，直接复用标准 ESPHome `bluetooth_proxy`（与 BTHome 完美共存）**
    - 家里已有的 ESP32 / C3 / S3 / C6 代理无需刷专有固件即可被动接收并本地解密广播、建立 `0x1828` GATT Proxy 长连接；
    - 面对无 `0x1828` 常电节点（如全屋单火开关）的家庭，内置可选 **`xiaomi_mesh_adv`（`0x2A` ADV-Bearer）** 外部组件（支持 Web UI / HACS 一键生成 YAML、下载离线组件包与 `⚡ 发射自检`）。
-2. **双通道协议栈 + 多节点集群协同（`v0.12.4–v0.12.10`）**
+2. **双通道协议栈 + 多节点集群协同（`v0.12.4–v0.12.11`）**
    - **集群主备选举与防分叉负载均衡**：多代理自动选举 **主节点 / 备协同**（`+12.0 / 60s` 迟滞防抖、单节点 `4 台` 软上限、无特定目标组控 `[主节点, 备协同]` `25 ms` 错峰协发）；
    - **GATT Proxy (`0x1828`) + 被动 `0x2A` 自动纠偏**：自动匹配 `NetworkID = k3(NetKey)`、支持 SAR 分段选择重传、异网/密钥诊断、`IV Index` 双密钥自动纠偏与 `256` 步 `SEQ` 块预留减损；
    - **MIoT (`0x038F`) + SIG (`0x8202`) 自动学习 + 组控多播 (`0xC000–0xFEFF`)**：控灯/开关下发后自动 ACK 校验重发，提供 `esphome_xiaomi_mesh.send_group_command` 服务避开多灯 ACK 风暴，支持高位独立控制地址（如 `0x7E88`）消除与在用网关 `0x0001` 的重放冲突。
-3. **开关误重置自动自愈 + 凌动 / 上电状态无感恢复（`v0.12.3–v0.12.10`）**
+3. **开关误重置自动自愈 + 凌动 / 上电状态无感恢复（`v0.12.3–v0.12.11`）**
    - 自动监测已保存开关发出的 `0xFE95` / `0x1827` / `0x2B` 恢复出厂广播，待自愈期间将实体安全置为 `unavailable` 防止误控；
    - `0x1827` 设备本地 PB-GATT 原地重配，`0xFE95` 设备择优调度局域网小米网关（UDP `:54321`）自动重绑定，**原地接管新单播地址（保留原 `did`、房间与 HA `entity_id`）**，并自动恢复复位前的 **凌动开关（Flex Mode）** 与 **通电默认状态**（支持跨重启持久化）。
 4. **小白零门槛：免网关扫码提取 + 按键识别 + 就近自动分房**
@@ -62,8 +62,8 @@
    - 内置离线压缩索引覆盖 **4,498 款** BLE Mesh 型号与 **337 套**完整物模型（约 `58 KB`），全量 **16,518 款**型号按需动态缓存；
    - 原生生成 `light`（含 SIG Light HSL 彩光/色温/灯效）、`switch`（含插座与配置开关）、`cover`（窗帘/开窗器）、`climate`（温控器/空调/浴霸）、`event` & 原生 Device Triggers（单击/双击/长按）、`select`、`number`（含紫米 `zimi.plug.zncz01` Q16.16 功率保护缩放）、`sensor` 与 `binary_sensor`。
 6. **多品牌被动蓝牙 + 标准 `0x1827` PB-GATT 离线配网**
-   - 同时解密小米 `0xFE95` v2–v5 传感器、小米体重秤/体脂秤（`0x181D`/`0x181B`/S400）、花花草草/水壶/牙刷/体温计、青萍 (`0xFDCD`)、ATC1441/PVVX (`0x181A`)、BTHome v1/v2 (`0x181C`/`0xFCD2` 明文与加密) 及 SwitchBot (`0xFD3D`/`0x0969`)，支持可选免密传感器自动入网；
-   - 仅依赖 `cryptography`（HACS 含 `bleak-retry-connector`），兼容 Linux Raw HCI 16 字节过滤器、BLE 5.x 扩展广播、ESPHome `2026.11+` `StringRef`、SEQ 确认写入屏障与 fail-closed 日志保护、代理任务代际令牌隔离及共享核心 `protocol_core.py`（`v0.12.10`）。
+   - 同时解密小米 `0xFE95` v2–v5 传感器（含 `v0.12.11` MIoT-Spec 门锁事件/异常/门状态/门铃、林浦 `HS1BB2`/`ES5B` 与扩展电量 EID + 分模型消歧）、小米体重秤/体脂秤（`0x181D`/`0x181B`/S400）、花花草草/水壶/牙刷/体温计、青萍 (`0xFDCD`)、ATC1441/PVVX (`0x181A`)、BTHome v1/v2 (`0x181C`/`0xFCD2` 明文与加密) 及 SwitchBot (`0xFD3D`/`0x0969`)，支持可选免密传感器自动入网；
+   - 仅依赖 `cryptography`（HACS 含 `bleak-retry-connector`），兼容 Linux Raw HCI 16 字节过滤器、BLE 5.x 扩展广播、ESPHome `2026.11+` `StringRef` 与 `ExecuteServiceArgument` `sint32` 修复、小米扫码分片域名白名单/STS Cookie/长轮询瞬断加固、SEQ 确认写入屏障与 fail-closed 日志保护、代理任务代际令牌隔离及共享核心 `protocol_core.py`（`v0.12.11`）。
 
 ---
 
@@ -227,7 +227,7 @@ python3 -m unittest discover -s tests -v
   2. **Docker / Compose**: Slim `:latest` or Bluetooth-mounted `:ble` (`docker-compose.ble.yml`) with Web UI 2.0 (`:18090`) & HA MQTT Auto-Discovery.
   3. **HAOS Add-on**: `host_dbus: true` & `local_ble: true` out of the box (see [addon/DOCS.md](addon/DOCS.md)).
   4. **Stateless Linux `:6053` Proxy**: `docker-compose.proxy.yml` / `--proxy-only` exposing ESPHome Native API + Raw HCI `0x2A` RX/TX for N1/Pi/Armbian hosts.
-- **Key Highlights (`v0.12.10`)**: Confirmed SEQ/IV persistence with fail-closed corrupt `.seq.json` protection & independent HA executor journal (`MeshSeqJournal`, no private HA `Store` internals), generation-token isolated `EspHomeProxyPool` reconnect/cleanup with equivalent `ProxyConfig` task retention, zero-gateway one-shot Mi Home QR key extraction, 4-tab Web UI 2.0 + SSE + POST offline component ZIP download, button-press switch discovery, Mesh group multicast (`0xC000–0xFEFF`) with member state aggregation, SIG Light HSL (`0x1307`), Q16.16 scaling (`zimi.plug.zncz01`), 256-SEQ block pre-reservation, multi-proxy cluster leader election & 25 ms co-TX, proximity & reverse proxy room HA Area assignment, factory-reset self-healing with Flex Mode & power-on restoration, non-destructive device bundle merge (`_merge_mesh_device_fields`), shared `protocol_core.py` golden vector parity, Linux 16-byte `hci_filter` & BLE 5.x Extended Advertising, ESPHome `2026.11+` `StringRef` compatibility in `xiaomi_mesh_adv`, 4,498-model MIoT-Spec v2 catalog (9 HA platforms), and multi-brand passive BLE (Xiaomi scales, Qingping, ATC1441/PVVX, BTHome v1/v2, SwitchBot).
+- **Key Highlights (`v0.12.11`)**: MIoT-Spec BLE lock (`0x4A14`/`0x4E14`/`0x4A07`/`0x4E07`/`0x4C15`/`0x5015`/`0x5606` with model-aware V2/Lumi/Loock/OMS/4cs schemas), Linptech HS1BB2/ES5B & extended battery EIDs, sharded Xiaomi Cloud QR host allowlist & STS/LP disconnect hardening, `ExecuteServiceArgument` `sint32` field `5` fix, confirmed SEQ/IV persistence with fail-closed corrupt `.seq.json` protection & independent HA executor journal (`MeshSeqJournal`, no private HA `Store` internals), generation-token isolated `EspHomeProxyPool` reconnect/cleanup with equivalent `ProxyConfig` task retention, zero-gateway one-shot Mi Home QR key extraction, 4-tab Web UI 2.0 + SSE + POST offline component ZIP download, button-press switch discovery, Mesh group multicast (`0xC000–0xFEFF`) with member state aggregation, SIG Light HSL (`0x1307`), Q16.16 scaling (`zimi.plug.zncz01`), 256-SEQ block pre-reservation, multi-proxy cluster leader election & 25 ms co-TX, proximity & reverse proxy room HA Area assignment, factory-reset self-healing with Flex Mode & power-on restoration, non-destructive device bundle merge (`_merge_mesh_device_fields`), shared `protocol_core.py` golden vector parity, Linux 16-byte `hci_filter` & BLE 5.x Extended Advertising, ESPHome `2026.11+` `StringRef` compatibility in `xiaomi_mesh_adv`, 4,498-model MIoT-Spec v2 catalog (9 HA platforms), and multi-brand passive BLE (Xiaomi scales, Qingping, ATC1441/PVVX, BTHome v1/v2, SwitchBot).
 - **Full Documentation**: [Installation Guide](docs/INSTALL.md) · [Tutorials](docs/TUTORIAL.md) · [FAQ](docs/FAQ.md).
 
 ---

@@ -1416,7 +1416,7 @@ class BridgeApp:
                                 if objs:
                                     items: list[tuple[str, object, str, dict]] = []
                                     for obj in objs:
-                                        decoded = decode_mibeacon_eid(obj.eid, obj.edata)
+                                        decoded = decode_mibeacon_eid(obj.eid, obj.edata, model=model)
                                         if not decoded:
                                             self._log_event(
                                                 "mibeacon",

@@ -13,6 +13,7 @@ from xiaomi_mesh.mibeacon import (
     MiBeaconCounterTracker,
     ParsedBleAdv,
     decode_mibeacon_eid,
+    decode_mibeacon_payload,
     decrypt_mibeacon,
     extract_mibeacon_frame_counter,
     is_placeholder_beaconkey,
@@ -632,6 +633,143 @@ class TestMiBeaconAndRawAdv(unittest.TestCase):
         assert bth2_res is not None
         self.assertEqual(bth2_res.mac, "A4:C1:38:99:88:77")
         self.assertEqual({k: v for k, v, _, _ in bth2_res.items}, {"weight": 68.45})
+
+    def test_pr7_miot_lock_linptech_and_extended_battery_eids(self) -> None:
+        def _kv(eid: int, edata: bytes, *, model: str = "") -> dict[str, object]:
+            return {k: v for k, v, _, _ in decode_mibeacon_eid(eid, edata, model=model)}
+
+        ts_valid = 1_750_000_000
+
+        # 1. 0x4A14 lock events across Lumi (<HIBBB), Xiaomi V2 (<BHIBB), Loock (<BBBHI), 4cs (<BBBHI)
+        lumi_unlock = struct.pack("<HIBBB", 7, ts_valid, 2, 2, 2)  # unlock outdoor by fingerprint
+        res_lumi = _kv(0x4A14, lumi_unlock, model="lumi.lock.mcn008")
+        self.assertEqual(res_lumi["lock_action"], "unlock_outside")
+        self.assertEqual(res_lumi["lock_method"], "fingerprint")
+        self.assertEqual(res_lumi["lock_key_id"], 7)
+        self.assertEqual(res_lumi["lock_position"], "outdoor")
+        self.assertEqual(res_lumi["action"], "unlock_outside")
+        self.assertEqual(res_lumi["locked"], "OFF")
+
+        # Lumi action=5 is release_lock_inside (NOT unlock -> must not force locked=OFF)
+        lumi_rel = struct.pack("<HIBBB", 0, ts_valid, 5, 15, 1)
+        res_rel = _kv(0x4A14, lumi_rel, model="lumi.lock.mcn008")
+        self.assertEqual(res_rel["lock_action"], "release_lock_inside")
+        self.assertNotIn("locked", res_rel)
+
+        # Xiaomi V2 (<BHIBB): action=7 is away_mode_on (armed=ON), action=3 is lock_inside (locked=ON)
+        s20_away = struct.pack("<BHIBB", 1, 12, ts_valid, 1, 7)
+        res_s20_away = _kv(0x4A14, s20_away, model="xiaomi.lock.s20pro")
+        self.assertEqual(res_s20_away["lock_action"], "away_mode_on")
+        self.assertEqual(res_s20_away["armed"], "ON")
+        s20_inside = struct.pack("<BHIBB", 9, 0, ts_valid, 1, 3)  # button_unlock_inside? action=3=lock_inside
+        res_s20_in = _kv(0x4A14, s20_inside, model="xiaomi.lock.m30fc")
+        self.assertEqual(res_s20_in["lock_action"], "lock_inside")
+        self.assertEqual(res_s20_in["lock_method"], "button_unlock_inside")
+        self.assertEqual(res_s20_in["locked"], "ON")
+
+        # Loock (<BBBHI) + Xiaomi 4cs (method=15 remote, <BBBHI) + unsynced clock + short payload
+        loock_ev = struct.pack("<BBBHI", 1, 2, 2, 19, ts_valid)
+        self.assertEqual(_kv(0x4A14, loock_ev, model="loock.lock.v2203")["lock_action"], "unlock_inside")
+        cs4_ev = struct.pack("<BBBHI", 2, 15, 2, 88, ts_valid)
+        res_4cs = _kv(0x4A14, cs4_ev, model="xiaomi.lock.4cs")
+        self.assertEqual(res_4cs["lock_method"], "remote")
+        self.assertEqual(res_4cs["lock_action"], "unlock_outside")
+        unsynced_v2 = struct.pack("<BHIBB", 2, 5, 1234, 2, 2)
+        self.assertEqual(_kv(0x4A14, unsynced_v2, model="xiaomi.lock.s20pro")["lock_action"], "unlock_outside")
+        self.assertEqual(_kv(0x4A14, b"\x01\x02\x03"), {})
+
+        # 2. 0x4E14 service-3 lock event (OMS <HBBBI + fallback to 0x4A14)
+        oms_ev = struct.pack("<HBBBI", 33, 2, 2, 2, ts_valid)
+        res_oms = _kv(0x4E14, oms_ev, model="oms.lock.dl01")
+        self.assertEqual(res_oms["lock_action"], "unlock_outside")
+        self.assertEqual(res_oms["lock_key_id"], 33)
+        self.assertEqual(_kv(0x4E14, lumi_unlock)["lock_action"], "unlock_outside")
+
+        # 3. 0x4A07 & 0x4E07 lock exceptions (model-specific V2 / OMS vs Lumi/Loock)
+        self.assertEqual(
+            _kv(0x4A07, struct.pack("<BI", 9, ts_valid), model="xiaomi.lock.s20pro"),
+            {"lock_error": "door_left_open", "action": "door_left_open", "opening": "ON", "door_left_open": "ON"},
+        )
+        self.assertEqual(
+            _kv(0x4A07, struct.pack("<BI", 23, ts_valid), model="xiaomi.lock.s20pro"),
+            {"lock_error": "lithium_battery_temp_normal", "action": "lithium_battery_temp_normal"},
+        )
+        self.assertEqual(
+            _kv(0x4A07, struct.pack("<BI", 10, ts_valid), model="xiaomi.lock.s20pro"),
+            {"lock_error": "door_closed_after_ajar", "action": "door_closed_after_ajar", "opening": "OFF", "door_stuck": "OFF"},
+        )
+        self.assertEqual(
+            _kv(0x4A07, struct.pack("<IB", ts_valid, 25), model="lumi.lock.mcn008")["tamper"],
+            "ON",
+        )
+        res_4e07 = _kv(0x4E07, struct.pack("<BI", 25, ts_valid), model="oms.lock.dl01")
+        self.assertEqual(res_4e07["lock_error"], "unlock_inside_after_away")
+        self.assertNotIn("tamper", res_4e07)
+        self.assertEqual(_kv(0x4E07, struct.pack("<BI", 23, ts_valid))["door_stuck"], "ON")
+        self.assertEqual(_kv(0x4E07, struct.pack("<BI", 24, ts_valid))["door_left_open"], "ON")
+
+        # 4. 0x4C15 / 0x5015 door state across standard, Xiaomi V2 bitflags, and Loock bitflags
+        self.assertEqual(_kv(0x4C15, b"\x01")["locked"], "ON")
+        self.assertEqual(_kv(0x5015, b"\x02")["locked"], "OFF")
+        self.assertEqual(_kv(0x4C15, b"\x03")["door_left_open"], "ON")
+        self.assertEqual(_kv(0x4C15, b"\x03", model="xiaomi.lock.s20pro")["door_stuck"], "OFF")
+        self.assertEqual(_kv(0x4C15, bytes([50]), model="xiaomi.lock.m30fc")["locked"], "OFF")
+        self.assertEqual(_kv(0x4C15, bytes([21]), model="xiaomi.lock.s20pro")["door_left_open"], "ON")
+        self.assertEqual(_kv(0x4C15, bytes([20]), model="loock.lock.v2203")["locked"], "ON")
+        self.assertEqual(_kv(0x4C15, bytes([20]), model="xiaomi.lock.s20pro")["door_stuck"], "ON")
+        self.assertEqual(_kv(0x4C15, bytes([64]), model="loock.lock.v2203")["door_stuck"], "ON")
+
+        # 5. Doorbell + extended battery service IDs + low-battery events
+        for db_eid in (0x5606, 0x5A06, 0x5E06):
+            self.assertEqual(_kv(db_eid, struct.pack("<I", ts_valid)), {"action": "doorbell"})
+        for bat_eid in (0x5403, 0x5803, 0x5C03, 0x6003):
+            self.assertEqual(_kv(bat_eid, bytes([77])), {"battery": 77})
+        for low_eid in (0x5201, 0x5601, 0x5A01, 0x5E01):
+            self.assertEqual(_kv(low_eid, b""), {"battery_low": "ON"})
+
+        # 6. Linptech HS1BB2 / ES5B durations & custom events
+        self.assertEqual(
+            _kv(0x4835, struct.pack("<H", 5)),
+            {"no_motion_seconds": 300, "occupancy": "OFF"},
+        )
+        self.assertEqual(
+            _kv(0x4852, b"\x00"),
+            {"no_motion_seconds": 0, "occupancy": "ON"},
+        )
+        self.assertEqual(
+            _kv(0x4851, b"\x03"),
+            {"has_someone_seconds": 180, "occupancy": "ON"},
+        )
+        self.assertEqual(_kv(0x4851, b"\x01\x02\x03"), {})  # invalid 3-byte width rejected
+        self.assertEqual(_kv(0x4A1C, b""), {"action": "device_reset"})
+        self.assertEqual(_kv(0x5661, b""), {})  # empty ES5B custom event rejected
+        self.assertEqual(_kv(0x5661, b"\x01"), {"action": "off_light_leave"})
+        self.assertEqual(_kv(0x5661, b"\x06"), {"action": "radar_noise_critical"})
+        self.assertEqual(_kv(0x5661, b"\x63"), {"action": "custom_event_99"})
+
+        # 7. End-to-end encrypted MiBeacon v5 frame for Xiaomi V2 lock
+        mac = "A4:C1:38:55:66:77"
+        mac_le = bytes(int(x, 16) for x in mac.split(":"))[::-1]
+        pdid = 0x1234
+        fcnt = 0x11
+        ext_cnt = b"\x02\x00\x00"
+        bkey = bytes.fromhex("ffeeddccbbaa99887766554433221100")
+        plain = (
+            struct.pack("<HB", 0x4A14, 9) + struct.pack("<BHIBB", 2, 3, ts_valid, 2, 2)
+            + struct.pack("<HBB", 0x5C03, 1, 82)
+        )
+        nonce = mac_le + struct.pack("<HB", pdid, fcnt) + ext_cnt
+        ct_mic = AESCCM(bkey, tag_length=4).encrypt(nonce, plain, b"\x11")
+        raw_svc = struct.pack("<HHB", 0x5058, pdid, fcnt) + mac_le + ct_mic[:-4] + ext_cnt + ct_mic[-4:]
+        frame = parse_mibeacon(raw_svc, rssi=-52)
+        assert frame is not None
+        dec = decrypt_mibeacon(frame, bkey)
+        assert dec is not None
+        decoded = {k: v for k, v, _, _ in decode_mibeacon_payload(dec[0], model="xiaomi.lock.s20pro")}
+        self.assertEqual(decoded["lock_action"], "unlock_outside")
+        self.assertEqual(decoded["lock_method"], "fingerprint")
+        self.assertEqual(decoded["locked"], "OFF")
+        self.assertEqual(decoded["battery"], 82)
 
 
 if __name__ == "__main__":

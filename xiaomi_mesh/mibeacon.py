@@ -107,6 +107,169 @@ _CHARGING_STATES = {
     1: "Not Charging",
     2: "Full",
 }
+_MIOT_TS_MIN = 1_500_000_000
+_MIOT_TS_MAX = 2_500_000_000
+_MIOT_LOCK_POSITIONS = {
+    1: "indoor",
+    2: "outdoor",
+    3: "unknown",
+}
+_MIOT_LOCK_STD_ACTIONS = {
+    1: "lock",
+    2: "unlock",
+    3: "lock_outside",
+    4: "lock_inside",
+    5: "release_lock_inside",
+    6: "child_lock_on",
+    7: "child_lock_off",
+    8: "away_mode_on",
+    9: "away_mode_off",
+    10: "add_key",
+    11: "delete_key",
+    12: "add_key",
+    13: "delete_key",
+    14: "cancel_share",
+}
+_MIOT_LOCK_V2_ACTIONS = {
+    1: "lock",
+    2: "unlock",
+    3: "lock_inside",
+    4: "release_lock_inside",
+    5: "child_lock_on",
+    6: "child_lock_off",
+    7: "away_mode_on",
+    8: "away_mode_off",
+    9: "close_door",
+    10: "child_and_inside_lock_on",
+    11: "child_and_inside_lock_off",
+}
+_MIOT_LOCK_4CS_ACTIONS = {
+    2: "unlock",
+    7: "away_mode_on",
+    8: "away_mode_off",
+}
+_MIOT_LOCK_STD_METHODS = {
+    1: "mobile",
+    2: "fingerprint",
+    3: "password",
+    4: "nfc",
+    5: "face",
+    6: "finger_vein",
+    7: "palm_print",
+    8: "key",
+    9: "one_time_password",
+    10: "periodic_password",
+    11: "homekit",
+    12: "coerce",
+    13: "two_step_verification",
+    14: "turntable",
+    15: "manual",
+    16: "auto",
+    20: "member",
+}
+_MIOT_LOCK_V2_METHODS = {
+    1: "mobile",
+    2: "fingerprint",
+    3: "password",
+    4: "nfc",
+    5: "key",
+    6: "one_time_password",
+    7: "periodic_password",
+    8: "coerce",
+    9: "button_unlock_inside",
+    11: "face",
+    12: "palm_print",
+    13: "remote",
+}
+_MIOT_LOCK_4CS_METHODS = {
+    1: "mobile",
+    2: "fingerprint",
+    3: "password",
+    4: "nfc",
+    7: "one_time_password",
+    8: "periodic_password",
+    9: "coerce",
+    11: "manual",
+    15: "remote",
+    16: "wechat",
+    18: "temp_passcode",
+}
+_MIOT_LOCK_STD_ERRORS = {
+    1: "frequent_unlock_failed",
+    2: "frequent_password_failed",
+    3: "frequent_fingerprint_failed",
+    4: "frequent_nfc_failed",
+    5: "frequent_face_failed",
+    6: "frequent_palmprint_failed",
+    7: "frequent_finger_vein_failed",
+    8: "frequent_key_failed",
+    9: "lock_damaged",
+    10: "lock_failed",
+    11: "unlock_inside_after_away",
+    12: "lock_reset",
+    13: "keyhole_foreign_object",
+    14: "key_not_removed",
+    15: "fingerprint_sensor_error",
+    16: "mechanical_failure",
+    17: "lock_sensor_failure",
+    18: "battery_overheat",
+    19: "battery_low",
+    20: "battery_depleted",
+    21: "camera_battery_low",
+    22: "camera_battery_depleted",
+    23: "door_left_open",
+    24: "door_ajar",
+    25: "door_forced_open",
+    26: "small_battery_depleted",
+    27: "small_battery_depleted_large_low",
+    28: "large_battery_depleted",
+    29: "large_battery_depleted_small_low",
+    30: "large_battery_removed",
+    31: "large_battery_installed",
+    32: "small_battery_removed",
+    33: "small_battery_installed",
+    34: "battery_low_cat_eye_suspended",
+    35: "ultrasonic_sensitivity_decreased",
+}
+_MIOT_LOCK_V2_ERRORS = {
+    1: "frequent_unlock_failed",
+    2: "lock_damaged",
+    3: "lock_reset",
+    4: "battery_low",
+    5: "battery_depleted",
+    6: "unlock_inside_after_away",
+    7: "door_ajar",
+    9: "door_left_open",
+    10: "door_closed_after_ajar",
+    11: "door_not_closed",
+    12: "unlock_exception",
+    13: "battery_overheat",
+    14: "camera_battery_low",
+    15: "camera_battery_depleted",
+    16: "lithium_battery_overheat",
+    19: "lithium_battery_removed",
+    20: "aa_battery_removed",
+    21: "lithium_battery_installed",
+    22: "aa_battery_installed",
+    23: "lithium_battery_temp_normal",
+}
+_MIOT_LOCK_OMS_ERRORS = {
+    **_MIOT_LOCK_STD_ERRORS,
+    23: "door_ajar",
+    24: "door_left_open",
+    25: "unlock_inside_after_away",
+}
+_ES5B_CUSTOM_EVENTS = {
+    0: "device_reset",
+    1: "off_light_leave",
+    2: "off_light_leave_exit",
+    3: "off_light_sleep",
+    4: "off_light_sleep_exit",
+    5: "radar_noise_minor",
+    6: "radar_noise_critical",
+    7: "radar_noise_normal",
+    8: "radar_noise_error",
+}
 
 _PASSIVE_SVC_SET = frozenset((0xFE95, *PASSIVE_BLE_SVC_UUIDS))
 _RELEVANT_SVC_UUIDS = frozenset((0xFE95, 0x1828, 0x1827, *PASSIVE_BLE_SVC_UUIDS))
@@ -1315,6 +1478,338 @@ def _eid_locked(edata: bytes | memoryview, out: list[_EID_ITEM]) -> None:
         out.append(("locked", "ON" if (edata[0] & 0x01) else "OFF", "binary_sensor", _META_LOCK))
 
 
+def _is_xiaomi_v2_lock_model(model: str) -> bool:
+    m = model.strip().lower()
+    return m.startswith("xiaomi.lock.") and not m.startswith("xiaomi.lock.4cs")
+
+
+def _is_loock_lock_model(model: str) -> bool:
+    return model.strip().lower().startswith("loock.lock.")
+
+
+def _emit_miot_lock_fields(
+    out: list[_EID_ITEM],
+    action: int,
+    method: int,
+    position: int,
+    op_id: int,
+    *,
+    schema: str = "std",
+) -> None:
+    pos_name = _MIOT_LOCK_POSITIONS.get(position)
+    if schema == "v2":
+        act_table = _MIOT_LOCK_V2_ACTIONS
+        method_table = _MIOT_LOCK_V2_METHODS
+        lock_actions = (1, 3)
+        away_pair = (7, 8)
+    elif schema == "4cs":
+        act_table = _MIOT_LOCK_4CS_ACTIONS
+        method_table = _MIOT_LOCK_4CS_METHODS
+        lock_actions = (1, 3, 4)
+        away_pair = (7, 8)
+    else:
+        act_table = _MIOT_LOCK_STD_ACTIONS
+        method_table = _MIOT_LOCK_STD_METHODS
+        lock_actions = (1, 3, 4)
+        away_pair = (8, 9)
+
+    act_name = act_table.get(action)
+    if action == 2:
+        if pos_name == "outdoor":
+            act_name = "unlock_outside"
+        elif pos_name == "indoor":
+            act_name = "unlock_inside"
+    method_name = method_table.get(method)
+
+    out.append(("lock_action", act_name if act_name is not None else action, "sensor", _META_LOCK_INFO))
+    out.append(("lock_method", method_name if method_name is not None else method, "sensor", _META_LOCK_INFO))
+    out.append(("lock_key_id", op_id, "sensor", _META_LOCK_INFO))
+    if act_name is not None:
+        out.append(("lock_action_name", act_name, "sensor", _META_LOCK_INFO))
+        out.append(("action", act_name, "sensor", _META_ACTION))
+    if method_name is not None:
+        out.append(("lock_method_name", method_name, "sensor", _META_LOCK_INFO))
+    if pos_name is not None:
+        out.append(("lock_position", pos_name, "sensor", _META_LOCK_INFO))
+
+    if action == 2:
+        out.append(("locked", "OFF", "binary_sensor", _META_LOCK))
+    elif action in lock_actions:
+        out.append(("locked", "ON", "binary_sensor", _META_LOCK))
+    if action == away_pair[0]:
+        out.append(("armed", "ON", "binary_sensor", _META_LOCK_INFO))
+    elif action == away_pair[1]:
+        out.append(("armed", "OFF", "binary_sensor", _META_LOCK_INFO))
+
+
+def _eid_miot_lock_event(
+    edata: bytes | memoryview,
+    out: list[_EID_ITEM],
+    model: str = "",
+) -> None:
+    """Decode MIoT-Spec BLE lock event (`0x4A14` = `2.e.1020`, >=9 bytes)."""
+    if len(edata) < 9:
+        return
+    m_low = model.strip().lower()
+    schema_b = "4cs" if m_low.startswith("xiaomi.lock.4cs") else "std"
+    act_b = _MIOT_LOCK_4CS_ACTIONS if schema_b == "4cs" else _MIOT_LOCK_STD_ACTIONS
+    method_b = _MIOT_LOCK_4CS_METHODS if schema_b == "4cs" else _MIOT_LOCK_STD_METHODS
+
+    # Candidate tuple: (ts, action, method, pos, op_id, schema, act_tbl, method_tbl)
+    cand_a = (
+        _ST_U32_LE.unpack_from(edata, 2)[0],
+        edata[6],
+        edata[7],
+        edata[8],
+        _ST_U16_LE.unpack_from(edata, 0)[0],
+        "std",
+        _MIOT_LOCK_STD_ACTIONS,
+        _MIOT_LOCK_STD_METHODS,
+    )
+    cand_c = (
+        _ST_U32_LE.unpack_from(edata, 3)[0],
+        edata[8],
+        edata[0],
+        edata[7],
+        _ST_U16_LE.unpack_from(edata, 1)[0],
+        "v2",
+        _MIOT_LOCK_V2_ACTIONS,
+        _MIOT_LOCK_V2_METHODS,
+    )
+    cand_b = (
+        _ST_U32_LE.unpack_from(edata, 5)[0],
+        edata[2],
+        edata[1],
+        edata[0],
+        _ST_U16_LE.unpack_from(edata, 3)[0],
+        schema_b,
+        act_b,
+        method_b,
+    )
+
+    if _is_xiaomi_v2_lock_model(m_low):
+        ordered = (cand_c, cand_a, cand_b)
+    elif _is_loock_lock_model(m_low) or m_low.startswith("xiaomi.lock.4cs"):
+        ordered = (cand_b, cand_a, cand_c)
+    else:
+        ordered = (cand_a, cand_c, cand_b)
+
+    scored = [
+        (
+            _MIOT_TS_MIN <= ts <= _MIOT_TS_MAX,
+            action in act_tbl and method in method_tbl and pos in _MIOT_LOCK_POSITIONS,
+            action,
+            method,
+            pos,
+            op_id,
+            schema,
+        )
+        for ts, action, method, pos, op_id, schema, act_tbl, method_tbl in ordered
+    ]
+
+    for need_ts, need_enums in ((True, True), (True, False), (False, True)):
+        for ts_ok, enums_ok, action, method, pos, op_id, schema in scored:
+            if (not need_ts or ts_ok) and (not need_enums or enums_ok):
+                _emit_miot_lock_fields(out, action, method, pos, op_id, schema=schema)
+                return
+
+
+def _eid_miot_lock_event_3(
+    edata: bytes | memoryview,
+    out: list[_EID_ITEM],
+    model: str = "",
+) -> None:
+    """Decode service-3 MIoT lock event (`0x4E14` = `3.e.1020`, `<HBBBI`, e.g. `oms.lock.dl01`)."""
+    if len(edata) < 9:
+        return
+    ts_d = _ST_U32_LE.unpack_from(edata, 5)[0]
+    if (
+        _MIOT_TS_MIN <= ts_d <= _MIOT_TS_MAX
+        and edata[2] in _MIOT_LOCK_STD_METHODS
+        and edata[3] in _MIOT_LOCK_STD_ACTIONS
+        and edata[4] in _MIOT_LOCK_POSITIONS
+    ):
+        op_id = _ST_U16_LE.unpack_from(edata, 0)[0]
+        _emit_miot_lock_fields(out, edata[3], edata[2], edata[4], op_id, schema="std")
+        return
+    _eid_miot_lock_event(edata, out, model)
+
+
+def _eid_miot_lock_exception(
+    edata: bytes | memoryview,
+    out: list[_EID_ITEM],
+    model: str = "",
+    *,
+    is_service_3: bool = False,
+) -> None:
+    """Decode MIoT-Spec BLE lock exception (`0x4A07` = `2.e.1007`, `0x4E07` = `3.e.1007`, >=5 bytes)."""
+    if len(edata) < 5:
+        return
+    ts_after = _ST_U32_LE.unpack_from(edata, 1)[0]
+    ts_before = _ST_U32_LE.unpack_from(edata, 0)[0]
+    is_v2 = (not is_service_3) and _is_xiaomi_v2_lock_model(model)
+
+    layout = ""
+    err_id = 0
+    if _MIOT_TS_MIN <= ts_after <= _MIOT_TS_MAX:
+        err_id, layout = edata[0], "bi"
+    elif _MIOT_TS_MIN <= ts_before <= _MIOT_TS_MAX:
+        err_id, layout = edata[4], "ib"
+    else:
+        cand_table = _MIOT_LOCK_V2_ERRORS if is_v2 else _MIOT_LOCK_STD_ERRORS
+        prefer_bi = is_v2 or is_service_3
+        bi_ok = edata[0] in cand_table
+        ib_ok = edata[4] in _MIOT_LOCK_STD_ERRORS
+        if prefer_bi and bi_ok:
+            err_id, layout = edata[0], "bi"
+        elif ib_ok and not bi_ok:
+            err_id, layout = edata[4], "ib"
+        elif bi_ok and not ib_ok:
+            err_id, layout = edata[0], "bi"
+        elif ib_ok:
+            err_id, layout = edata[4], "ib"
+        else:
+            return
+
+    if is_service_3:
+        err_table = _MIOT_LOCK_OMS_ERRORS
+        tamper_ids = (9,)
+        bat_ids = (19, 20)
+        left_open_ids = (24,)
+        ajar_ids = (23,)
+        closed_after_ajar_ids: tuple[int, ...] = ()
+    elif layout == "bi" and is_v2:
+        err_table = _MIOT_LOCK_V2_ERRORS
+        tamper_ids = (2,)
+        bat_ids = (4, 5, 14, 15)
+        left_open_ids = (9,)
+        ajar_ids = (7, 11)
+        closed_after_ajar_ids = (10,)
+    else:
+        err_table = _MIOT_LOCK_STD_ERRORS
+        tamper_ids = (9, 25)
+        bat_ids = (19, 20, 21, 22, 26, 27, 28, 29, 34)
+        left_open_ids = (23,)
+        ajar_ids = (24,)
+        closed_after_ajar_ids = ()
+
+    err_name = err_table.get(err_id, f"error_{err_id}")
+    out.append(("lock_error", err_name, "sensor", _META_LOCK_INFO))
+    out.append(("action", err_name, "sensor", _META_ACTION))
+    if err_id in tamper_ids:
+        out.append(("tamper", "ON", "binary_sensor", _META_TAMPER))
+    elif err_id in bat_ids:
+        out.append(("battery_low", "ON", "binary_sensor", _META_BAT_LOW))
+    elif err_id in left_open_ids:
+        out.append(("opening", "ON", "binary_sensor", _META_DOOR))
+        out.append(("door_left_open", "ON", "binary_sensor", _META_PROBLEM))
+    elif err_id in ajar_ids:
+        out.append(("opening", "ON", "binary_sensor", _META_DOOR))
+        out.append(("door_stuck", "ON", "binary_sensor", _META_PROBLEM))
+    elif err_id in closed_after_ajar_ids:
+        out.append(("opening", "OFF", "binary_sensor", _META_DOOR))
+        out.append(("door_stuck", "OFF", "binary_sensor", _META_PROBLEM))
+
+
+def _eid_miot_lock_exception_3(
+    edata: bytes | memoryview,
+    out: list[_EID_ITEM],
+    model: str = "",
+) -> None:
+    _eid_miot_lock_exception(edata, out, model, is_service_3=True)
+
+
+def _eid_miot_door_state(
+    edata: bytes | memoryview,
+    out: list[_EID_ITEM],
+    model: str = "",
+) -> None:
+    """Decode MIoT-Spec BLE door state (`0x4C15` = `3.p.1021`, `0x5015` = `4.p.1021`, uint8)."""
+    if not edata:
+        return
+    code = edata[0]
+    loock = _is_loock_lock_model(model)
+    v2 = _is_xiaomi_v2_lock_model(model)
+
+    if code in (1, 16, 17, 24, 28, 33, 49) or (code == 20 and loock):
+        out.append(("opening", "OFF", "binary_sensor", _META_DOOR))
+        out.append(("locked", "ON", "binary_sensor", _META_LOCK))
+        out.append(("door_left_open", "OFF", "binary_sensor", _META_PROBLEM))
+        out.append(("door_stuck", "OFF", "binary_sensor", _META_PROBLEM))
+    elif code in (2, 18, 32, 34, 40, 44, 50) or (code == 36 and loock):
+        out.append(("opening", "ON", "binary_sensor", _META_DOOR))
+        out.append(("locked", "OFF", "binary_sensor", _META_LOCK))
+        out.append(("door_left_open", "OFF", "binary_sensor", _META_PROBLEM))
+        out.append(("door_stuck", "OFF", "binary_sensor", _META_PROBLEM))
+    elif code in (19, 35, 51) or (code == 3 and v2):
+        out.append(("opening", "OFF", "binary_sensor", _META_DOOR))
+        out.append(("door_left_open", "OFF", "binary_sensor", _META_PROBLEM))
+        out.append(("door_stuck", "OFF", "binary_sensor", _META_PROBLEM))
+    elif code in (5, 21, 37, 48, 53, 56, 60) or (code == 3 and not v2) or (code == 52 and loock):
+        out.append(("opening", "ON", "binary_sensor", _META_DOOR))
+        out.append(("door_left_open", "ON", "binary_sensor", _META_PROBLEM))
+    elif code in (4, 6, 20, 22, 36, 38, 52, 54, 64, 68, 72, 76):
+        out.append(("opening", "ON", "binary_sensor", _META_DOOR))
+        out.append(("door_stuck", "ON", "binary_sensor", _META_PROBLEM))
+
+
+def _eid_miot_doorbell(edata: bytes | memoryview, out: list[_EID_ITEM]) -> None:
+    """Decode MIoT-Spec BLE doorbell ring event (`0x5606` / `0x5A06` / `0x5E06`)."""
+    del edata
+    out.append(("action", "doorbell", "sensor", _META_ACTION))
+
+
+def _eid_battery_low(edata: bytes | memoryview, out: list[_EID_ITEM]) -> None:
+    """Decode MIoT-Spec BLE low battery event (`0x5201` / `0x5601` / `0x5A01` / `0x5E01`)."""
+    del edata
+    out.append(("battery_low", "ON", "binary_sensor", _META_BAT_LOW))
+
+
+def _unpack_uint_le_strict(edata: bytes | memoryview) -> int | None:
+    n = len(edata)
+    if n == 4:
+        return _ST_U32_LE.unpack_from(edata, 0)[0]
+    if n == 2:
+        return _ST_U16_LE.unpack_from(edata, 0)[0]
+    if n == 1:
+        return edata[0]
+    return None
+
+
+def _eid_no_motion_minutes(edata: bytes | memoryview, out: list[_EID_ITEM]) -> None:
+    """Decode no-motion / no-one duration in minutes (`0x4835` = `2.p.1053`, `0x4852` = `2.p.1082`)."""
+    mins = _unpack_uint_le_strict(edata)
+    if mins is None or mins > 100_000:
+        return
+    out.append(("no_motion_seconds", mins * 60, "sensor", _META_DUR))
+    out.append(("occupancy", "OFF" if mins > 0 else "ON", "binary_sensor", _META_OCC))
+
+
+def _eid_has_someone_minutes(edata: bytes | memoryview, out: list[_EID_ITEM]) -> None:
+    """Decode has-someone duration in minutes (`0x4851` = `2.p.1081`)."""
+    mins = _unpack_uint_le_strict(edata)
+    if mins is None or mins > 100_000:
+        return
+    out.append(("has_someone_seconds", mins * 60, "sensor", _META_DUR))
+    if mins > 0:
+        out.append(("occupancy", "ON", "binary_sensor", _META_OCC))
+
+
+def _eid_device_reset(edata: bytes | memoryview, out: list[_EID_ITEM]) -> None:
+    """Decode MIoT-Spec BLE device reset event (`0x4A1C` = `2.e.1028`)."""
+    del edata
+    out.append(("action", "device_reset", "sensor", _META_ACTION))
+
+
+def _eid_es5b_custom_event(edata: bytes | memoryview, out: list[_EID_ITEM]) -> None:
+    """Decode Linptech ES5B customized event (`0x5661` = `5.e.1097`)."""
+    if not edata:
+        return
+    code = edata[0]
+    name = _ES5B_CUSTOM_EVENTS.get(code, f"custom_event_{code}")
+    out.append(("action", name, "sensor", _META_ACTION))
+
+
 def _eid_radar_zones(edata: bytes | memoryview, out: list[_EID_ITEM]) -> None:
     if not edata:
         return
@@ -1441,6 +1936,14 @@ _MIBEACON_EID_HANDLERS: dict[int, Callable[[bytes | memoryview, list[_EID_ITEM]]
     0x4803: _eid_bat,
     0x4C03: _eid_bat,
     0x5003: _eid_bat,
+    0x5403: _eid_bat,
+    0x5803: _eid_bat,
+    0x5C03: _eid_bat,
+    0x6003: _eid_bat,
+    0x5201: _eid_battery_low,
+    0x5601: _eid_battery_low,
+    0x5A01: _eid_battery_low,
+    0x5E01: _eid_battery_low,
     0x1007: _eid_lux_u24,
     0x1018: _eid_light,
     0x4805: _eid_lux_f32,
@@ -1465,7 +1968,15 @@ _MIBEACON_EID_HANDLERS: dict[int, Callable[[bytes | memoryview, list[_EID_ITEM]]
     0x0008: _eid_lock_armed,
     0x000B: _eid_lock_event,
     0x100E: _eid_locked,
+    0x5606: _eid_miot_doorbell,
+    0x5A06: _eid_miot_doorbell,
+    0x5E06: _eid_miot_doorbell,
     0x484E: _eid_radar_zones,
+    0x4835: _eid_no_motion_minutes,
+    0x4851: _eid_has_someone_minutes,
+    0x4852: _eid_no_motion_minutes,
+    0x4A1C: _eid_device_reset,
+    0x5661: _eid_es5b_custom_event,
     0x483C: _eid_occ_u8,
     0x101B: _eid_occ_off,
     0x5412: _eid_occ_close,
@@ -1490,8 +2001,26 @@ _MIBEACON_EID_HANDLERS: dict[int, Callable[[bytes | memoryview, list[_EID_ITEM]]
     0x1001: _eid_button_1001,
 }
 
+_MIBEACON_MODEL_EID_HANDLERS: dict[int, Callable[[bytes | memoryview, list[_EID_ITEM], str], None]] = {
+    0x4A14: _eid_miot_lock_event,
+    0x4E14: _eid_miot_lock_event_3,
+    0x4A07: _eid_miot_lock_exception,
+    0x4E07: _eid_miot_lock_exception_3,
+    0x4C15: _eid_miot_door_state,
+    0x5015: _eid_miot_door_state,
+}
 
-def _decode_eid_into(eid: int, edata: bytes | memoryview, out: list[_EID_ITEM]) -> None:
+
+def _decode_eid_into(
+    eid: int,
+    edata: bytes | memoryview,
+    out: list[_EID_ITEM],
+    model: str = "",
+) -> None:
+    model_handler = _MIBEACON_MODEL_EID_HANDLERS.get(eid)
+    if model_handler is not None:
+        model_handler(edata, out, model)
+        return
     handler = _MIBEACON_EID_HANDLERS.get(eid)
     if handler is not None:
         handler(edata, out)
@@ -1500,14 +2029,14 @@ def _decode_eid_into(eid: int, edata: bytes | memoryview, out: list[_EID_ITEM]) 
         out.append(("action", f"{act_base}{suffix}", "sensor", _META_ACTION))
 
 
-def decode_mibeacon_eid(eid: int, edata: bytes | memoryview) -> list[_EID_ITEM]:
+def decode_mibeacon_eid(eid: int, edata: bytes | memoryview, *, model: str = "") -> list[_EID_ITEM]:
     """Decode a MiBeacon `(eid, edata)` object into `(key, value, ha_component, meta)` entries."""
     out: list[_EID_ITEM] = []
-    _decode_eid_into(eid, edata, out)
+    _decode_eid_into(eid, edata, out, model)
     return out
 
 
-def decode_mibeacon_payload(plaintext: bytes | memoryview) -> list[_EID_ITEM]:
+def decode_mibeacon_payload(plaintext: bytes | memoryview, *, model: str = "") -> list[_EID_ITEM]:
     """Single-pass TLV parse and EID decode over decrypted MiBeacon payload bytes."""
     mv = plaintext if isinstance(plaintext, memoryview) else memoryview(plaintext)
     out: list[_EID_ITEM] = []
@@ -1518,7 +2047,7 @@ def decode_mibeacon_payload(plaintext: bytes | memoryview) -> list[_EID_ITEM]:
         pos += 3
         if pos + elen > n:
             break
-        _decode_eid_into(eid, mv[pos : pos + elen], out)
+        _decode_eid_into(eid, mv[pos : pos + elen], out, model)
         pos += elen
     return out
 

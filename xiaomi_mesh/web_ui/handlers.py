@@ -597,6 +597,12 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                     res = _run_coro_sync(loop, app.poll_cloud_qr(fid, poll_timeout=2.5), timeout=30.0)
                     self._send_json(200, {"ok": True, **res})
                     return
+                if path == "/api/cloud/qr/cancel":
+                    fid = str(body.get("flow_id") or "").strip()
+                    if fid:
+                        app.cloud_qr.cancel_session(fid)
+                    self._send_json(200, {"ok": True})
+                    return
                 if path == "/api/mesh/keys":
                     def _update_keys() -> dict:
                         cur = dict(app.store.config["mesh"])

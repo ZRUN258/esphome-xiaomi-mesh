@@ -506,8 +506,8 @@ class TestBleProxyServer(unittest.IsolatedAsyncioTestCase):
             req_pb = (
                 pb_field_fixed32(1, SEND_MESH_PDU_SERVICE_KEY, force=True)
                 + pb_field_bytes(2, pb_field_str(4, batch_hex, force=True))
-                + pb_field_bytes(2, pb_field_varint(2, 160, force=True) + pb_field_sint32(9, 160, force=True))
-                + pb_field_bytes(2, pb_field_varint(2, 3, force=True) + pb_field_sint32(9, 3, force=True))
+                + pb_field_bytes(2, pb_field_varint(2, 160, force=True) + pb_field_sint32(5, 160, force=True))
+                + pb_field_bytes(2, pb_field_varint(2, 3, force=True) + pb_field_sint32(5, 3, force=True))
             )
             await client._write_and_drain([(MSG_EXECUTE_SERVICE_REQ, req_pb)], timeout=3.0)
             for _ in range(30):

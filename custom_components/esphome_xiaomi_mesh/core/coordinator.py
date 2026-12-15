@@ -2828,9 +2828,10 @@ class XiaomiMeshCoordinator:
             return
         put_lru(self._mibeacon_last_cnt, frame.mac, full_cnt, 512)
 
+        dev_model = str((self._mibeacon_keys.get(frame.mac) or {}).get("model") or "")
         items: list[tuple[str, Any]] = []
         for obj in parse_mibeacon_objects(plaintext):
-            decoded = decode_mibeacon_eid(obj.eid, obj.edata)
+            decoded = decode_mibeacon_eid(obj.eid, obj.edata, model=dev_model)
             if not decoded:
                 eid_hex = f"0x{obj.eid:04X}"
                 unhandled = self._mibeacon_unhandled_eids.get(frame.mac)
