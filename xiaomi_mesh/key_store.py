@@ -371,6 +371,115 @@ def _parse_iv_index(raw: object) -> int:
     return iv_val
 
 
+_PLACEHOLDER_MESH_NAME_RE = re.compile(
+    r"^(?:"
+    r"(?:Mesh|BLE|Group)\s+(?:0x[0-9a-f]+|[0-9a-f]{2}:[0-9a-f]{2}|\d+|Device)"
+    r"|miot\.(?:mesh|ble)(?:\.[0-9a-z_.-]+)?"
+    r")$",
+    re.IGNORECASE,
+)
+_PLACEHOLDER_MESH_MODEL_PREFIXES = ("miot.ble", "miot.mesh", "xiaomi.unknown")
+
+
+def _is_placeholder_mesh_name(name: object, *, did: str = "") -> bool:
+    s = str(name or "").strip()
+    if not s or (did and s == did):
+        return True
+    return bool(_PLACEHOLDER_MESH_NAME_RE.fullmatch(s))
+
+
+def _is_placeholder_mesh_model(model: object) -> bool:
+    m = str(model or "").strip().lower()
+    return not m or m.startswith(_PLACEHOLDER_MESH_MODEL_PREFIXES)
+
+
+def _merge_mesh_device_fields(
+    prev: dict[str, Any],
+    incoming: dict[str, Any],
+    *,
+    explicit_user_edit: bool = False,
+) -> dict[str, Any]:
+    """Merge mesh device identity, capability, and control fields without destructive overwrites."""
+    out = dict(incoming)
+    eff_did = str(out.get("did") or prev.get("did") or "").strip()
+
+    # Identity plane: never let empty or placeholder fields overwrite established identity
+    in_name = str(out.get("name") or "").strip()
+    prev_name = str(prev.get("name") or "").strip()
+    if not in_name:
+        if prev_name:
+            out["name"] = prev_name[:64]
+    elif (
+        not explicit_user_edit
+        and prev_name
+        and not _is_placeholder_mesh_name(prev_name, did=eff_did)
+        and _is_placeholder_mesh_name(in_name, did=eff_did)
+    ):
+        out["name"] = prev_name[:64]
+
+    in_mac = normalize_mac(str(out.get("mac") or ""))
+    prev_mac = normalize_mac(str(prev.get("mac") or ""))
+    out["mac"] = in_mac or prev_mac
+
+    in_model = str(out.get("model") or "").strip()
+    prev_model = str(prev.get("model") or "").strip()
+    if not in_model or (
+        not _is_placeholder_mesh_model(prev_model) and _is_placeholder_mesh_model(in_model)
+    ):
+        if prev_model:
+            out["model"] = prev_model[:64]
+
+    if not out.get("urn") and prev.get("urn"):
+        out["urn"] = str(prev["urn"]).strip()[:128]
+    if int(out.get("pdid") or 0) <= 0 and int(prev.get("pdid") or 0) > 0:
+        out["pdid"] = int(prev["pdid"])
+    for loc_key in ("room", "area", "home_id"):
+        if not str(out.get(loc_key) or "").strip() and str(prev.get(loc_key) or "").strip():
+            out[loc_key] = str(prev[loc_key]).strip()[:64]
+
+    # Control plane: preserve existing unicast/group address & secret dev_key when omitted
+    if int(out.get("pri_address") or 0) == 0 and int(prev.get("pri_address") or 0) > 0:
+        out["pri_address"] = int(prev["pri_address"])
+    if not out.get("dev_key") and prev.get("dev_key"):
+        out["dev_key"] = str(prev["dev_key"]).strip().lower()
+
+    # Capability plane: preserve higher element count & learned protocol/category on non-explicit syncs
+    if not explicit_user_edit:
+        if int(out.get("ele_num") or 1) < int(prev.get("ele_num") or 1):
+            out["ele_num"] = int(prev["ele_num"])
+        in_cat = str(out.get("category") or "").strip().lower()
+        prev_cat = str(prev.get("category") or "").strip().lower()
+        if (not in_cat or in_cat == "switch") and prev_cat in VALID_CATEGORIES and prev_cat != "switch":
+            out["category"] = prev_cat
+    if int(out.get("mesh_type") or 0) == 0 and int(prev.get("mesh_type") or 0) != 0:
+        out["mesh_type"] = int(prev["mesh_type"])
+    in_proto = str(out.get("proto") or "auto").strip().lower()
+    if in_proto in ("", "auto") and prev.get("proto") in ("miot", "sig"):
+        out["proto"] = str(prev["proto"])
+
+    if not explicit_user_edit:
+        prev_sn = _norm_split_names(prev.get("split_names"))
+        new_sn = _norm_split_names(out.get("split_names"))
+        merged_sn = {**prev_sn, **new_sn}
+        if merged_sn:
+            out["split_names"] = merged_sn
+        prev_rp = _norm_restore_prefs(prev.get("restore_prefs"))
+        new_rp = _norm_restore_prefs(out.get("restore_prefs"))
+        merged_rp = {**prev_rp, **new_rp}
+        if merged_rp:
+            out["restore_prefs"] = merged_rp
+        if is_group_address(int(out.get("pri_address") or 0)):
+            m_list = _norm_member_dids(out.get("members") or out.get("member_dids") or prev.get("members"))
+            if m_list:
+                out["members"] = m_list
+
+    # Preserve non-conflicting auxiliary metadata keys from prev
+    for k, v in prev.items():
+        if k not in out and v not in (None, "", []):
+            out[k] = v
+    return out
+
+
 def _norm_category(val: object, default: str = "switch") -> str:
     cat = str(val or default).strip().lower()
     return cat if cat in VALID_CATEGORIES else "switch"
@@ -595,10 +704,15 @@ class KeyStore:
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
+        self.seq_path = self.path.with_name(f"{self.path.stem}.seq.json")
         self._lock = threading.RLock()
         self._write_lock = threading.Lock()
+        self._seq_write_lock = threading.Lock()
         self._last_saved_raw: bytes | None = None
         self._last_saved_fsynced: bool = False
+        self._persisted_seq_iv: tuple[int, int] | None = None
+        self._seq_fsynced: bool = False
+        self._last_seq_raw: bytes | None = None
         self.config: dict = default_config()
         self._mb_cache: dict[str, tuple[dict, bytes]] | None = None
         self._suppressed_macs_cache: frozenset[str] | None = None
@@ -645,11 +759,29 @@ class KeyStore:
                         _LOGGER.warning("Config file %s could not be parsed; backed up to %s", self.path, backup)
                 except OSError as exc:
                     _LOGGER.warning("Config file %s could not be parsed and backup failed: %s", self.path, exc)
+            seq_raw = _read_json_capped(self.seq_path, max_bytes=4096)
+            if isinstance(seq_raw, dict):
+                s_iv = seq_raw.get("iv_index")
+                s_seq = seq_raw.get("seq")
+                if isinstance(s_iv, int) and not isinstance(s_iv, bool) and isinstance(s_seq, int) and not isinstance(s_seq, bool):
+                    s_iv_clamped = max(0, min(0xFFFFFFFF, int(s_iv)))
+                    s_seq_clamped = max(1, min(0xFFFFFF, int(s_seq)))
+                    cfg_iv = max(0, min(0xFFFFFFFF, int(base["mesh"].get("iv_index", 0) or 0)))
+                    cfg_seq = max(1, min(0xFFFFFF, int(base["mesh"].get("seq", 1) or 1)))
+                    if s_iv_clamped > cfg_iv or (s_iv_clamped == cfg_iv and s_seq_clamped > cfg_seq):
+                        base["mesh"]["iv_index"] = s_iv_clamped
+                        base["mesh"]["seq"] = s_seq_clamped
             self.config = base
             self._mb_cache = None
             self._suppressed_macs_cache = None
             self._last_saved_raw = None
             self._last_saved_fsynced = False
+            self._persisted_seq_iv = (
+                max(1, min(0xFFFFFF, int(base["mesh"].get("seq", 1) or 1))),
+                max(0, min(0xFFFFFFFF, int(base["mesh"].get("iv_index", 0) or 0))),
+            )
+            self._seq_fsynced = False
+            self._last_seq_raw = None
             return self.config
 
     def save(self, *, fsync: bool = True) -> None:
@@ -703,6 +835,7 @@ class KeyStore:
             _atomic_write_bytes(self.path, raw_bytes, mode=0o600, fsync=True)
             self._last_saved_raw = raw_bytes
             self._last_saved_fsynced = True
+            self.persist_seq_iv(1, keys["iv_index"], fsync=True)
             return keys
 
     def set_mesh_keys(
@@ -769,19 +902,36 @@ class KeyStore:
                 _atomic_write_bytes(self.path, raw_bytes, mode=0o600, fsync=True)
                 self._last_saved_raw = raw_bytes
                 self._last_saved_fsynced = True
+            self.persist_seq_iv(seq_val, iv_val, fsync=True)
             return result
 
     def persist_seq_iv(self, seq: int, iv_index: int, *, fsync: bool = False) -> None:
-        """Update persisted SEQ and IV index under store lock and flush outside `_lock`."""
+        """Persist SEQ and IV index to dedicated tiny journal without rewriting full `config.json`."""
         s_val = max(1, min(0xFFFFFF, int(seq)))
         iv_val = max(0, min(0xFFFFFFFF, int(iv_index)))
-        with self._lock:
-            m = self.config["mesh"]
-            if int(m.get("seq", 1)) == s_val and int(m.get("iv_index", 0)) == iv_val and not fsync:
+        with self._seq_write_lock:
+            with self._lock:
+                m = self.config["mesh"]
+                m["seq"] = s_val
+                m["iv_index"] = iv_val
+            if (
+                self._persisted_seq_iv == (s_val, iv_val)
+                and (not fsync or self._seq_fsynced)
+                and self.seq_path.exists()
+            ):
                 return
-            m["seq"] = s_val
-            m["iv_index"] = iv_val
-        self.save(fsync=fsync)
+            seq_bytes = _serialize_json_bytes({"iv_index": iv_val, "seq": s_val})
+            if (
+                self._last_seq_raw == seq_bytes
+                and (not fsync or self._seq_fsynced)
+                and self.seq_path.exists()
+            ):
+                self._persisted_seq_iv = (s_val, iv_val)
+                return
+            _atomic_write_bytes(self.seq_path, seq_bytes, mode=0o600, fsync=fsync)
+            self._last_seq_raw = seq_bytes
+            self._seq_fsynced = bool(fsync)
+            self._persisted_seq_iv = (s_val, iv_val)
 
     def set_mqtt(self, cfg: dict[str, Any]) -> dict[str, Any]:
         """Validate, update, and persist MQTT bridge settings."""
@@ -855,41 +1005,7 @@ class KeyStore:
                                 prev_did = did_by_pri.get(int(dev_copy["pri_address"]), "")
                             prev = by_did.get(prev_did) if prev_did else None
                             if prev is not None:
-                                # Preserve existing secret dev_key & learned attributes when merging cloud/export rows
-                                if not dev_copy.get("dev_key") and prev.get("dev_key"):
-                                    dev_copy["dev_key"] = str(prev["dev_key"]).strip().lower()
-                                if not dev_copy.get("model") and prev.get("model"):
-                                    dev_copy["model"] = str(prev["model"]).strip()[:64]
-                                if not dev_copy.get("urn") and prev.get("urn"):
-                                    dev_copy["urn"] = str(prev["urn"]).strip()[:128]
-                                if int(dev_copy.get("pri_address") or 0) == 0 and int(prev.get("pri_address") or 0) > 0:
-                                    dev_copy["pri_address"] = int(prev["pri_address"])
-                                if int(dev_copy.get("ele_num") or 1) < int(prev.get("ele_num") or 1):
-                                    dev_copy["ele_num"] = int(prev["ele_num"])
-                                if int(dev_copy.get("pdid") or 0) <= 0 and int(prev.get("pdid") or 0) > 0:
-                                    dev_copy["pdid"] = int(prev["pdid"])
-                                if int(dev_copy.get("mesh_type") or 0) == 0 and int(prev.get("mesh_type") or 0) != 0:
-                                    dev_copy["mesh_type"] = int(prev["mesh_type"])
-                                if dev_copy.get("proto") == "auto" and prev.get("proto") in ("miot", "sig"):
-                                    dev_copy["proto"] = str(prev["proto"])
-                                if not dev_copy.get("room") and prev.get("room"):
-                                    dev_copy["room"] = str(prev["room"]).strip()[:64]
-                                prev_sn = _norm_split_names(prev.get("split_names"))
-                                new_sn = _norm_split_names(dev_copy.get("split_names"))
-                                merged_sn = {**prev_sn, **new_sn}
-                                if merged_sn:
-                                    dev_copy["split_names"] = merged_sn
-                                prev_rp = _norm_restore_prefs(prev.get("restore_prefs"))
-                                new_rp = _norm_restore_prefs(dev_copy.get("restore_prefs"))
-                                merged_rp = {**prev_rp, **new_rp}
-                                if merged_rp:
-                                    dev_copy["restore_prefs"] = merged_rp
-                                if is_group_address(int(dev_copy.get("pri_address") or 0)):
-                                    m_list = _norm_member_dids(
-                                        dev_copy.get("members") or dev_copy.get("member_dids") or prev.get("members")
-                                    )
-                                    if m_list:
-                                        dev_copy["members"] = m_list
+                                dev_copy = _merge_mesh_device_fields(prev, dev_copy, explicit_user_edit=False)
                                 old_mac = normalize_mac(str(prev.get("mac") or ""))
                                 if old_mac and did_by_mac.get(old_mac) == prev["did"]:
                                     did_by_mac.pop(old_mac, None)
@@ -962,6 +1078,11 @@ class KeyStore:
                 _atomic_write_bytes(self.path, raw_bytes, mode=0o600, fsync=True)
                 self._last_saved_raw = raw_bytes
                 self._last_saved_fsynced = True
+            self.persist_seq_iv(
+                max(1, int(self.config["mesh"].get("seq") or 1)),
+                max(0, int(self.config["mesh"].get("iv_index") or 0)),
+                fsync=True,
+            )
             return parsed
 
     def upsert_proxy(
@@ -1028,6 +1149,7 @@ class KeyStore:
         with self._lock:
             m = self.config["mesh"]
             cur = max(1, int(m.get("seq") or 1))
+            iv_val = max(0, min(0xFFFFFFFF, int(m.get("iv_index", 0) or 0)))
             changed = bool(m.get("net_key") and m.get("app_key"))
             if changed:
                 bumped = min(0xFFFFFF, cur + max(1, int(stride)))
@@ -1036,7 +1158,7 @@ class KeyStore:
             else:
                 res = cur
         if changed:
-            self.save()
+            self.persist_seq_iv(res, iv_val, fsync=True)
         return res
 
     def _collect_used_unicast_locked(
@@ -1101,7 +1223,9 @@ class KeyStore:
 
             self.config["mesh"]["unicast_address"] = chosen
             self.config["mesh"]["seq"] = 1
+            cur_iv = max(0, min(0xFFFFFFFF, int(self.config["mesh"].get("iv_index", 0) or 0)))
         self.save()
+        self.persist_seq_iv(1, cur_iv, fsync=True)
         return chosen
 
     def next_free_unicast_address(
@@ -1287,6 +1411,8 @@ class KeyStore:
                 members = _norm_member_dids(m_raw)
                 if members:
                     rec["members"] = members
+            if existing is not None:
+                rec = _merge_mesh_device_fields(existing, rec, explicit_user_edit=True)
             devs = [
                 d
                 for d in self.config["mesh"].get("devices", [])

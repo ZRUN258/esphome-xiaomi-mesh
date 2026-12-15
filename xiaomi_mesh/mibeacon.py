@@ -18,6 +18,8 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
 
+from . import protocol_core as _pc
+
 PASSIVE_BLE_SVC_UUIDS: tuple[int, ...] = (
     0xFCD2,
     0x181C,
@@ -920,15 +922,7 @@ class MiBeaconCounterTracker:
 
 def is_placeholder_beaconkey(raw: str | bytes | bytearray | memoryview | None) -> bool:
     """Return True if `raw` is a known Xiaomi Cloud all-zero or all-F placeholder beaconkey."""
-    if raw is None:
-        return False
-    if isinstance(raw, bytes):
-        return raw in _PLACEHOLDER_KEY_BYTES
-    if isinstance(raw, (bytearray, memoryview)):
-        return bytes(raw) in _PLACEHOLDER_KEY_BYTES
-    if isinstance(raw, str):
-        return raw.strip().lower() in _PLACEHOLDER_KEY_HEX
-    return False
+    return _pc.is_placeholder_beaconkey(raw)
 
 
 def decrypt_mibeacon(frame: MiBeaconFrame, beaconkey: bytes) -> tuple[bytes, int] | None:
@@ -950,7 +944,14 @@ def decrypt_mibeacon(frame: MiBeaconFrame, beaconkey: bytes) -> tuple[bytes, int
         ext_off = len(payload) - 7
         mv = memoryview(payload)
         full_cnt = _full_frame_cnt(frame.frame_cnt, payload, ext_off)
-        nonce = _ST_NONCE_V4.pack(frame.mac_le, frame.pdid, frame.frame_cnt, payload[ext_off : ext_off + 3])
+        nonce = _pc.build_mibeacon_v4_nonce(
+            frame.mac_le,
+            frame.pdid,
+            frame.frame_cnt,
+            payload[ext_off],
+            payload[ext_off + 1],
+            payload[ext_off + 2],
+        )
         ccm = _aesccm_v4(beaconkey)
         if ccm is None:
             return None
@@ -975,7 +976,19 @@ def decrypt_mibeacon(frame: MiBeaconFrame, beaconkey: bytes) -> tuple[bytes, int
         mv = memoryview(payload)
         ext = payload[ext_off : ext_off + 3]
         full_cnt = _full_frame_cnt(frame.frame_cnt, payload, ext_off)
-        iv = _ST_IV_V2.pack(0x01, frame.frame_ctrl, frame.pdid, frame.frame_cnt, ext, frame.mac_le[:5], b"\x00\x01")
+        iv = (
+            b"\x01"
+            + _pc.build_mibeacon_v2_nonce(
+                frame.frame_ctrl,
+                frame.pdid,
+                frame.frame_cnt,
+                ext[0],
+                ext[1],
+                ext[2],
+                frame.mac_le,
+            )
+            + b"\x00\x01"
+        )
         dec_ctx = cipher_cls(aes_algo, modes.CTR(iv)).decryptor()
         plain = dec_ctx.update(mv[:ext_off]) + dec_ctx.finalize()
         pos = 0
@@ -993,17 +1006,10 @@ def decrypt_mibeacon(frame: MiBeaconFrame, beaconkey: bytes) -> tuple[bytes, int
 
 def parse_mibeacon_objects(plaintext: bytes) -> list[MiBeaconObject]:
     """Decode TLV objects `[eid:u16le][len:u8][data:len]` from decrypted payload."""
-    out: list[MiBeaconObject] = []
-    pos = 0
-    n = len(plaintext)
-    while pos + 3 <= n:
-        eid, elen = _ST_TLV_HDR.unpack_from(plaintext, pos)
-        pos += 3
-        if pos + elen > n:
-            break
-        out.append(MiBeaconObject(eid=eid, edata=plaintext[pos : pos + elen]))
-        pos += elen
-    return out
+    return [
+        MiBeaconObject(eid=eid, edata=data)
+        for eid, data in _pc.parse_mibeacon_objects(plaintext, stop_on_zero_len=False)
+    ]
 
 
 def _emit_temp(out: list[_EID_ITEM], raw_temp: float, *, ndigits: int = 1) -> None:

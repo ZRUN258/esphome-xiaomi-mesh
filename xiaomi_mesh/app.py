@@ -165,6 +165,7 @@ class BridgeApp:
         self._reserved_seq: int = 0
         self._persisted_iv: int = int(self.store.config["mesh"].get("iv_index", 0))
         self._last_persist_ts: float = 0.0
+        self._last_meta_save_ts: float = 0.0
         self._sync_task: asyncio.Task | None = None
         self._spec_task: asyncio.Task | None = None
         self._self_heal_task: asyncio.Task | None = None
@@ -316,11 +317,15 @@ class BridgeApp:
             json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"),
             digest_size=16,
         ).digest()
+        now = time.monotonic()
         if not fsync and digest == self._last_saved_mesh_state_digest:
+            return
+        if not fsync and (now - self._last_meta_save_ts) < 60.0 and self._last_saved_mesh_state_digest is not None:
             return
         with contextlib.suppress(OSError):
             atomic_write_json(self._mesh_state_path, payload, mode=0o600, fsync=fsync)
             self._last_saved_mesh_state_digest = digest
+            self._last_meta_save_ts = now
             if seeds_out:
                 self._last_saved_proxy_seeds = {str(k): dict(v) for k, v in seeds_out.items()}
 
@@ -332,16 +337,22 @@ class BridgeApp:
             return
         seq_exhausted = self.mesh.seq > self._reserved_seq
         iv_changed = self.mesh.iv_index != self._persisted_iv
-        if seq_exhausted:
-            self._reserved_seq = min(0xFFFFFF, self.mesh.seq + _SEQ_BLOCK_RESERVE)
         if not force and not iv_changed and not seq_exhausted:
             return
-        target_seq = self.mesh.seq if self._stopping else max(self.mesh.seq, self._reserved_seq)
-        with contextlib.suppress(OSError):
+        target_reserved = (
+            min(0xFFFFFF, self.mesh.seq + _SEQ_BLOCK_RESERVE)
+            if seq_exhausted
+            else self._reserved_seq
+        )
+        target_seq = self.mesh.seq if self._stopping else max(self.mesh.seq, target_reserved)
+        try:
             self.store.persist_seq_iv(target_seq, self.mesh.iv_index, fsync=force or seq_exhausted or iv_changed)
-            self._persisted_seq = target_seq
-            self._persisted_iv = self.mesh.iv_index
-            self._last_persist_ts = now
+        except OSError:
+            return
+        self._reserved_seq = max(self._reserved_seq, target_reserved)
+        self._persisted_seq = target_seq
+        self._persisted_iv = self.mesh.iv_index
+        self._last_persist_ts = now
         if not force:
             self._save_mesh_state(fsync=False)
 

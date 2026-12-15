@@ -1,5 +1,5 @@
 name: ESPHome Xiaomi BLE Mesh
-version: "0.12.8"
+version: "0.12.9"
 slug: esphome_xiaomi_mesh
 description: Bridge Xiaomi BLE Mesh 1.0/2.0 & MiBeacon via standard ESPHome Bluetooth Proxies
 url: https://github.com/elvin-li/esphome-xiaomi-mesh

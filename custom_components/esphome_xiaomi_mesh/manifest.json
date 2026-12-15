@@ -13,5 +13,5 @@
     "cryptography>=41.0.0",
     "bleak-retry-connector>=3.4.0"
   ],
-  "version": "0.12.8"
+  "version": "0.12.9"
 }

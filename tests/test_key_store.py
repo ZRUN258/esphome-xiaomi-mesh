@@ -355,6 +355,89 @@ class TestKeyStore(unittest.TestCase):
                 self.assertEqual(spy_write.call_count, 1)
             self.assertNotEqual(ks._last_saved_raw, prev_raw)
 
+    def test_seq_journal_separation_and_failure_retry(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.json"
+            ks = KeyStore(cfg_path)
+            ks.generate_offline_mesh()
+            cfg_before = cfg_path.read_bytes()
+            inode_before = os.stat(cfg_path).st_ino
+
+            # Routine persist_seq_iv writes only seq_path and never rewrites full config.json
+            ks.persist_seq_iv(150, 7, fsync=True)
+            self.assertTrue(ks.seq_path.exists())
+            self.assertEqual(os.stat(cfg_path).st_ino, inode_before)
+            self.assertEqual(cfg_path.read_bytes(), cfg_before)
+
+            # Simulated disk failure must not advance _persisted_seq_iv watermark
+            with patch("xiaomi_mesh.key_store._atomic_write_bytes", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    ks.persist_seq_iv(4200, 7, fsync=True)
+            self.assertEqual(ks._persisted_seq_iv, (150, 7))
+
+            # Retry after recovery succeeds and survives KeyStore reload
+            ks.persist_seq_iv(4200, 7, fsync=True)
+            self.assertEqual(ks._persisted_seq_iv, (4200, 7))
+            ks_reloaded = KeyStore(cfg_path)
+            self.assertEqual(ks_reloaded.config["mesh"]["seq"], 4200)
+            self.assertEqual(ks_reloaded.config["mesh"]["iv_index"], 7)
+
+    def test_import_bundle_preserves_member_identity_capabilities_and_control(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ks = KeyStore(Path(td) / "config.json")
+            ks.generate_offline_mesh()
+            ks.upsert_mesh_device(
+                {
+                    "did": "1091735761",
+                    "name": "次卧灯带",
+                    "mac": "AA:BB:CC:DD:EE:01",
+                    "pdid": 3169,
+                    "model": "lemesh.light.wy0d02",
+                    "urn": "urn:miot-spec-v2:device:light:0000A001:lemesh-wy0d02:1",
+                    "pri_address": 0x0012,
+                    "ele_num": 2,
+                    "mesh_type": 3,
+                    "category": "rgb_light",
+                    "proto": "miot",
+                    "dev_key": "00112233445566778899aabbccddeeff",
+                    "room": "次卧",
+                }
+            )
+            ks.import_bundle(
+                {
+                    "devices": [
+                        {
+                            "did": "1091735761",
+                            "name": "Mesh 3169",
+                            "mac": "",
+                            "pdid": 0,
+                            "model": "miot.mesh.3169",
+                            "urn": "",
+                            "pri_address": 0,
+                            "ele_num": 1,
+                            "mesh_type": 0,
+                            "category": "switch",
+                            "proto": "auto",
+                            "dev_key": "",
+                            "room": "",
+                        }
+                    ]
+                }
+            )
+            devs = {d["did"]: d for d in ks.config["mesh"]["devices"]}
+            row = devs["1091735761"]
+            self.assertEqual(row["name"], "次卧灯带")
+            self.assertEqual(row["mac"], "AA:BB:CC:DD:EE:01")
+            self.assertEqual(row["model"], "lemesh.light.wy0d02")
+            self.assertEqual(row["room"], "次卧")
+            self.assertEqual(row["category"], "rgb_light")
+            self.assertEqual(row["proto"], "miot")
+            self.assertEqual(row["ele_num"], 2)
+            self.assertEqual(row["pri_address"], 0x0012)
+            self.assertEqual(row["dev_key"], "00112233445566778899aabbccddeeff")
+
 
 if __name__ == "__main__":
     unittest.main()
