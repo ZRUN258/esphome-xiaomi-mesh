@@ -32,13 +32,6 @@ import zlib
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, TypeAlias
 
-try:
-    import orjson as _orjson
-
-    _json_loads = _orjson.loads
-except ImportError:  # pragma: no cover
-    _json_loads = json.loads
-
 import bleak_retry_connector
 
 from bleak_retry_connector import BleakClientWithServiceCache as _BleakClientCls
@@ -2682,7 +2675,7 @@ class XiaomiMeshCoordinator:
             if kind in ("prop", "sig"):
                 siid = int(m["siid"])
                 piid = int(m["piid"])
-                val = _json_loads(m["value_json"])
+                val = m["value"]
                 dev.last_values[(siid, piid)] = val
                 props = [{"siid": siid, "piid": piid, "val": val}]
                 tx_meta = self._last_tx_meta.get(dev.did)
@@ -2712,7 +2705,7 @@ class XiaomiMeshCoordinator:
             else:
                 siid = int(m.get("siid") or 0)
                 eiid = int(m.get("eiid") or 0)
-                data_hex = str(_json_loads(m["value_json"]) or "")
+                data_hex = str(m["value"] or "")
                 ev_out = {"siid": siid, "eiid": eiid, "data_hex": data_hex}
                 dev.last_event = ev_out
                 self._notify_event_listeners(dev, ev_out)
@@ -2969,7 +2962,7 @@ class XiaomiMeshCoordinator:
             pre_cnt_rt = extract_mibeacon_frame_counter(frame)
             if pre_cnt_rt is not None:
                 put_lru(self._mibeacon_last_cnt, frame.mac, pre_cnt_rt, 512)
-            items_rt = [(str(m["key"]), _json_loads(m["value_json"])) for m in rt_muts]
+            items_rt = [(str(m["key"]), m["value"]) for m in rt_muts]
             if items_rt:
                 self._record_passive_items(frame.mac, items_rt)
             return

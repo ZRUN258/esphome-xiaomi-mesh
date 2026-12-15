@@ -2,9 +2,7 @@
 members = [
     "crates/mesh-nostd",
     "crates/esp32-ffi",
-    "crates/mesh-proto",
     "crates/catalog-store",
-    "crates/xiaomi-cloud-auth",
     "crates/py-bridge",
 ]
 resolver = "2"
@@ -16,19 +14,16 @@ license = "MIT"
 
 [workspace.dependencies]
 anyhow = "1"
-base64 = "0.22"
-catalog-engine = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "f04b78029ab3ee265bdc94ac762056586898a2d8" }
+catalog-engine = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "01d0566a86f0e9646f37c96fd6bb702b14aa70d0" }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 hex = "0.4"
-mesh-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "f04b78029ab3ee265bdc94ac762056586898a2d8" }
-protocols-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "f04b78029ab3ee265bdc94ac762056586898a2d8" }
+mesh-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "01d0566a86f0e9646f37c96fd6bb702b14aa70d0" }
+mesh-proto = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "01d0566a86f0e9646f37c96fd6bb702b14aa70d0" }
 pyo3 = { version = "0.22", features = ["extension-module", "abi3-py312"] }
-rand = "0.8"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "gzip", "cookies", "json", "blocking"] }
 rustc-hash = "2.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-url = "2"
+xiaomi-cloud-auth = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "01d0566a86f0e9646f37c96fd6bb702b14aa70d0" }
 
 [profile.release]
 opt-level = 3

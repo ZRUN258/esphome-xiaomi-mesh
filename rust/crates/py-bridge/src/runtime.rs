@@ -2,7 +2,7 @@
 
 use mesh_proto::access::MiotValue;
 use mesh_proto::runtime_core::{
-    mac_str_to_u64, CommandKind, CoalescedEntry, MeshRuntimeCore, NativeMutation,
+    mac_str_to_u64, CommandKind, CoalescedEntry, MeshRuntimeCore, MutationValue, NativeMutation,
     PreparedBatchNative, DEFAULT_SEQ_BLOCK_STEP,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -45,6 +45,21 @@ fn batch_to_py(py: Python<'_>, batch: PreparedBatchNative, with_pending_flag: bo
     Ok(d.into())
 }
 
+fn mutation_val_to_py(py: Python<'_>, val: MutationValue) -> PyResult<PyObject> {
+    Ok(match val {
+        MutationValue::Bool(b) => b.into_py(py),
+        MutationValue::UInt(u) => u.into_py(py),
+        MutationValue::Int(i) => i.into_py(py),
+        MutationValue::Float(f) => f.into_py(py),
+        MutationValue::Str(s) => s.as_ref().into_py(py),
+        MutationValue::Bytes(bs) => hex::encode(&bs).into_py(py),
+        MutationValue::RawJson(s) => {
+            let loads = py.import_bound(intern!(py, "json"))?.getattr(intern!(py, "loads"))?;
+            loads.call1((s,))?.into_py(py)
+        }
+    })
+}
+
 fn mutations_to_py(py: Python<'_>, muts: Vec<NativeMutation>) -> PyResult<PyObject> {
     if muts.is_empty() {
         return Ok(PyTuple::empty_bound(py).into());
@@ -58,7 +73,7 @@ fn mutations_to_py(py: Python<'_>, muts: Vec<NativeMutation>) -> PyResult<PyObje
     let k_piid = intern!(py, "piid");
     let k_eiid = intern!(py, "eiid");
     let k_key = intern!(py, "key");
-    let k_value_json = intern!(py, "value_json");
+    let k_value = intern!(py, "value");
     let k_component = intern!(py, "component");
     let k_rssi = intern!(py, "rssi");
     let k_proxy_id = intern!(py, "proxy_id");
@@ -74,7 +89,7 @@ fn mutations_to_py(py: Python<'_>, muts: Vec<NativeMutation>) -> PyResult<PyObje
         d.set_item(k_piid, m.piid)?;
         d.set_item(k_eiid, m.eiid)?;
         d.set_item(k_key, m.key.as_ref())?;
-        d.set_item(k_value_json, m.val_json)?;
+        d.set_item(k_value, mutation_val_to_py(py, m.value)?)?;
         d.set_item(k_component, m.component)?;
         d.set_item(k_rssi, m.rssi)?;
         d.set_item(k_proxy_id, m.proxy_id.as_ref())?;

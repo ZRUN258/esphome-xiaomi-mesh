@@ -1,12 +1,12 @@
 {
   "loc": {
-    "custom_components_python_loc": 31817,
+    "custom_components_python_loc": 31810,
     "xiaomi_mesh_python_loc": 35211,
-    "total_python_loc": 67028,
-    "rust_loc": 8291
+    "total_python_loc": 67021,
+    "rust_loc": 2864
   },
   "mount_50_devices": {
-    "mount_time_ms": 10.89,
+    "mount_time_ms": 5.82,
     "heap_net_kb": 264.22,
     "heap_peak_kb": 306.38,
     "catalog_io_reads": 0,
@@ -14,10 +14,10 @@
   },
   "storm_20k_adv": {
     "frames": 20000,
-    "elapsed_ms": 21.44,
-    "batch_elapsed_ms": 28.8,
-    "python_adapter_ms": 121.71,
-    "heap_peak_kb": 6.55,
+    "elapsed_ms": 19.85,
+    "batch_elapsed_ms": 22.37,
+    "python_adapter_ms": 123.35,
+    "heap_peak_kb": 6.51,
     "python_heap_peak_kb": 4.53,
     "emitted_mutations": 20001,
     "backend": "rust",
@@ -37,8 +37,8 @@
       "emitted_notifications": 20001
     },
     "multi_proxy_12k": {
-      "elapsed_ms": 4.66,
-      "batch_elapsed_ms": 3.68,
+      "elapsed_ms": 4.6,
+      "batch_elapsed_ms": 3.69,
       "semantic_parity": true,
       "ingested": 12000,
       "auth_ok": 2000,
@@ -50,6 +50,6 @@
   },
   "mesh_crypto_10k": {
     "cycles": 10000,
-    "elapsed_ms": 41.23
+    "elapsed_ms": 40.66
   }
 }

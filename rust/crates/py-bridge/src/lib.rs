@@ -104,7 +104,7 @@ fn native_build_info(py: Python<'_>) -> PyResult<PyObject> {
     d.set_item("core_rev", resolved_core_rev())?;
     d.set_item("host_rev", env!("HOST_GIT_REV"))?;
     d.set_item("bridge_api_version", mesh_core::BRIDGE_API_VERSION)?;
-    d.set_item("catalog_format", "UHCB-v1")?;
+    d.set_item("catalog_format", "UHCB-v2")?;
     d.set_item(
         "features",
         vec!["mesh-proto", "catalog-rodata", "rustls-cloud", "panic-unwind"],

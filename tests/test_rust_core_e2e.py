@@ -204,6 +204,8 @@ class TestRustCoreEndToEnd(unittest.IsolatedAsyncioTestCase):
             ("p0", mac, -55, 0xFE95, _build_mibeacon_v4(2, key16, temp_raw=232), 2000),
         ])
         self.assertEqual(len(bat_muts), 3)  # frame 1 emits temp+hum, frame 2 emits temp (hum filtered)
+        self.assertIn("value", bat_muts[0])
+        self.assertNotIn("value_json", bat_muts[0])
         self.assertEqual(rt_bat.diagnostics_snapshot()["ble_engine_duplicates"], 1)
 
         def _varint(v: int) -> bytes:
@@ -290,7 +292,7 @@ class TestRustCoreEndToEnd(unittest.IsolatedAsyncioTestCase):
         info = native.native_build_info()
         self.assertNotIn(ver, ("", "0.1.0"))
         self.assertNotIn(info["core_rev"], ("", "0.1.0", "unknown"))
-        self.assertEqual(info["catalog_format"], "UHCB-v1")
+        self.assertEqual(info["catalog_format"], "UHCB-v2")
         self.assertEqual(info["abi"], "abi3-py312")
 
         so_path = str(next((_REPO_ROOT / "custom_components" / "esphome_xiaomi_mesh" / "_native").glob("*.abi3.so")))
