@@ -19,6 +19,7 @@ import voluptuous as vol
 
 from .const import DOMAIN, PLATFORMS, SERVICE_SEND_GROUP_COMMAND
 from .core import (
+    MeshSeqJournal,
     RUNTIME_STORE_VERSION,
     XiaomiMeshConfigEntry,
     XiaomiMeshCoordinator,
@@ -331,8 +332,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: XiaomiMeshConfigEntry) 
 async def async_remove_entry(hass: HomeAssistant, entry: XiaomiMeshConfigEntry) -> None:
     """Clean up runtime storage when the integration entry is deleted."""
     _RELOAD_LOCKS.pop(entry.entry_id, None)
-    store: Store[dict] = Store(hass, RUNTIME_STORE_VERSION, runtime_store_key(entry.entry_id))
+    key = runtime_store_key(entry.entry_id)
+    store: Store[dict] = Store(hass, RUNTIME_STORE_VERSION, key)
     await store.async_remove()
+    await MeshSeqJournal(hass, key).async_remove()
 
 
 async def async_remove_config_entry_device(

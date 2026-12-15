@@ -12,6 +12,7 @@ from ._entity_base import (
     strip_device_identifiers_from_config,
     update_config_entry_data,
 )
+from ._seq_store import MeshSeqJournal, SeqJournalCorruptError
 from .coordinator import (
     RUNTIME_STORE_VERSION,
     XiaomiMeshConfigEntry,
@@ -20,7 +21,9 @@ from .coordinator import (
 )
 
 __all__ = [
+    "MeshSeqJournal",
     "RUNTIME_STORE_VERSION",
+    "SeqJournalCorruptError",
     "XiaomiMeshConfigEntry",
     "XiaomiMeshCoordinator",
     "hub_device_info",

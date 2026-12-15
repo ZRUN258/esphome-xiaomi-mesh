@@ -1168,12 +1168,12 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         m_keys = list(manifest.keys())
         self.assertEqual(m_keys[:2], ["domain", "name"])
         self.assertEqual(m_keys[2:], sorted(m_keys[2:]), "manifest.json keys after domain/name must be sorted")
-        self.assertEqual(manifest["version"], "0.12.9")
+        self.assertEqual(manifest["version"], "0.12.10")
         self.assertEqual(manifest["dependencies"], [])
         self.assertIn("bluetooth", manifest["after_dependencies"])
-        self.assertIn('version = "0.12.9"', (root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('__version__ = "0.12.9"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
-        self.assertIn('version: "0.12.9"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.12.10"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('__version__ = "0.12.10"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn('version: "0.12.10"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
         deploy_mod = importlib.import_module("xiaomi_mesh.deploy_gen")
         adv_dir = root / "esphome" / "components" / "xiaomi_mesh_adv"
         for fname, embedded in deploy_mod._EMBEDDED_COMPONENT_FILES.items():
@@ -3406,24 +3406,17 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
 
             # 4. mesh_beacon with unchanged iv_index does NOT force .storage disk write
             save_calls = 0
-            delay_save_calls = 0
             orig_save = coord._store.async_save
-            orig_delay_save = coord._store.async_delay_save
 
             async def _spy_save(data: Any) -> None:
                 nonlocal save_calls
                 save_calls += 1
                 await orig_save(data)
 
-            def _spy_delay_save(data_func: Any, delay: float = 0.0) -> None:
-                nonlocal delay_save_calls
-                delay_save_calls += 1
-                orig_delay_save(data_func, delay=delay)
-
             coord._store.async_save = _spy_save  # type: ignore[method-assign]
-            coord._store.async_delay_save = _spy_delay_save  # type: ignore[method-assign]
             coord._pending_store_flush = False
             coord._runtime_dirty = False
+            coord._cancel_pending_store_save()
 
             def _make_beacon(iv_val: int) -> bytes:
                 body13 = bytes([0x00]) + coord.mesh.network_id + struct.pack(">I", iv_val)
@@ -3451,10 +3444,10 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
 
             self.assertEqual(coord.mesh.iv_index, 5)
             self.assertEqual(save_calls, 0)
-            self.assertEqual(delay_save_calls, 0)
+            self.assertIsNone(coord._runtime_save_timer)
             self.assertFalse(coord._pending_store_flush)
 
-            # Advancing iv_index to 6 schedules a forced store flush
+            # Advancing iv_index to 6 schedules a save timer without prematurely claiming _persisted_iv == 6
             new_beacon = _make_beacon(6)
             coord._ingest_ha_service_info(
                 SimpleNamespace(
@@ -3470,7 +3463,9 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
                 include_raw=True,
             )
             self.assertEqual(coord.mesh.iv_index, 6)
-            self.assertEqual(delay_save_calls, 1)
+            self.assertTrue(coord._pending_store_flush)
+            self.assertIsNotNone(coord._runtime_save_timer)
+            await coord.async_save_runtime_state()
             self.assertEqual(coord._persisted_iv, 6)
         finally:
             await cc.async_unload_entry(hass, entry)
@@ -4055,29 +4050,24 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         of_inst = cf_mod.EspHomeXiaomiMeshOptionsFlow()
         self.assertIsNone(of_inst.async_remove())
 
-        # 2. Store delay-save listeners cleaned when digest short-circuits & on unload; _elect_ha_adv_roles memoizes slugs
+        # 2. Scheduled save timer cancelled when digest short-circuits (no private Store attrs); _elect_ha_adv_roles memoizes slugs
         hass = _FakeHass(asyncio.get_running_loop())
         entry = ha_ce.ConfigEntry("entry_v0126", {const.CONF_NET_KEY: "00" * 16, const.CONF_APP_KEY: "11" * 16})
         coord = coord_mod.XiaomiMeshCoordinator(hass, entry)
-        cleanup_delay_calls = 0
-        cleanup_final_calls = 0
-
-        def _cd() -> None:
-            nonlocal cleanup_delay_calls
-            cleanup_delay_calls += 1
-
-        def _cf() -> None:
-            nonlocal cleanup_final_calls
-            cleanup_final_calls += 1
-
-        coord._store._async_cleanup_delay_listener = _cd  # type: ignore[attr-defined]
-        coord._store._async_cleanup_final_write_listener = _cf  # type: ignore[attr-defined]
-        coord._store._data = {"stale": 1}  # type: ignore[attr-defined]
+        coord._running = True
+        coord._runtime_dirty = True
+        coord._schedule_runtime_save()
+        self.assertIsNotNone(coord._runtime_save_timer)
         await coord.async_save_runtime_state()
-        await coord.async_save_runtime_state()  # digest matches -> early return + cleanup
-        self.assertEqual(cleanup_delay_calls, 1)
-        self.assertEqual(cleanup_final_calls, 1)
-        self.assertIsNone(coord._store._data)  # type: ignore[attr-defined]
+        self.assertIsNone(coord._runtime_save_timer)
+        coord._schedule_runtime_save(force=True)
+        self.assertIsNotNone(coord._runtime_save_timer)
+        await coord.async_save_runtime_state()  # digest matches -> early return + timer cleanup
+        self.assertIsNone(coord._runtime_save_timer)
+        coord_src = Path(coord_mod.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("_async_cleanup_delay_listener", coord_src)
+        self.assertNotIn("_async_cleanup_final_write_listener", coord_src)
+        self.assertNotIn("._data", coord_src)
 
         # Memoization inside _elect_ha_adv_roles calls _ha_source_slugs once per unique ha_src
         hass.services.registered["esphome"] = {
@@ -4181,22 +4171,18 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
 
                 coord._pending_store_flush = False
                 coord._runtime_dirty = False
-                delay_calls = 0
-                orig_delay = coord._store.async_delay_save
-
-                def _spy_delay(fn: Any, delay: float = 0.0) -> None:
-                    nonlocal delay_calls
-                    delay_calls += 1
-                    orig_delay(fn, delay=delay)
-
-                coord._store.async_delay_save = _spy_delay  # type: ignore[method-assign]
+                coord._cancel_pending_store_save()
                 coord.mesh.seq += 10
                 coord._schedule_runtime_save()
-                self.assertEqual(delay_calls, 0)
+                self.assertIsNone(coord._runtime_save_timer)
+                self.assertFalse(coord._pending_store_flush)
 
                 coord.mesh.seq = initial_reserved + 1
                 coord._schedule_runtime_save()
-                self.assertEqual(delay_calls, 1)
+                self.assertIsNotNone(coord._runtime_save_timer)
+                self.assertTrue(coord._pending_store_flush)
+                # Confirmed _reserved_seq advances only after confirmed async_save_runtime_state
+                await coord.async_save_runtime_state()
                 self.assertEqual(coord._reserved_seq, coord.mesh.seq + coord_mod._SEQ_BLOCK_RESERVE)
 
                 # 2. Q16.16 Number entity round-trip + PowerStrip outlet detection

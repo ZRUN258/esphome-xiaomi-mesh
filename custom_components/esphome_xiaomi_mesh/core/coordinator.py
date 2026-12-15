@@ -144,6 +144,7 @@ from ..mesh._mibeacon import (
 from ..mesh._miot_spec import query_props_for_device
 from ._bundle import HEX24_OR_32_RE, VALID_CATEGORIES, _norm_split_names
 from ._entity_base import strip_device_identifiers_from_config, update_config_entry_data
+from ._seq_store import MeshSeqJournal
 
 XiaomiMeshConfigEntry: TypeAlias = ConfigEntry["XiaomiMeshCoordinator"]
 
@@ -278,9 +279,15 @@ class XiaomiMeshCoordinator:
         self.entry = entry
         self.mesh = MeshEngine()
         self.spec_registry = MiotSpecRegistry()
+        store_key = runtime_store_key(entry.entry_id)
         self._store: Store[dict[str, Any]] = Store(
-            hass, RUNTIME_STORE_VERSION, runtime_store_key(entry.entry_id)
+            hass, RUNTIME_STORE_VERSION, store_key
         )
+        self._seq_journal = MeshSeqJournal(hass, store_key)
+        self._runtime_save_timer: asyncio.TimerHandle | None = None
+        self._runtime_save_task: asyncio.Task | None = None
+        self._runtime_save_lock: asyncio.Lock | None = None
+        self._runtime_save_fsync: bool = False
         # Targeted listener fan-out: global listeners + discovery/hub listeners + per-did + per-mac buckets
         self._listeners: list[Callable[[], None]] = []
         self._discovery_listeners: list[Callable[[], None]] = []
@@ -801,16 +808,50 @@ class XiaomiMeshCoordinator:
         ).encode("utf-8")
         return hashlib.blake2b(raw, digest_size=16).digest()
 
-    def _serialize_runtime_state(self, *, update_digest: bool = True) -> dict[str, Any]:
-        self._pending_store_flush = False
-        self._runtime_dirty = False
-        persisted_seq = (
-            max(self.mesh.seq, self._reserved_seq)
-            if (self.mesh.keys_ready and self._running)
-            else self.mesh.seq
-        )
-        self._persisted_seq = persisted_seq
-        self._persisted_iv = self.mesh.iv_index
+    def _ensure_runtime_save_primitives(self) -> asyncio.Lock:
+        if getattr(self, "_seq_journal", None) is None:
+            store_key = getattr(self._store, "key", None) or runtime_store_key(self.entry.entry_id)
+            self._seq_journal = MeshSeqJournal(self.hass, str(store_key))
+        if not hasattr(self, "_persisted_iv"):
+            self._persisted_iv = int(getattr(self.mesh, "iv_index", 0) or 0)
+        if not hasattr(self, "_runtime_save_timer"):
+            self._runtime_save_timer = None
+        if not hasattr(self, "_runtime_save_task"):
+            self._runtime_save_task = None
+        if not hasattr(self, "_runtime_save_fsync"):
+            self._runtime_save_fsync = False
+        lock = getattr(self, "_runtime_save_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._runtime_save_lock = lock
+        return lock
+
+    def _desired_runtime_seq_targets(self) -> tuple[int, int, int]:
+        cur_seq = max(1, int(self.mesh.seq))
+        cur_iv = max(0, int(self.mesh.iv_index))
+        cur_reserved = int(getattr(self, "_reserved_seq", 0) or 0)
+        if self.mesh.keys_ready and self._running:
+            if cur_reserved <= 0 or cur_seq > cur_reserved:
+                target_reserved = min(0xFFFFFF, cur_seq + _SEQ_BLOCK_RESERVE)
+            else:
+                target_reserved = cur_reserved
+            target_seq = max(cur_seq, target_reserved)
+            return target_seq, cur_iv, target_reserved
+        return cur_seq, cur_iv, cur_reserved
+
+    def _serialize_runtime_state(
+        self,
+        *,
+        update_digest: bool = False,
+        seq_override: int | None = None,
+        iv_override: int | None = None,
+    ) -> dict[str, Any]:
+        if seq_override is None or iv_override is None:
+            calc_seq, calc_iv, _ = self._desired_runtime_seq_targets()
+        else:
+            calc_seq, calc_iv = seq_override, iv_override
+        persisted_seq = int(calc_seq) if seq_override is None else int(seq_override)
+        persisted_iv = int(calc_iv) if iv_override is None else int(iv_override)
         dev_meta: dict[str, dict[str, Any]] = {}
         auto_devs: list[dict[str, Any]] = []
         for dev in self.mesh.devices_by_did.values():
@@ -877,7 +918,7 @@ class XiaomiMeshCoordinator:
         payload = {
             "scope": self._scope_fingerprint,
             "seq": persisted_seq,
-            "iv_index": self.mesh.iv_index,
+            "iv_index": persisted_iv,
             "devices": dev_meta,
             "auto_devices": auto_devs,
             "suppressed_dids": sorted(self.suppressed_dids),
@@ -902,36 +943,89 @@ class XiaomiMeshCoordinator:
         return payload
 
     def _cancel_pending_store_save(self) -> None:
-        cleanup_delay = getattr(self._store, "_async_cleanup_delay_listener", None)
-        if callable(cleanup_delay):
+        timer = getattr(self, "_runtime_save_timer", None)
+        if timer is not None:
+            self._runtime_save_timer = None
             with contextlib.suppress(Exception):
-                cleanup_delay()
-        if not getattr(self.hass, "is_stopping", False):
-            cleanup_final = getattr(self._store, "_async_cleanup_final_write_listener", None)
-            if callable(cleanup_final):
-                with contextlib.suppress(Exception):
-                    cleanup_final()
-            if hasattr(self._store, "_data"):
-                with contextlib.suppress(Exception):
-                    self._store._data = None
+                timer.cancel()
+        self._runtime_save_fsync = False
 
-    async def async_save_runtime_state(self) -> None:
-        """Persist current runtime state (Mesh seq/devices and seen MiBeacon keys) to HA Store."""
-        self._persisted_seq = (
-            max(self.mesh.seq, self._reserved_seq)
-            if (self.mesh.keys_ready and self._running)
-            else self.mesh.seq
-        )
-        self._persisted_iv = self.mesh.iv_index
-        self._runtime_dirty = False
-        self._pending_store_flush = False
-        payload = self._serialize_runtime_state(update_digest=False)
-        digest = self._runtime_state_digest(payload)
-        if self._last_saved_runtime_digest is not None and digest == self._last_saved_runtime_digest:
-            self._cancel_pending_store_save()
+    @callback
+    def _on_runtime_save_timer(self) -> None:
+        self._runtime_save_timer = None
+        fsync = bool(getattr(self, "_runtime_save_fsync", False))
+        self._runtime_save_fsync = False
+        existing = getattr(self, "_runtime_save_task", None)
+        if existing is not None and not existing.done():
+            self._pending_store_flush = True
             return
-        await self._store.async_save(payload)
-        self._last_saved_runtime_digest = digest
+        task = self.hass.async_create_background_task(
+            self._async_flush_scheduled_save(fsync=fsync),
+            name=f"esphome_xiaomi_mesh_save_{self.entry.entry_id}",
+        )
+        self._runtime_save_task = task
+
+    async def _async_flush_scheduled_save(self, *, fsync: bool = False) -> None:
+        try:
+            await self.async_save_runtime_state(fsync=fsync)
+        except OSError as exc:
+            _LOGGER.warning("Failed to persist Xiaomi Mesh runtime SEQ state: %s", exc)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _LOGGER.debug("Scheduled runtime state save failed: %s", exc)
+
+    async def async_save_runtime_state(self, *, fsync: bool = True) -> None:
+        """Persist critical SEQ/IV via confirmed executor journal and runtime caches to HA Store."""
+        lock = self._ensure_runtime_save_primitives()
+        async with lock:
+            target_seq, target_iv, target_reserved = self._desired_runtime_seq_targets()
+            payload = self._serialize_runtime_state(
+                update_digest=False,
+                seq_override=target_seq,
+                iv_override=target_iv,
+            )
+            if self.mesh.keys_ready:
+                try:
+                    journal_written = await self._seq_journal.async_save(
+                        seq=target_seq,
+                        iv_index=target_iv,
+                        scope=self._scope_fingerprint,
+                        fsync=fsync,
+                    )
+                except OSError:
+                    self._runtime_dirty = True
+                    self._pending_store_flush = False
+                    raise
+                if journal_written:
+                    self._persisted_seq = target_seq
+                    self._persisted_iv = target_iv
+                    if self._running and target_reserved > self._reserved_seq:
+                        self._reserved_seq = target_reserved
+
+            digest = self._runtime_state_digest(payload)
+            if self._last_saved_runtime_digest is not None and digest == self._last_saved_runtime_digest:
+                self._cancel_pending_store_save()
+                self._runtime_dirty = False
+                self._pending_store_flush = False
+                return
+
+            try:
+                await self._store.async_save(payload)
+            except BaseException:
+                self._runtime_dirty = True
+                self._pending_store_flush = False
+                raise
+
+            if self.mesh.keys_ready and self._seq_journal.path is None:
+                self._persisted_seq = target_seq
+                self._persisted_iv = target_iv
+                if self._running and target_reserved > self._reserved_seq:
+                    self._reserved_seq = target_reserved
+            self._last_saved_runtime_digest = digest
+            self._runtime_dirty = False
+            self._pending_store_flush = False
+            self._cancel_pending_store_save()
 
     def _apply_saved_dev_meta(self, dev: MeshDevice, meta: dict[str, Any]) -> None:
         changed_dev = False
@@ -983,6 +1077,8 @@ class XiaomiMeshCoordinator:
             self.mesh.register_device(dev)
 
     async def _async_load_runtime_state(self) -> None:
+        self._ensure_runtime_save_primitives()
+        seq_journal_data = await self._seq_journal.async_load()
         stored = await self._store.async_load()
         if isinstance(stored, dict):
             raw_seeds = stored.get("proxy_seeds")
@@ -1052,14 +1148,6 @@ class XiaomiMeshCoordinator:
                 saved_dids = {d.did for d in self.mesh.devices_by_did.values() if d.saved}
                 self.suppressed_dids = {str(x) for x in raw_supp if x} - saved_dids
 
-            stored_iv = max(0, int(stored.get("iv_index") or 0))
-            stored_seq = max(1, int(stored.get("seq") or 1))
-            if stored_iv > base_iv:
-                base_iv = stored_iv
-                base_seq = stored_seq
-            elif stored_iv == base_iv:
-                base_seq = max(base_seq, stored_seq)
-
             saved_devs = stored.get("devices")
             if isinstance(saved_devs, dict):
                 for did, meta in saved_devs.items():
@@ -1121,36 +1209,60 @@ class XiaomiMeshCoordinator:
                     _restore_learned_rules(dev, meta.get("learned_rules"))
                     self.mesh.register_device(dev)
 
-        # Startup SEQ stride + block pre-reservation so crashes never trigger SIG Mesh replay drops
+        # Merge highest confirmed (iv_index, seq) across independent SEQ journal and HA Store
+        for candidate in (stored, seq_journal_data):
+            if not isinstance(candidate, dict):
+                continue
+            cand_scope = candidate.get("scope")
+            if cand_scope and cand_scope != self._scope_fingerprint:
+                continue
+            if candidate is stored and cand_scope != self._scope_fingerprint:
+                continue
+            cand_iv = max(0, int(candidate.get("iv_index") or 0))
+            cand_seq = max(1, int(candidate.get("seq") or 1))
+            if cand_iv > base_iv:
+                base_iv = cand_iv
+                base_seq = cand_seq
+            elif cand_iv == base_iv:
+                base_seq = max(base_seq, cand_seq)
+
+        # Startup SEQ stride + block pre-reservation confirmed before returning from load
         bumped = base_seq + _SEQ_STARTUP_STRIDE
         if bumped > 0xFFFFFF:
             bumped = 0xFFFFFF
         self.mesh.iv_index = base_iv
         self.mesh.seq = max(1, bumped)
-        self._reserved_seq = min(0xFFFFFF, self.mesh.seq + _SEQ_BLOCK_RESERVE)
-        self._persisted_seq = max(self.mesh.seq, self._reserved_seq)
-        self._persisted_iv = self.mesh.iv_index
-        await self._store.async_save(self._serialize_runtime_state())
+        self._reserved_seq = 0
+        await self.async_save_runtime_state(fsync=True)
 
     @callback
     def _schedule_runtime_save(self, *, force: bool = False) -> None:
         if not self._running:
             return
+        self._ensure_runtime_save_primitives()
         if not self.mesh.keys_ready and not self._runtime_dirty and not force:
             return
         seq_exhausted = self.mesh.keys_ready and self.mesh.seq > self._reserved_seq
         iv_changed = self.mesh.iv_index != self._persisted_iv
-        if seq_exhausted:
-            self._reserved_seq = min(0xFFFFFF, self.mesh.seq + _SEQ_BLOCK_RESERVE)
         if not force and not iv_changed and not self._runtime_dirty and not seq_exhausted:
             return
-        if self._pending_store_flush and not seq_exhausted and not force:
+        urgent = bool(seq_exhausted or iv_changed or force)
+        if urgent:
+            self._runtime_save_fsync = True
+        if self._pending_store_flush and not urgent:
             return
         self._pending_store_flush = True
-        self._store.async_delay_save(
-            self._serialize_runtime_state,
-            delay=0.5 if seq_exhausted else 10.0,
-        )
+        if urgent and self._runtime_save_timer is not None:
+            with contextlib.suppress(Exception):
+                self._runtime_save_timer.cancel()
+            self._runtime_save_timer = None
+        if self._runtime_save_timer is None:
+            loop = getattr(self.hass, "loop", None)
+            if loop is not None and hasattr(loop, "call_later"):
+                self._runtime_save_timer = loop.call_later(
+                    0.5 if urgent else 10.0,
+                    self._on_runtime_save_timer,
+                )
 
     @property
     def discovered_unsaved_devices(self) -> list[MeshDevice]:
@@ -1676,6 +1788,15 @@ class XiaomiMeshCoordinator:
         self._last_watched_info.clear()
         self._gatt_wake = None
 
+        self._cancel_pending_store_save()
+        in_flight_save = getattr(self, "_runtime_save_task", None)
+        if in_flight_save is not None:
+            self._runtime_save_task = None
+            if not in_flight_save.done():
+                in_flight_save.cancel()
+                with contextlib.suppress(BaseException):
+                    await in_flight_save
+
         if (
             self.mesh.keys_ready
             or self._runtime_dirty
@@ -1684,7 +1805,7 @@ class XiaomiMeshCoordinator:
             or self._mibeacon_dynamic_migrated
         ):
             with contextlib.suppress(Exception):
-                await self.async_save_runtime_state()
+                await self.async_save_runtime_state(fsync=True)
         self._cancel_pending_store_save()
 
     def _record_cand_failure(self, mac: str) -> None:
@@ -4622,10 +4743,7 @@ class XiaomiMeshCoordinator:
             self._suppress_reload = False
 
         if self.mesh.keys_ready:
-            self._persisted_seq = self.mesh.seq
-            self._persisted_iv = self.mesh.iv_index
-            self._runtime_dirty = False
-            await self._store.async_save(self._serialize_runtime_state())
+            await self.async_save_runtime_state()
         self._schedule_room_assignment(delay_s=0.5)
         self._notify_listeners(did=did)
         return True

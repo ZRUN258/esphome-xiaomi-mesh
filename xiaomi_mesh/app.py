@@ -194,7 +194,9 @@ class BridgeApp:
 
         # Crash-safe startup SEQ stride bump so an abrupt reboot never triggers SIG Mesh replay drops
         if self.store.config["mesh"].get("net_key") and self.store.config["mesh"].get("app_key"):
-            self._persisted_seq = self.store.advance_seq_stride(_SEQ_STARTUP_STRIDE)
+            confirmed_seq = self.store.advance_seq_stride(_SEQ_STARTUP_STRIDE)
+            self._persisted_seq = confirmed_seq
+            self._persisted_iv = int(self.store.config["mesh"].get("iv_index", 0))
 
         self.reload_mesh_config()
 
@@ -329,30 +331,56 @@ class BridgeApp:
             if seeds_out:
                 self._last_saved_proxy_seeds = {str(k): dict(v) for k, v in seeds_out.items()}
 
+    def _commit_mesh_seq_iv(
+        self,
+        *,
+        target_seq: int,
+        target_iv: int,
+        target_reserved: int | None = None,
+        reset_reserved: bool = False,
+        fsync: bool = False,
+        propagate_error: bool = False,
+    ) -> bool:
+        """Persist SEQ/IV to disk and update confirmed watermarks ONLY on write success."""
+        try:
+            self.store.persist_seq_iv(target_seq, target_iv, fsync=fsync)
+        except OSError as exc:
+            if propagate_error:
+                raise
+            _LOGGER.warning("Failed to persist Mesh SEQ/IV (seq=%s iv=%s): %s", target_seq, target_iv, exc)
+            return False
+        if target_reserved is not None:
+            self._reserved_seq = (
+                target_reserved if reset_reserved else max(self._reserved_seq, target_reserved)
+            )
+        self._persisted_seq = target_seq
+        self._persisted_iv = target_iv
+        self._last_persist_ts = time.monotonic()
+        return True
+
     def _maybe_persist_mesh_state(self, *, force: bool = False) -> None:
-        now = time.monotonic()
         if force:
             self._save_mesh_state(fsync=True)
         if not self.mesh.keys_ready:
             return
-        seq_exhausted = self.mesh.seq > self._reserved_seq
+        seq_exhausted = self.mesh.seq > self._reserved_seq or self._reserved_seq <= 0
         iv_changed = self.mesh.iv_index != self._persisted_iv
-        if not force and not iv_changed and not seq_exhausted:
+        seq_unconfirmed = self.mesh.seq > self._persisted_seq
+        if not force and not iv_changed and not seq_exhausted and not seq_unconfirmed:
             return
         target_reserved = (
             min(0xFFFFFF, self.mesh.seq + _SEQ_BLOCK_RESERVE)
-            if seq_exhausted
+            if (seq_exhausted or self._reserved_seq <= 0)
             else self._reserved_seq
         )
         target_seq = self.mesh.seq if self._stopping else max(self.mesh.seq, target_reserved)
-        try:
-            self.store.persist_seq_iv(target_seq, self.mesh.iv_index, fsync=force or seq_exhausted or iv_changed)
-        except OSError:
+        if not self._commit_mesh_seq_iv(
+            target_seq=target_seq,
+            target_iv=self.mesh.iv_index,
+            target_reserved=target_reserved,
+            fsync=force or seq_exhausted or iv_changed or seq_unconfirmed,
+        ):
             return
-        self._reserved_seq = max(self._reserved_seq, target_reserved)
-        self._persisted_seq = target_seq
-        self._persisted_iv = self.mesh.iv_index
-        self._last_persist_ts = now
         if not force:
             self._save_mesh_state(fsync=False)
 
@@ -450,13 +478,23 @@ class BridgeApp:
             )
             if ok:
                 new_net = self.mesh.network_id != prev_net_id
-                if self._reserved_seq <= 0 or new_net or self.mesh.seq > self._reserved_seq:
-                    self._reserved_seq = min(0xFFFFFF, self.mesh.seq + _SEQ_BLOCK_RESERVE)
-                    target_seq = self.mesh.seq if self._stopping else max(self.mesh.seq, self._reserved_seq)
-                    with contextlib.suppress(OSError):
-                        self.store.persist_seq_iv(target_seq, self.mesh.iv_index, fsync=False)
-                    self._persisted_seq = target_seq
-                self._persisted_iv = self.mesh.iv_index
+                if new_net:
+                    self._reserved_seq = 0
+                if (
+                    self._reserved_seq <= 0
+                    or new_net
+                    or self.mesh.seq > self._reserved_seq
+                    or self.mesh.iv_index != self._persisted_iv
+                ):
+                    target_reserved = min(0xFFFFFF, self.mesh.seq + _SEQ_BLOCK_RESERVE)
+                    target_seq = self.mesh.seq if self._stopping else max(self.mesh.seq, target_reserved)
+                    self._commit_mesh_seq_iv(
+                        target_seq=target_seq,
+                        target_iv=self.mesh.iv_index,
+                        target_reserved=target_reserved,
+                        reset_reserved=new_net,
+                        fsync=False,
+                    )
         else:
             self.mesh.keys_ready = False
             self._reserved_seq = 0

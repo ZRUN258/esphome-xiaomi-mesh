@@ -467,6 +467,28 @@ class ProxyConfig:
         return f"{self.host}:{self.port}"
 
 
+def _proxy_config_equal(a: ProxyConfig, b: ProxyConfig) -> bool:
+    """Return True when two ProxyConfig instances carry identical effective fields."""
+    return (
+        a.host == b.host
+        and a.port == b.port
+        and a.noise_psk == b.noise_psk
+        and a.name == b.name
+        and a.enabled == b.enabled
+        and a.room == b.room
+    )
+
+
+def _proxy_config_connection_changed(a: ProxyConfig, b: ProxyConfig) -> bool:
+    """Return True when connection/authentication fields require restarting the proxy task."""
+    return (
+        a.host != b.host
+        or a.port != b.port
+        or a.noise_psk != b.noise_psk
+        or a.name != b.name
+    )
+
+
 @dataclass(slots=True)
 class ProxyCandidate:
     proxy_key: str
@@ -504,6 +526,7 @@ class ActiveGattSession:
     rssi: int = -75
     ema_rssi: float = -75.0
     last_tx_at: float = 0.0
+    generation: int = 0
 
 
 @dataclass(slots=True)
@@ -704,6 +727,10 @@ class EspHomeProxyPool:
         self._configs: dict[str, ProxyConfig] = {}
         self._clients: dict[str, EspHomeProxyClient] = {}
         self._tasks: dict[str, asyncio.Task] = {}
+        self._proxy_gen_seq: int = 0
+        self._proxy_generations: dict[str, int] = {}
+        self._client_generations: dict[str, int] = {}
+        self._session_generations: dict[str, int] = {}
         self._bg_tasks: set[asyncio.Task] = set()
         self._breakers: dict[str, ProxyCircuitBreaker] = {}
         self._proxy_health: dict[str, ProxyHealth] = {}
@@ -1250,18 +1277,55 @@ class EspHomeProxyPool:
         self._primary_key = self._session.proxy_key if self._session is not None else ""
         return self._session
 
+    def _next_proxy_generation(self, proxy_key: str) -> int:
+        self._proxy_gen_seq += 1
+        gen = self._proxy_gen_seq
+        self._proxy_generations[proxy_key] = gen
+        return gen
+
+    def _owns_proxy_generation(self, proxy_key: str, gen: int | None) -> bool:
+        if gen is None:
+            return proxy_key in self._configs
+        return self._proxy_generations.get(proxy_key) == gen
+
+    def _owns_client(
+        self,
+        proxy_key: str,
+        client: EspHomeProxyClient,
+        gen: int | None = None,
+    ) -> bool:
+        if self._clients.get(proxy_key) is not client:
+            return False
+        if gen is None:
+            return True
+        return (
+            self._proxy_generations.get(proxy_key) == gen
+            and self._client_generations.get(proxy_key) == gen
+        )
+
+    def _start_proxy_task(self, key: str, cfg: ProxyConfig) -> asyncio.Task:
+        gen = self._next_proxy_generation(key)
+        task = asyncio.create_task(
+            self._proxy_runner(cfg, gen=gen),
+            name=f"proxy-run-{key}",
+        )
+        self._tasks[key] = task
+        return task
+
     def _clear_session(
         self,
         *,
         proxy_key: str | None = None,
         notify: bool = True,
         promote: bool = True,
+        expected_gen: int | None = None,
     ) -> ActiveGattSession | None:
         if proxy_key is None:
             popped = self._session
             if popped is None and self._sessions:
                 popped = next(iter(self._sessions.values()))
             self._sessions.clear()
+            self._session_generations.clear()
             self._session = None
             self._primary_key = ""
             self._wake_gatt_manager()
@@ -1269,7 +1333,17 @@ class EspHomeProxyPool:
                 self._notify_gatt_disconnected()
             return popped
 
+        if expected_gen is not None:
+            sess_gen = self._session_generations.get(proxy_key)
+            proxy_gen = self._proxy_generations.get(proxy_key)
+            if sess_gen is not None:
+                if sess_gen != expected_gen:
+                    return None
+            elif proxy_gen != expected_gen:
+                return None
+
         popped = self._sessions.pop(proxy_key, None)
+        self._session_generations.pop(proxy_key, None)
         if self._session is not None and self._session.proxy_key == proxy_key:
             popped = popped or self._session
             self._session = None
@@ -1284,15 +1358,24 @@ class EspHomeProxyPool:
         return popped
 
     def set_proxies(self, proxies: list[ProxyConfig]) -> None:
-        """Replace configured proxies; starts/stops/restarts connection loops if running."""
+        """Replace configured proxies; retains equivalent configs and restarts modified tasks once."""
         old_map = self._configs
-        new_map = {p.key: p for p in proxies if p.enabled and p.host}
-        removed = set(old_map.keys()) - set(new_map.keys())
-        modified = {
-            k
-            for k, cfg in new_map.items()
-            if k in old_map and (old_map[k].noise_psk != cfg.noise_psk or old_map[k].name != cfg.name)
-        }
+        incoming = {p.key: p for p in proxies if p.enabled and p.host}
+        removed = set(old_map.keys()) - set(incoming.keys())
+        modified: set[str] = set()
+        new_map: dict[str, ProxyConfig] = {}
+        for k, cfg in incoming.items():
+            prev = old_map.get(k)
+            if prev is None:
+                new_map[k] = cfg
+            elif _proxy_config_equal(prev, cfg):
+                new_map[k] = prev
+            elif not _proxy_config_connection_changed(prev, cfg):
+                prev.room = cfg.room
+                new_map[k] = prev
+            else:
+                modified.add(k)
+                new_map[k] = cfg
         self._configs = new_map
         self._invalidate_cluster_cache()
 
@@ -1323,9 +1406,7 @@ class EspHomeProxyPool:
             self._stop_proxy_task(key)
         for key, cfg in new_map.items():
             if key not in self._tasks or self._tasks[key].done():
-                self._tasks[key] = asyncio.create_task(
-                    self._proxy_runner(cfg), name=f"proxy-run-{key}"
-                )
+                self._start_proxy_task(key, cfg)
 
     async def start(self) -> None:
         if self._running:
@@ -1333,14 +1414,13 @@ class EspHomeProxyPool:
         self._running = True
         self._gatt_wake = asyncio.Event()
         for key, cfg in list(self._configs.items()):
-            self._tasks[key] = asyncio.create_task(
-                self._proxy_runner(cfg), name=f"proxy-run-{key}"
-            )
+            self._start_proxy_task(key, cfg)
         self._manager_task = asyncio.create_task(self._gatt_manager_loop(), name="mesh-gatt-mgr")
 
     async def stop(self) -> None:
         self._running = False
         self._wake_gatt_manager()
+        self._proxy_generations.clear()
         old_sessions = self.active_sessions
         self._clear_session(notify=False)
         for sess in old_sessions:
@@ -1369,6 +1449,8 @@ class EspHomeProxyPool:
             self._snapshot_client_rtt(k, cl)
         clients = list(self._clients.values())
         self._clients.clear()
+        self._client_generations.clear()
+        self._session_generations.clear()
         if clients:
             await asyncio.gather(*(c.close() for c in clients), return_exceptions=True)
         self._gatt_wake = None
@@ -1383,19 +1465,25 @@ class EspHomeProxyPool:
             await client.close()
 
     def _stop_proxy_task(self, key: str) -> None:
+        self._proxy_generations.pop(key, None)
         sess = self._clear_session(proxy_key=key, notify=True)
         task = self._tasks.pop(key, None)
         if task is not None and not task.done():
             task.cancel()
+        self._client_generations.pop(key, None)
         client = self._clients.pop(key, None)
         if client is not None:
             ble_addr = sess.ble_addr_int if sess is not None else None
             self._spawn_bg(self._disconnect_and_close_client(client, ble_addr), name=f"proxy-close-{key}")
 
-    async def _proxy_runner(self, cfg: ProxyConfig) -> None:
+    async def _proxy_runner(self, cfg: ProxyConfig, gen: int | None = None) -> None:
+        if gen is None:
+            gen = self._proxy_generations.get(cfg.key)
+            if gen is None:
+                gen = self._next_proxy_generation(cfg.key)
         backoff = ConnectionBackoff(min_s=1.5, max_s=30.0, factor=1.8, spread=0.2, stable_s=15.0, settle_s=1.0)
         breaker = self._breaker_for(cfg.key)
-        while self._running and self._configs.get(cfg.key) is cfg:
+        while self._running and cfg.key in self._configs and self._owns_proxy_generation(cfg.key, gen):
             disc_ev = asyncio.Event()
             connected_at: float | None = None
             client = EspHomeProxyClient(
@@ -1404,22 +1492,41 @@ class EspHomeProxyPool:
                 noise_psk=cfg.noise_psk,
                 name=cfg.name or cfg.key,
             )
-            client._on_raw_adv = lambda _pname, adv, k=cfg.key, cl=client: self._on_client_raw_adv(k, cl, adv)
-            client._on_gatt_notify = lambda _pname, addr, handle, data, k=cfg.key, cl=client: self._on_client_gatt_notify(k, cl, addr, handle, data)
-            client._on_disconnect = lambda _pname, reason, k=cfg.key, ev=disc_ev, cl=client: self._on_client_disconnect(k, cl, reason, ev)
+            client._on_raw_adv = (
+                lambda _pname, adv, k=cfg.key, cl=client, g=gen: self._on_client_raw_adv(k, cl, adv, g)
+            )
+            client._on_gatt_notify = (
+                lambda _pname, addr, handle, data, k=cfg.key, cl=client, g=gen: self._on_client_gatt_notify(
+                    k, cl, addr, handle, data, g
+                )
+            )
+            client._on_disconnect = (
+                lambda _pname, reason, k=cfg.key, ev=disc_ev, cl=client, g=gen: self._on_client_disconnect(
+                    k, cl, reason, ev, g
+                )
+            )
             seed_rtt = self._health_seeds.get(cfg.key, {}).get("rtt_ms")
             if isinstance(seed_rtt, (int, float)):
                 client.rtt_ms = float(seed_rtt)
+            if not self._owns_proxy_generation(cfg.key, gen):
+                with contextlib.suppress(Exception):
+                    await client.close()
+                return
             self._clients[cfg.key] = client
+            self._client_generations[cfg.key] = gen
             try:
                 await client.connect(timeout=10.0)
+                if not self._running or not self._owns_proxy_generation(cfg.key, gen):
+                    return
                 await client.subscribe_bluetooth()
+                if not self._running or not self._owns_proxy_generation(cfg.key, gen):
+                    return
                 connected_at = time.monotonic()
                 breaker.record_success()
                 self.elect_cluster_roles(now=connected_at)
                 self._wake_gatt_manager()
                 _LOGGER.info("Connected to ESPHome proxy %s (%s)", client.name, cfg.key)
-                if self._running and client.connected and self._configs.get(cfg.key) is cfg:
+                if self._running and client.connected and cfg.key in self._configs and self._owns_proxy_generation(cfg.key, gen):
                     await disc_ev.wait()
             except asyncio.CancelledError:
                 return
@@ -1427,14 +1534,19 @@ class EspHomeProxyPool:
                 breaker.record_failure()
                 _LOGGER.warning("ESPHome proxy %s error: %s", cfg.key, exc)
             finally:
-                self._snapshot_client_rtt(cfg.key, client)
-                if self._clients.get(cfg.key) is client:
+                owns_gen = self._owns_proxy_generation(cfg.key, gen)
+                owns_client = self._clients.get(cfg.key) is client
+                if owns_client:
+                    self._snapshot_client_rtt(cfg.key, client)
                     self._clients.pop(cfg.key, None)
-                self._clear_session(proxy_key=cfg.key, notify=True)
-                self.elect_cluster_roles()
+                    if self._client_generations.get(cfg.key) == gen:
+                        self._client_generations.pop(cfg.key, None)
+                self._clear_session(proxy_key=cfg.key, notify=True, expected_gen=gen)
+                if owns_gen or owns_client:
+                    self.elect_cluster_roles()
                 with contextlib.suppress(Exception):
                     await client.close()
-            if not self._running or self._configs.get(cfg.key) is not cfg:
+            if not self._running or cfg.key not in self._configs or not self._owns_proxy_generation(cfg.key, gen):
                 return
             if connected_at is not None:
                 lasted = time.monotonic() - connected_at
@@ -1445,24 +1557,37 @@ class EspHomeProxyPool:
                 delay = backoff.next()
             await asyncio.sleep(delay)
 
-    def _on_client_raw_adv(self, proxy_key: str, client: EspHomeProxyClient, adv: ParsedBleAdv) -> None:
-        if self._clients.get(proxy_key) is not client:
+    def _on_client_raw_adv(
+        self, proxy_key: str, client: EspHomeProxyClient, adv: ParsedBleAdv, gen: int | None = None
+    ) -> None:
+        if not self._owns_client(proxy_key, client, gen):
             return
         self._handle_raw_adv(proxy_key, adv)
 
     def _on_client_gatt_notify(
-        self, proxy_key: str, client: EspHomeProxyClient, addr: int, handle: int, data: bytes
+        self,
+        proxy_key: str,
+        client: EspHomeProxyClient,
+        addr: int,
+        handle: int,
+        data: bytes,
+        gen: int | None = None,
     ) -> None:
-        if self._clients.get(proxy_key) is not client:
+        if not self._owns_client(proxy_key, client, gen):
             return
         self._handle_gatt_notify(proxy_key, addr, handle, data)
 
     def _on_client_disconnect(
-        self, proxy_key: str, client: EspHomeProxyClient, reason: str, disc_ev: asyncio.Event | None = None
+        self,
+        proxy_key: str,
+        client: EspHomeProxyClient,
+        reason: str,
+        disc_ev: asyncio.Event | None = None,
+        gen: int | None = None,
     ) -> None:
         if disc_ev is not None:
             disc_ev.set()
-        if self._clients.get(proxy_key) is not client:
+        if not self._owns_client(proxy_key, client, gen):
             return
         self._handle_proxy_disconnect(proxy_key, reason, disc_ev)
 
@@ -2619,6 +2744,7 @@ class EspHomeProxyPool:
                     return True
                 self._clear_session(proxy_key=self._session.proxy_key, notify=True)
             client = self._clients.get(cand.proxy_key)
+            conn_gen = self._client_generations.get(cand.proxy_key)
             if client is None or not client.connected or self._client_slot_tier(client) <= 0:
                 return False
 
@@ -2683,6 +2809,12 @@ class EspHomeProxyPool:
                     breaker.record_failure()
                     return False
 
+                if not self._owns_client(cand.proxy_key, client, conn_gen):
+                    if client.connected and hasattr(client, "ble_disconnect"):
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(client.ble_disconnect(addr_int), timeout=2.0)
+                    return False
+
                 prev_primary = self._session if (replace_primary and self._session is not None and self._session.proxy_key != cand.proxy_key) else None
                 prev_sess = self._sessions.get(cand.proxy_key)
                 if prev_sess is not None and prev_sess.ble_addr_int != sess.ble_addr_int:
@@ -2690,7 +2822,12 @@ class EspHomeProxyPool:
                         await asyncio.wait_for(client.ble_disconnect(prev_sess.ble_addr_int), timeout=2.0)
                 sess.rssi = cand.rssi
                 sess.ema_rssi = cand.ema_rssi if cand.ema_rssi is not None else float(cand.rssi)
+                sess.generation = conn_gen or 0
                 self._sessions[cand.proxy_key] = sess
+                if conn_gen is not None:
+                    self._session_generations[cand.proxy_key] = conn_gen
+                else:
+                    self._session_generations.pop(cand.proxy_key, None)
                 became_primary = (self._session is None) or replace_primary
                 if became_primary:
                     self._session = sess

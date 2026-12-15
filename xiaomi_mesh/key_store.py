@@ -47,6 +47,64 @@ from .mibeacon import is_placeholder_beaconkey
 
 _LOGGER = logging.getLogger(__name__)
 _MAX_CONFIG_BYTES = 256 * 1024
+_MAX_SEQ_JOURNAL_BYTES = 4096
+
+
+class SeqJournalCorruptError(OSError):
+    """Raised when the dedicated `.seq.json` journal exists on disk but is corrupt or unreadable."""
+
+
+def _read_seq_journal_strict(path: Path, max_bytes: int = _MAX_SEQ_JOURNAL_BYTES) -> tuple[str, dict[str, int] | None, str]:
+    """Read and validate `.seq.json` fail-closed: distinguish missing vs corrupt."""
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return "missing", None, ""
+    except OSError as exc:
+        return "corrupt", None, f"open failed: {exc}"
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return "corrupt", None, "not a regular file"
+        if st.st_size <= 0 or st.st_size > max_bytes:
+            return "corrupt", None, f"invalid size {st.st_size}"
+        chunks: list[bytes] = []
+        total = 0
+        while total <= max_bytes:
+            chunk = os.read(fd, (max_bytes + 1) - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > max_bytes:
+            return "corrupt", None, "exceeded size cap"
+        raw = b"".join(chunks)
+    except OSError as exc:
+        return "corrupt", None, f"read failed: {exc}"
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return "corrupt", None, f"invalid JSON: {exc}"
+    if not isinstance(parsed, dict):
+        return "corrupt", None, "journal root must be a JSON object"
+    s_iv = parsed.get("iv_index")
+    s_seq = parsed.get("seq")
+    if (
+        isinstance(s_iv, bool)
+        or not isinstance(s_iv, int)
+        or isinstance(s_seq, bool)
+        or not isinstance(s_seq, int)
+        or not (0 <= s_iv <= 0xFFFFFFFF)
+        or not (1 <= s_seq <= 0xFFFFFF)
+    ):
+        return "corrupt", None, "invalid seq/iv_index field"
+    return "ok", {"seq": int(s_seq), "iv_index": int(s_iv)}, ""
 _HEX8_RE = re.compile(r"^[0-9a-fA-F]{8}$")
 _HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _HEX24_OR_32_RE = re.compile(r"^[0-9a-fA-F]{24}$|^[0-9a-fA-F]{32}$")
@@ -702,7 +760,7 @@ def parse_import_bundle(payload: dict) -> dict:
 class KeyStore:
     """Manages persistent 0600 configuration & secrets for `esphome-xiaomi-mesh`."""
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, *, allow_corrupt_seq: bool = False) -> None:
         self.path = Path(path)
         self.seq_path = self.path.with_name(f"{self.path.stem}.seq.json")
         self._lock = threading.RLock()
@@ -713,6 +771,9 @@ class KeyStore:
         self._persisted_seq_iv: tuple[int, int] | None = None
         self._seq_fsynced: bool = False
         self._last_seq_raw: bytes | None = None
+        self.seq_journal_corrupt: bool = False
+        self.seq_journal_error: str = ""
+        self._allow_corrupt_seq: bool = bool(allow_corrupt_seq)
         self.config: dict = default_config()
         self._mb_cache: dict[str, tuple[dict, bytes]] | None = None
         self._suppressed_macs_cache: frozenset[str] | None = None
@@ -759,13 +820,25 @@ class KeyStore:
                         _LOGGER.warning("Config file %s could not be parsed; backed up to %s", self.path, backup)
                 except OSError as exc:
                     _LOGGER.warning("Config file %s could not be parsed and backup failed: %s", self.path, exc)
-            seq_raw = _read_json_capped(self.seq_path, max_bytes=4096)
-            if isinstance(seq_raw, dict):
-                s_iv = seq_raw.get("iv_index")
-                s_seq = seq_raw.get("seq")
-                if isinstance(s_iv, int) and not isinstance(s_iv, bool) and isinstance(s_seq, int) and not isinstance(s_seq, bool):
-                    s_iv_clamped = max(0, min(0xFFFFFFFF, int(s_iv)))
-                    s_seq_clamped = max(1, min(0xFFFFFF, int(s_seq)))
+            seq_state, seq_raw, seq_err = _read_seq_journal_strict(self.seq_path)
+            if seq_state == "corrupt":
+                self.seq_journal_corrupt = True
+                self.seq_journal_error = seq_err
+                _LOGGER.error(
+                    "SEQ journal %s is corrupt (%s); refusing silent fallback to stale config.json",
+                    self.seq_path,
+                    seq_err,
+                )
+                if not self._allow_corrupt_seq:
+                    raise SeqJournalCorruptError(
+                        f"SEQ journal {self.seq_path} is corrupt ({seq_err}); manual recovery required"
+                    )
+            else:
+                self.seq_journal_corrupt = False
+                self.seq_journal_error = ""
+                if seq_state == "ok" and isinstance(seq_raw, dict):
+                    s_iv_clamped = seq_raw["iv_index"]
+                    s_seq_clamped = seq_raw["seq"]
                     cfg_iv = max(0, min(0xFFFFFFFF, int(base["mesh"].get("iv_index", 0) or 0)))
                     cfg_seq = max(1, min(0xFFFFFF, int(base["mesh"].get("seq", 1) or 1)))
                     if s_iv_clamped > cfg_iv or (s_iv_clamped == cfg_iv and s_seq_clamped > cfg_seq):
@@ -835,7 +908,7 @@ class KeyStore:
             _atomic_write_bytes(self.path, raw_bytes, mode=0o600, fsync=True)
             self._last_saved_raw = raw_bytes
             self._last_saved_fsynced = True
-            self.persist_seq_iv(1, keys["iv_index"], fsync=True)
+            self.persist_seq_iv(1, keys["iv_index"], fsync=True, _allow_recovery=True)
             return keys
 
     def set_mesh_keys(
@@ -902,36 +975,66 @@ class KeyStore:
                 _atomic_write_bytes(self.path, raw_bytes, mode=0o600, fsync=True)
                 self._last_saved_raw = raw_bytes
                 self._last_saved_fsynced = True
-            self.persist_seq_iv(seq_val, iv_val, fsync=True)
+            self.persist_seq_iv(seq_val, iv_val, fsync=True, _allow_recovery=True)
             return result
 
-    def persist_seq_iv(self, seq: int, iv_index: int, *, fsync: bool = False) -> None:
+    def persist_seq_iv(
+        self,
+        seq: int,
+        iv_index: int,
+        *,
+        fsync: bool = False,
+        _allow_recovery: bool = False,
+    ) -> None:
         """Persist SEQ and IV index to dedicated tiny journal without rewriting full `config.json`."""
         s_val = max(1, min(0xFFFFFF, int(seq)))
         iv_val = max(0, min(0xFFFFFFFF, int(iv_index)))
         with self._seq_write_lock:
-            with self._lock:
-                m = self.config["mesh"]
-                m["seq"] = s_val
-                m["iv_index"] = iv_val
+            if self.seq_journal_corrupt and not _allow_recovery:
+                raise SeqJournalCorruptError(
+                    f"Refusing to overwrite corrupt SEQ journal {self.seq_path}: {self.seq_journal_error}"
+                )
             if (
-                self._persisted_seq_iv == (s_val, iv_val)
+                not _allow_recovery
+                and self._persisted_seq_iv == (s_val, iv_val)
                 and (not fsync or self._seq_fsynced)
                 and self.seq_path.exists()
             ):
+                with self._lock:
+                    m = self.config["mesh"]
+                    m["seq"] = s_val
+                    m["iv_index"] = iv_val
                 return
             seq_bytes = _serialize_json_bytes({"iv_index": iv_val, "seq": s_val})
             if (
-                self._last_seq_raw == seq_bytes
+                not _allow_recovery
+                and self._last_seq_raw == seq_bytes
                 and (not fsync or self._seq_fsynced)
                 and self.seq_path.exists()
             ):
                 self._persisted_seq_iv = (s_val, iv_val)
+                with self._lock:
+                    m = self.config["mesh"]
+                    m["seq"] = s_val
+                    m["iv_index"] = iv_val
                 return
             _atomic_write_bytes(self.seq_path, seq_bytes, mode=0o600, fsync=fsync)
+            with self._lock:
+                m = self.config["mesh"]
+                m["seq"] = s_val
+                m["iv_index"] = iv_val
             self._last_seq_raw = seq_bytes
             self._seq_fsynced = bool(fsync)
             self._persisted_seq_iv = (s_val, iv_val)
+            self.seq_journal_corrupt = False
+            self.seq_journal_error = ""
+
+    def recover_seq_journal(self, *, seq: int, iv_index: int) -> tuple[int, int]:
+        """Explicitly replace a corrupt SEQ journal with operator-confirmed `(seq, iv_index)`."""
+        s_val = max(1, min(0xFFFFFF, int(seq)))
+        iv_val = max(0, min(0xFFFFFFFF, int(iv_index)))
+        self.persist_seq_iv(s_val, iv_val, fsync=True, _allow_recovery=True)
+        return s_val, iv_val
 
     def set_mqtt(self, cfg: dict[str, Any]) -> dict[str, Any]:
         """Validate, update, and persist MQTT bridge settings."""
@@ -1082,6 +1185,7 @@ class KeyStore:
                 max(1, int(self.config["mesh"].get("seq") or 1)),
                 max(0, int(self.config["mesh"].get("iv_index") or 0)),
                 fsync=True,
+                _allow_recovery=True,
             )
             return parsed
 
@@ -1147,13 +1251,16 @@ class KeyStore:
     def advance_seq_stride(self, stride: int = 64) -> int:
         """Advance persisted SEQ by a safety stride so unclean restarts never trigger replay drops."""
         with self._lock:
+            if self.seq_journal_corrupt:
+                raise SeqJournalCorruptError(
+                    f"Refusing advance_seq_stride with corrupt SEQ journal {self.seq_path}"
+                )
             m = self.config["mesh"]
             cur = max(1, int(m.get("seq") or 1))
             iv_val = max(0, min(0xFFFFFFFF, int(m.get("iv_index", 0) or 0)))
             changed = bool(m.get("net_key") and m.get("app_key"))
             if changed:
                 bumped = min(0xFFFFFF, cur + max(1, int(stride)))
-                m["seq"] = bumped
                 res = bumped
             else:
                 res = cur
@@ -1225,7 +1332,7 @@ class KeyStore:
             self.config["mesh"]["seq"] = 1
             cur_iv = max(0, min(0xFFFFFFFF, int(self.config["mesh"].get("iv_index", 0) or 0)))
         self.save()
-        self.persist_seq_iv(1, cur_iv, fsync=True)
+        self.persist_seq_iv(1, cur_iv, fsync=True, _allow_recovery=True)
         return chosen
 
     def next_free_unicast_address(
