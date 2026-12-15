@@ -239,7 +239,8 @@ jobs:
           if [ "${PYPI_PUBLISHED}" = "true" ]; then
             python3 -c '
             import json, os, zipfile
-            req = f"xiaomi-mesh-native=={os.environ[\"TAG\"].lstrip(\"v\")}"
+            tag_ver = os.environ["TAG"].lstrip("v")
+            req = f"xiaomi-mesh-native=={tag_ver}"
             with zipfile.ZipFile("release-dist/esphome_xiaomi_mesh.zip") as zf:
                 names = set(zf.namelist())
                 manifest = json.loads(zf.read("manifest.json"))
