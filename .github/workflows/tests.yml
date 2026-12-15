@@ -20,6 +20,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Configure private smarthome-core git auth (if token provided)
+        id: core_auth
         env:
           SMARTHOME_CORE_TOKEN: ${{ secrets.SMARTHOME_CORE_TOKEN }}
         run: |
@@ -29,12 +30,15 @@ jobs:
           fi
           if [ -n "${SMARTHOME_CORE_TOKEN}" ]; then
             git config --global url."https://x-access-token:${SMARTHOME_CORE_TOKEN}@github.com/elvin-li/smarthome-core.git".insteadOf "https://github.com/elvin-li/smarthome-core.git"
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
           fi
 
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Run Rust workspace tests & ESP32 no_std check
-        if: ${{ secrets.SMARTHOME_CORE_TOKEN != '' }}
+        if: steps.core_auth.outputs.available == 'true'
         env:
           CARGO_NET_GIT_FETCH_WITH_CLI: "true"
         run: |
@@ -46,7 +50,7 @@ jobs:
         env:
           CARGO_NET_GIT_FETCH_WITH_CLI: "true"
         run: |
-          if [ -n "${{ secrets.SMARTHOME_CORE_TOKEN }}" ]; then
+          if [ "${{ steps.core_auth.outputs.available }}" = "true" ]; then
             chmod +x scripts/build_local_native.sh
             PYO3_PYTHON="$(which python)" ./scripts/build_local_native.sh
           fi

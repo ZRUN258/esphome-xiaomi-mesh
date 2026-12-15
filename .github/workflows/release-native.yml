@@ -113,7 +113,7 @@ jobs:
           m = importlib.util.module_from_spec(spec)
           loader.exec_module(m)
           print("GNU:", m.native_version(), m.native_build_info())
-          assert m.catalog_lookup("090615.switch.09dh2") is not None
+          assert m.catalog_lookup_template_for_model("090615.switch.09dh2") is not None
           rt = m.MeshRuntime(256)
           assert rt.diagnostics_snapshot()["catalog_models"] >= 4000
           '
@@ -124,7 +124,7 @@ jobs:
           docker run --rm -v "$PWD/dist-native:/native:ro" alpine:3.20 sh -c '
             apk add --no-cache python3 libgcc >/dev/null
             ldd /native/xiaomi_mesh_native.linux_x86_64_musl.abi3.so || true
-            python3 -c "import importlib.machinery, importlib.util; loader = importlib.machinery.ExtensionFileLoader(\"xiaomi_mesh_native\", \"/native/xiaomi_mesh_native.linux_x86_64_musl.abi3.so\"); spec = importlib.util.spec_from_loader(\"xiaomi_mesh_native\", loader); m = importlib.util.module_from_spec(spec); loader.exec_module(m); print(\"MUSL:\", m.native_version(), m.native_build_info()); assert m.catalog_lookup(\"090615.switch.09dh2\") is not None; rt = m.MeshRuntime(256); assert rt.diagnostics_snapshot()[\"catalog_models\"] >= 4000"
+            python3 -c "import importlib.machinery, importlib.util; loader = importlib.machinery.ExtensionFileLoader(\"xiaomi_mesh_native\", \"/native/xiaomi_mesh_native.linux_x86_64_musl.abi3.so\"); spec = importlib.util.spec_from_loader(\"xiaomi_mesh_native\", loader); m = importlib.util.module_from_spec(spec); loader.exec_module(m); print(\"MUSL:\", m.native_version(), m.native_build_info()); assert m.catalog_lookup_template_for_model(\"090615.switch.09dh2\") is not None; rt = m.MeshRuntime(256); assert rt.diagnostics_snapshot()[\"catalog_models\"] >= 4000"
           '
 
       - uses: actions/upload-artifact@v4
