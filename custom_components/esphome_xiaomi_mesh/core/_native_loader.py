@@ -108,7 +108,7 @@ def load_native() -> Any:
                     raise
                 return mod
     try:
-        mod = importlib.import_module("xiaomi_mesh_native")
+        import xiaomi_mesh_native as mod  # type: ignore[import-not-found]
         sys.modules.setdefault("xiaomi_mesh_native", mod)
         return mod
     except Exception as exc:

@@ -80,9 +80,10 @@ jobs:
         run: |
           pip install ziglang cargo-zigbuild
 
-      - name: Build py-bridge (${{ matrix.tag }})
+      - name: Build py-bridge (${{ matrix.tag }}) & PEP 427 wheel
         env:
           CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
           cd rust
           if [ "${{ matrix.use_zig }}" = "true" ]; then
@@ -93,18 +94,26 @@ jobs:
             cargo build --locked --release -p py-bridge --target "${{ matrix.rust_target }}"
           fi
 
-      - name: Collect .abi3.so
+      - name: Collect .abi3.so & build wheel
         run: |
-          mkdir -p dist-native
+          mkdir -p dist-native dist-wheels
           SRC="rust/target/${{ matrix.rust_target }}/release/libxiaomi_mesh_native.${{ matrix.ext }}"
           OUT="dist-native/xiaomi_mesh_native.${{ matrix.tag }}.abi3.so"
           cp "${SRC}" "${OUT}"
           if [ "${{ matrix.os }}" = "macos-latest" ]; then
             strip -x "${OUT}"
           fi
+          chmod 755 "${OUT}"
           ls -lh "${OUT}"
+          VERSION=$(python3 -c 'import json, os; ref = os.environ.get("GITHUB_REF_NAME", ""); print(ref.lstrip("v") if ref.startswith("v") else json.load(open("custom_components/esphome_xiaomi_mesh/manifest.json"))["version"])')
+          python3 scripts/build_native_wheel.py \
+            --so "${OUT}" \
+            --arch-tag "${{ matrix.tag }}" \
+            --version "${VERSION}" \
+            --out-dir "dist-wheels"
+          ls -lh dist-wheels/*.whl
 
-      - name: Smoke test linux_x86_64_gnu .abi3.so
+      - name: Smoke test linux_x86_64_gnu .abi3.so & wheel
         if: matrix.tag == 'linux_x86_64_gnu'
         run: |
           python3 -c '
@@ -118,14 +127,18 @@ jobs:
           rt = m.MeshRuntime(256)
           assert rt.diagnostics_snapshot()["catalog_models"] >= 4000
           '
+          pip install --no-deps --target /tmp/whl_test dist-wheels/*.whl
+          PYTHONPATH=/tmp/whl_test python3 -c 'import xiaomi_mesh_native as m; rt = m.MeshRuntime(256); assert rt.diagnostics_snapshot()["catalog_models"] >= 4000; print("GNU wheel:", m.native_version())'
 
-      - name: Smoke test linux_x86_64_musl .abi3.so in Alpine 3.20 container
+      - name: Smoke test linux_x86_64_musl .abi3.so & wheel in Alpine 3.20 container
         if: matrix.tag == 'linux_x86_64_musl'
         run: |
-          docker run --rm -v "$PWD/dist-native:/native:ro" alpine:3.20 sh -c '
-            apk add --no-cache python3 libgcc >/dev/null
+          docker run --rm -v "$PWD/dist-native:/native:ro" -v "$PWD/dist-wheels:/wheels:ro" alpine:3.20 sh -c '
+            apk add --no-cache python3 py3-pip libgcc >/dev/null
             ldd /native/xiaomi_mesh_native.linux_x86_64_musl.abi3.so || true
             python3 -c "import importlib.machinery, importlib.util; loader = importlib.machinery.ExtensionFileLoader(\"xiaomi_mesh_native\", \"/native/xiaomi_mesh_native.linux_x86_64_musl.abi3.so\"); spec = importlib.util.spec_from_loader(\"xiaomi_mesh_native\", loader); m = importlib.util.module_from_spec(spec); loader.exec_module(m); print(\"MUSL:\", m.native_version(), m.native_build_info()); assert m.catalog_lookup_template_for_model(\"090615.switch.09dh2\") is not None; rt = m.MeshRuntime(256); assert rt.diagnostics_snapshot()[\"catalog_models\"] >= 4000"
+            pip install --break-system-packages --no-deps --target /tmp/whl_test /wheels/*.whl
+            PYTHONPATH=/tmp/whl_test python3 -c "import xiaomi_mesh_native as m; rt = m.MeshRuntime(256); assert rt.diagnostics_snapshot()[\"catalog_models\"] >= 4000; print(\"MUSL wheel:\", m.native_version())"
           '
 
       - uses: actions/upload-artifact@v4
@@ -133,8 +146,57 @@ jobs:
           name: native-${{ matrix.tag }}
           path: dist-native/xiaomi_mesh_native.${{ matrix.tag }}.abi3.so
 
-  package-release:
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.tag }}
+          path: dist-wheels/*.whl
+
+  publish-pypi:
     needs: build-native
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    outputs:
+      published: ${{ steps.flag.outputs.published }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist-wheels
+          pattern: wheel-*
+          merge-multiple: true
+
+      - name: Check wheel metadata with twine
+        run: |
+          COUNT=$(find dist-wheels -maxdepth 1 -name '*.whl' | wc -l)
+          echo "Wheel count: ${COUNT}"
+          test "${COUNT}" -eq 6
+          pip install --quiet twine
+          twine check dist-wheels/*.whl
+
+      - name: Publish xiaomi-mesh-native wheels to PyPI
+        id: pypi
+        continue-on-error: true
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist-wheels
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          skip-existing: true
+
+      - name: Record PyPI publication status
+        id: flag
+        run: |
+          if [ "${{ steps.pypi.outcome }}" = "success" ]; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::PyPI publish did not succeed (configure PyPI Trusted Publishing for elvin-li/esphome-xiaomi-mesh release-native.yml or set PYPI_API_TOKEN); falling back to universal esphome_xiaomi_mesh.zip"
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  package-release:
+    needs: [build-native, publish-pypi]
+    if: always() && needs.build-native.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -147,18 +209,49 @@ jobs:
           pattern: native-*
           merge-multiple: true
 
-      - name: Assemble & verify universal + per-arch HACS Release bundles
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-dist/wheels
+          pattern: wheel-*
+          merge-multiple: true
+
+      - name: Assemble & verify Marketplace + per-arch HACS Release bundles
+        env:
+          TAG: ${{ github.ref_name }}
+          PYPI_PUBLISHED: ${{ needs.publish-pypi.outputs.published }}
         run: |
           COUNT=$(find custom_components/esphome_xiaomi_mesh/_native -maxdepth 1 -name 'xiaomi_mesh_native.*.abi3.so' | wc -l)
           echo "Native binary count: ${COUNT}"
           test "${COUNT}" -eq 6
           ls -lh custom_components/esphome_xiaomi_mesh/_native/
-          python3 scripts/build_release_zips.py --out-dir release-dist
+          if [ "${PYPI_PUBLISHED}" = "true" ]; then
+            python3 scripts/build_release_zips.py --out-dir release-dist --slim-universal --wheel-req "xiaomi-mesh-native==${TAG#v}"
+          else
+            python3 scripts/build_release_zips.py --out-dir release-dist
+          fi
+          (cd custom_components/esphome_xiaomi_mesh/_native && sha256sum *.abi3.so) > release-dist/SHA256SUMS.txt
+          (cd release-dist/wheels && sha256sum *.whl) >> release-dist/SHA256SUMS.txt
+          (cd release-dist && sha256sum *.zip) >> release-dist/SHA256SUMS.txt
           cat release-dist/SHA256SUMS.txt
           cat release-dist/package_table.md
-          ls -lh release-dist/*.zip
+          ls -lh release-dist/*.zip release-dist/wheels/*.whl
 
-          for BUNDLE in release-dist/esphome_xiaomi_mesh.zip release-dist/esphome_xiaomi_mesh-linux-x86_64-gnu.zip; do
+          if [ "${PYPI_PUBLISHED}" = "true" ]; then
+            python3 -c '
+            import json, os, zipfile
+            req = f"xiaomi-mesh-native=={os.environ[\"TAG\"].lstrip(\"v\")}"
+            with zipfile.ZipFile("release-dist/esphome_xiaomi_mesh.zip") as zf:
+                names = set(zf.namelist())
+                manifest = json.loads(zf.read("manifest.json"))
+            assert not any(n.startswith("_native/") for n in names), "slim zip must omit _native"
+            assert req in manifest.get("requirements", []), f"missing {req} in manifest"
+            print("Verified slim Marketplace zip with requirement:", req)
+            '
+            BUNDLES="release-dist/esphome_xiaomi_mesh-linux-x86_64-gnu.zip"
+          else
+            BUNDLES="release-dist/esphome_xiaomi_mesh.zip release-dist/esphome_xiaomi_mesh-linux-x86_64-gnu.zip"
+          fi
+          for BUNDLE in ${BUNDLES}; do
             VERIFY_DIR=$(mktemp -d)
             unzip -q "${BUNDLE}" -d "${VERIFY_DIR}"
             python3 -c '
@@ -178,6 +271,7 @@ jobs:
           name: hacs-release-bundle
           path: |
             release-dist/*.zip
+            release-dist/wheels/*.whl
             release-dist/SHA256SUMS.txt
             release-dist/package_table.md
 
@@ -188,7 +282,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" release-dist/*.zip release-dist/SHA256SUMS.txt --clobber
+            gh release upload "${TAG}" release-dist/*.zip release-dist/wheels/*.whl release-dist/SHA256SUMS.txt --clobber
           else
-            gh release create "${TAG}" release-dist/*.zip release-dist/SHA256SUMS.txt --title "${TAG}" --notes-file release-dist/package_table.md --verify-tag
+            gh release create "${TAG}" release-dist/*.zip release-dist/wheels/*.whl release-dist/SHA256SUMS.txt --title "${TAG}" --notes-file release-dist/package_table.md --verify-tag
           fi

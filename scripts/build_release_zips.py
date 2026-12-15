@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 from pathlib import Path
 import zipfile
 
@@ -87,15 +88,37 @@ def _write_deterministic_zip(
     out_zip: Path,
     base_files: list[tuple[str, Path]],
     native_bins: list[tuple[str, Path]],
+    *,
+    overrides: dict[str, bytes] | None = None,
 ) -> None:
     out_zip.parent.mkdir(parents=True, exist_ok=True)
+    ovr = overrides or {}
     with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for arc_name, src in [*base_files, *native_bins]:
             zi = zipfile.ZipInfo(arc_name, date_time=_FIXED_TIME)
             zi.compress_type = zipfile.ZIP_DEFLATED
             mode = 0o755 if arc_name.endswith((".abi3.so", ".sh")) else 0o644
             zi.external_attr = mode << 16
-            zf.writestr(zi, src.read_bytes())
+            zf.writestr(zi, ovr[arc_name] if arc_name in ovr else src.read_bytes())
+
+
+def _manifest_with_requirement(component_dir: Path, wheel_requirement: str | None) -> bytes:
+    raw = (component_dir / "manifest.json").read_text(encoding="utf-8")
+    if not wheel_requirement:
+        return raw.encode()
+    manifest = json.loads(raw)
+    reqs = list(manifest.get("requirements", []))
+    if wheel_requirement not in reqs:
+        reqs.append(wheel_requirement)
+    manifest["requirements"] = reqs
+    ordered: dict[str, object] = {}
+    for k in ("domain", "name"):
+        if k in manifest:
+            ordered[k] = manifest[k]
+    for k in sorted(manifest):
+        if k not in ordered:
+            ordered[k] = manifest[k]
+    return (json.dumps(ordered, ensure_ascii=False, indent=2) + "\n").encode()
 
 
 def _sha256(path: Path) -> str:
@@ -111,6 +134,8 @@ def build_release_zips(
     component_dir: Path,
     native_dir: Path,
     out_dir: Path,
+    slim_universal: bool = False,
+    wheel_requirement: str | None = None,
 ) -> dict[str, Path]:
     if not component_dir.is_dir():
         raise FileNotFoundError(f"Missing component directory: {component_dir}")
@@ -136,15 +161,26 @@ def build_release_zips(
 
     universal_zip = out_dir / "esphome_xiaomi_mesh.zip"
     all_natives = [native_map[tag] for tag, _, _ in ARCH_SPECS]
-    _write_deterministic_zip(universal_zip, base_files, all_natives)
+    if slim_universal:
+        overrides = (
+            {"manifest.json": _manifest_with_requirement(component_dir, wheel_requirement)}
+            if wheel_requirement
+            else None
+        )
+        _write_deterministic_zip(universal_zip, base_files, [], overrides=overrides)
+        expected_univ_natives: set[str] = set()
+    else:
+        _write_deterministic_zip(universal_zip, base_files, all_natives)
+        expected_univ_natives = {arc for arc, _ in all_natives}
     outputs["universal"] = universal_zip
 
-    expected_all_natives = {arc for arc, _ in all_natives}
     with zipfile.ZipFile(universal_zip) as zf:
         z_names = set(zf.namelist())
-    missing_in_univ = sorted((expected_all_natives | EXPECTED_BRAND_PNGS) - z_names)
+    missing_in_univ = sorted((expected_univ_natives | EXPECTED_BRAND_PNGS) - z_names)
     if missing_in_univ:
         raise RuntimeError(f"Universal zip missing entries: {missing_in_univ}")
+    if slim_universal and any(n.startswith("_native/") for n in z_names):
+        raise RuntimeError("Slim universal zip must not bundle _native binaries")
 
     for tag, zip_name, _desc in ARCH_SPECS:
         split_zip = out_dir / zip_name
@@ -170,6 +206,11 @@ def build_release_zips(
     checksums_path.write_text("\n".join(checksum_lines) + "\n", encoding="utf-8")
     outputs["checksums"] = checksums_path
 
+    univ_note = (
+        f"Slim pure-Python bundle; HA installs matching single-arch `{wheel_requirement}` PyPI wheel automatically"
+        if slim_universal and wheel_requirement
+        else "All 6 `_native/*.abi3.so` binaries"
+    )
     table_lines = [
         "### Package Downloads / 架构分包下载说明",
         "",
@@ -177,7 +218,7 @@ def build_release_zips(
         "| --- | --- | --- | --- |",
         (
             f"| `esphome_xiaomi_mesh.zip` | {universal_zip.stat().st_size / (1024 * 1024):.2f} MB | "
-            "Universal (HACS / Marketplace) | All 6 `_native/*.abi3.so` binaries |"
+            f"HACS / Marketplace | {univ_note} |"
         ),
     ]
     for tag, zip_name, desc in ARCH_SPECS:
@@ -194,12 +235,24 @@ def main() -> int:
     ap.add_argument("--component-dir", type=Path, default=DEFAULT_COMPONENT_DIR)
     ap.add_argument("--native-dir", type=Path, default=None)
     ap.add_argument("--out-dir", type=Path, default=ROOT / "release-dist")
+    ap.add_argument(
+        "--slim-universal",
+        action="store_true",
+        help="Omit _native/*.abi3.so from esphome_xiaomi_mesh.zip (pairs with --wheel-req)",
+    )
+    ap.add_argument(
+        "--wheel-req",
+        default="",
+        help="PEP 508 requirement added to esphome_xiaomi_mesh.zip manifest.json when --slim-universal is set",
+    )
     args = ap.parse_args()
     native_dir = args.native_dir or (args.component_dir / "_native")
     outputs = build_release_zips(
         component_dir=args.component_dir.resolve(),
         native_dir=native_dir.resolve(),
         out_dir=args.out_dir.resolve(),
+        slim_universal=args.slim_universal,
+        wheel_requirement=args.wheel_req.strip() or None,
     )
     for key, p in outputs.items():
         print(f"{key}: {p} ({p.stat().st_size} bytes)")
