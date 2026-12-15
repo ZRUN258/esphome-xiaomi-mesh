@@ -1,0 +1,10 @@
+[package]
+name = "mesh-nostd"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-allocation no_std BLE Mesh AD 0x2A frame validator, static ring queue, and burst scheduler"
+
+[features]
+default = []
+std = []

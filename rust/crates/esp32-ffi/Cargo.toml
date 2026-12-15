@@ -1,0 +1,17 @@
+[package]
+name = "esp32-ffi"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "no_std C ABI staticlib wrapper over mesh-nostd for ESP32 / ESPHome xiaomi_mesh_adv"
+
+[lib]
+name = "xiaomi_mesh_esp"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+mesh-nostd = { path = "../mesh-nostd" }
+
+[features]
+default = ["std"]
+std = ["mesh-nostd/std"]

@@ -1,0 +1,19 @@
+[package]
+name = "catalog-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Compile-time embedded UHCB .rodata MIoT BLE Mesh catalog index"
+
+[dependencies]
+anyhow.workspace = true
+catalog-engine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+anyhow.workspace = true
+catalog-engine.workspace = true
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true

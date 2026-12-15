@@ -1,0 +1,15 @@
+[package]
+name = "mesh-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SIG BLE Mesh Network/Transport/SAR/Access + Xiaomi 0x038F + MiBeacon EID semantic codec"
+
+[dependencies]
+anyhow.workspace = true
+hex.workspace = true
+mesh-core.workspace = true
+mesh-nostd = { path = "../mesh-nostd", features = ["std"] }
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
