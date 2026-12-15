@@ -146,56 +146,48 @@ jobs:
           pattern: native-*
           merge-multiple: true
 
-      - name: Assemble & verify HACS Release bundle
+      - name: Assemble & verify universal + per-arch HACS Release bundles
         run: |
           COUNT=$(find custom_components/esphome_xiaomi_mesh/_native -maxdepth 1 -name 'xiaomi_mesh_native.*.abi3.so' | wc -l)
           echo "Native binary count: ${COUNT}"
           test "${COUNT}" -eq 6
           ls -lh custom_components/esphome_xiaomi_mesh/_native/
-          mkdir -p release-dist
-          (
-            cd custom_components/esphome_xiaomi_mesh
-            zip -r ../../release-dist/esphome_xiaomi_mesh.zip . -x "*__pycache__*" "*.pyc"
-          )
-          (
-            cd custom_components/esphome_xiaomi_mesh/_native
-            sha256sum *.abi3.so
-          ) > release-dist/SHA256SUMS.txt
-          (
-            cd release-dist
-            sha256sum esphome_xiaomi_mesh.zip
-          ) >> release-dist/SHA256SUMS.txt
+          python3 scripts/build_release_zips.py --out-dir release-dist
           cat release-dist/SHA256SUMS.txt
-          ls -lh release-dist/esphome_xiaomi_mesh.zip
+          cat release-dist/package_table.md
+          ls -lh release-dist/*.zip
 
-          VERIFY_DIR=$(mktemp -d)
-          unzip -q release-dist/esphome_xiaomi_mesh.zip -d "${VERIFY_DIR}"
-          python3 -c '
-          import importlib.machinery, importlib.util, sys
-          so = sys.argv[1]
-          loader = importlib.machinery.ExtensionFileLoader("xiaomi_mesh_native", so)
-          spec = importlib.util.spec_from_loader("xiaomi_mesh_native", loader)
-          m = importlib.util.module_from_spec(spec)
-          loader.exec_module(m)
-          print("Zip bundle verified:", m.native_version(), m.native_build_info())
-          ' "${VERIFY_DIR}/_native/xiaomi_mesh_native.linux_x86_64_gnu.abi3.so"
-          rm -rf "${VERIFY_DIR}"
+          for BUNDLE in release-dist/esphome_xiaomi_mesh.zip release-dist/esphome_xiaomi_mesh-linux-x86_64-gnu.zip; do
+            VERIFY_DIR=$(mktemp -d)
+            unzip -q "${BUNDLE}" -d "${VERIFY_DIR}"
+            python3 -c '
+            import importlib.machinery, importlib.util, sys
+            so = sys.argv[1]
+            loader = importlib.machinery.ExtensionFileLoader("xiaomi_mesh_native", so)
+            spec = importlib.util.spec_from_loader("xiaomi_mesh_native", loader)
+            m = importlib.util.module_from_spec(spec)
+            loader.exec_module(m)
+            print(sys.argv[2], "verified:", m.native_version(), m.native_build_info())
+            ' "${VERIFY_DIR}/_native/xiaomi_mesh_native.linux_x86_64_gnu.abi3.so" "${BUNDLE}"
+            rm -rf "${VERIFY_DIR}"
+          done
 
       - uses: actions/upload-artifact@v4
         with:
           name: hacs-release-bundle
           path: |
-            release-dist/esphome_xiaomi_mesh.zip
+            release-dist/*.zip
             release-dist/SHA256SUMS.txt
+            release-dist/package_table.md
 
-      - name: Upload bundle to GitHub Release (tags only)
+      - name: Upload bundles to GitHub Release (tags only)
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" release-dist/esphome_xiaomi_mesh.zip release-dist/SHA256SUMS.txt --clobber
+            gh release upload "${TAG}" release-dist/*.zip release-dist/SHA256SUMS.txt --clobber
           else
-            gh release create "${TAG}" release-dist/esphome_xiaomi_mesh.zip release-dist/SHA256SUMS.txt --title "${TAG}" --generate-notes --verify-tag
+            gh release create "${TAG}" release-dist/*.zip release-dist/SHA256SUMS.txt --title "${TAG}" --notes-file release-dist/package_table.md --verify-tag
           fi

@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 200" width="640" height="200">
+  <defs>
+    <linearGradient id="dlogo-bg" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#FF882B"/>
+      <stop offset="52%" stop-color="#EE4E00"/>
+      <stop offset="100%" stop-color="#BA2B00"/>
+    </linearGradient>
+    <radialGradient id="dlogo-glow" cx="0.28" cy="0.22" r="0.65">
+      <stop offset="0%" stop-color="#FFD09B" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#EE4E00" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="dlogo-ble" x1="0.2" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+  </defs>
+
+  <g transform="translate(8, 12) scale(0.34375)">
+    <rect x="16" y="16" width="480" height="480" rx="114" fill="url(#dlogo-bg)"/>
+    <rect x="16" y="16" width="480" height="480" rx="114" fill="url(#dlogo-glow)"/>
+    <polygon points="256,118 376,187 376,325 256,394 136,325 136,187"
+             fill="none" stroke="#FFFFFF" stroke-width="14" stroke-linejoin="round" stroke-opacity="0.52"/>
+    <g stroke="#FFFFFF" stroke-width="18" stroke-linecap="round" stroke-opacity="0.94">
+      <line x1="256" y1="256" x2="136" y2="187"/>
+      <line x1="256" y1="256" x2="376" y2="187"/>
+      <line x1="256" y1="256" x2="256" y2="394"/>
+    </g>
+    <g fill="#FFFFFF" fill-opacity="0.94">
+      <circle cx="256" cy="118" r="17"/>
+      <circle cx="376" cy="325" r="17"/>
+      <circle cx="136" cy="325" r="17"/>
+    </g>
+    <g>
+      <circle cx="136" cy="187" r="27" fill="#FFFFFF"/>
+      <circle cx="136" cy="187" r="10.5" fill="#F25200"/>
+      <circle cx="376" cy="187" r="27" fill="#FFFFFF"/>
+      <circle cx="376" cy="187" r="10.5" fill="#F25200"/>
+      <circle cx="256" cy="394" r="27" fill="#FFFFFF"/>
+      <circle cx="256" cy="394" r="10.5" fill="#C93300"/>
+    </g>
+    <circle cx="256" cy="256" r="82" fill="#FFFFFF" fill-opacity="0.24"/>
+    <circle cx="256" cy="256" r="66" fill="#F8FAFC"/>
+    <path d="M231 237 L279 273 L252 294 L252 218 L279 239 L231 275"
+          fill="none" stroke="url(#dlogo-ble)" stroke-width="11.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <text x="204" y="100" font-family="Helvetica Neue, Arial, sans-serif" font-size="54" font-weight="700" letter-spacing="-0.6">
+    <tspan fill="#FF8433">Xiaomi</tspan><tspan dx="12" fill="#F8FAFC">Mesh</tspan>
+  </text>
+  <text x="206" y="142" font-family="Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="700" letter-spacing="3.2" fill="#38BDF8">
+    ESPHOME BLE BRIDGE
+  </text>
+</svg>

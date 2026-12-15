@@ -1172,12 +1172,12 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         m_keys = list(manifest.keys())
         self.assertEqual(m_keys[:2], ["domain", "name"])
         self.assertEqual(m_keys[2:], sorted(m_keys[2:]), "manifest.json keys after domain/name must be sorted")
-        self.assertEqual(manifest["version"], "1.1.0")
+        self.assertEqual(manifest["version"], "1.1.1")
         self.assertEqual(manifest["dependencies"], [])
         self.assertIn("bluetooth", manifest["after_dependencies"])
-        self.assertIn('version = "1.1.0"', (root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('__version__ = "1.1.0"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
-        self.assertIn('version: "1.1.0"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
+        self.assertIn('version = "1.1.1"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('__version__ = "1.1.1"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn('version: "1.1.1"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
         deploy_mod = importlib.import_module("xiaomi_mesh.deploy_gen")
         adv_dir = root / "esphome" / "components" / "xiaomi_mesh_adv"
         for fname, embedded in deploy_mod._EMBEDDED_COMPONENT_FILES.items():
@@ -1196,6 +1196,50 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         zh_tree = _key_tree(json.loads((cc_dir / "translations" / "zh-Hans.json").read_text(encoding="utf-8")))
         self.assertEqual(strings_tree, en_tree)
         self.assertEqual(strings_tree, zh_tree)
+
+        import struct as _struct
+
+        brand_dir = cc_dir / "brand"
+        expected_pngs = {
+            brand_dir / "icon.png": (256, 256),
+            brand_dir / "icon@2x.png": (512, 512),
+            brand_dir / "dark_icon.png": (256, 256),
+            brand_dir / "dark_icon@2x.png": (512, 512),
+            brand_dir / "logo.png": (640, 200),
+            brand_dir / "logo@2x.png": (1280, 400),
+            brand_dir / "dark_logo.png": (640, 200),
+            brand_dir / "dark_logo@2x.png": (1280, 400),
+            root / "addon" / "icon.png": (256, 256),
+            root / "addon" / "logo.png": (640, 200),
+        }
+        for png_path, dims in expected_pngs.items():
+            raw = png_path.read_bytes()
+            self.assertEqual(raw[:8], b"\x89PNG\r\n\x1a\n", f"Invalid PNG header: {png_path}")
+            self.assertEqual(raw[12:16], b"IHDR", f"Missing IHDR chunk: {png_path}")
+            self.assertEqual(_struct.unpack(">II", raw[16:24]), dims, f"Unexpected dimensions for {png_path}")
+
+        import tempfile as _tempfile
+        import zipfile as _zipfile
+        from scripts.build_release_zips import ARCH_SPECS, build_release_zips
+
+        with _tempfile.TemporaryDirectory() as tmp_d:
+            tmp_root = Path(tmp_d)
+            dummy_native = tmp_root / "native"
+            dummy_native.mkdir()
+            for tag, _zip_name, _desc in ARCH_SPECS:
+                (dummy_native / f"xiaomi_mesh_native.{tag}.abi3.so").write_bytes(f"dummy-{tag}".encode())
+            out_dir = tmp_root / "dist"
+            outs = build_release_zips(component_dir=cc_dir, native_dir=dummy_native, out_dir=out_dir)
+            self.assertTrue(outs["universal"].is_file())
+            self.assertTrue(outs["checksums"].is_file())
+            self.assertTrue(outs["table"].is_file())
+            with _zipfile.ZipFile(outs["universal"]) as zf:
+                u_natives = {n for n in zf.namelist() if n.startswith("_native/")}
+            self.assertEqual(len(u_natives), 6)
+            for tag, zip_name, _desc in ARCH_SPECS:
+                with _zipfile.ZipFile(outs[tag]) as zf:
+                    s_natives = [n for n in zf.namelist() if n.startswith("_native/")]
+                self.assertEqual(s_natives, [f"_native/xiaomi_mesh_native.{tag}.abi3.so"], zip_name)
 
     async def test_auto_discovery_gatt_retention_control_and_device_removal(self) -> None:
         cc = importlib.import_module("custom_components.esphome_xiaomi_mesh")
