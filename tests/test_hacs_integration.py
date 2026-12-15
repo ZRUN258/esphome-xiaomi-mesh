@@ -1137,12 +1137,13 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         cc_dir = root / "custom_components" / "esphome_xiaomi_mesh"
         xm_dir = root / "xiaomi_mesh"
         for src_name, dst_rel in (
+            ("_native_loader.py", "core/_native_loader.py"),
+            ("protocol_core.py", "mesh/protocol_core.py"),
             ("mesh_crypto.py", "mesh/_mesh_crypto.py"),
             ("mesh_provisioner.py", "mesh/_mesh_provisioner.py"),
             ("mesh_self_heal.py", "mesh/_mesh_self_heal.py"),
             ("mibeacon.py", "mesh/_mibeacon.py"),
             ("miot_spec.py", "mesh/_miot_spec.py"),
-            ("miot_mesh_catalog.json.gz", "mesh/_miot_mesh_catalog.json.gz"),
             ("proximity_room.py", "mesh/_proximity_room.py"),
             ("esphome_api.py", "esphome/_esphome_api.py"),
             ("esphome_pool.py", "esphome/_esphome_pool.py"),

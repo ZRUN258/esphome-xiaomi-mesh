@@ -144,6 +144,7 @@ from ..mesh._mibeacon import (
 from ..mesh._miot_spec import query_props_for_device
 from ._bundle import HEX24_OR_32_RE, VALID_CATEGORIES, _norm_split_names
 from ._entity_base import strip_device_identifiers_from_config, update_config_entry_data
+from ._native_loader import load_native
 from ._seq_store import MeshSeqJournal
 
 XiaomiMeshConfigEntry: TypeAlias = ConfigEntry["XiaomiMeshCoordinator"]
@@ -278,6 +279,7 @@ class XiaomiMeshCoordinator:
         self.hass = hass
         self.entry = entry
         self.mesh = MeshEngine()
+        self.runtime = load_native().MeshRuntime(2048)
         self.spec_registry = MiotSpecRegistry()
         store_key = runtime_store_key(entry.entry_id)
         self._store: Store[dict[str, Any]] = Store(
@@ -535,6 +537,43 @@ class XiaomiMeshCoordinator:
                 elif raw_bk:
                     with contextlib.suppress(ValueError):
                         self._mibeacon_key_bytes[mac] = bytes.fromhex(raw_bk)
+        self._sync_rust_runtime()
+
+    def _sync_rust_runtime(self) -> None:
+        """Mirror keys, devices, bindkeys, and GATT proxy state into Rust `MeshRuntime`."""
+        rt = getattr(self, "runtime", None)
+        if rt is None:
+            return
+        with contextlib.suppress(Exception):
+            if self.mesh.keys_ready:
+                rt.configure(
+                    bytes(self.mesh.net_key),
+                    bytes(self.mesh.app_key),
+                    iv_index=int(self.mesh.iv_index),
+                    unicast_address=int(self.mesh.unicast_address),
+                    seq=int(self.mesh.seq),
+                    committed_watermark=int(self.mesh.seq),
+                )
+            for dev in self.mesh.devices_by_did.values():
+                if not (1 <= dev.pri_address <= 0xFFFF):
+                    continue
+                dk = bytes.fromhex(dev.dev_key) if len(dev.dev_key) == 32 else None
+                rules = [(r.siid, r.piid, r.fmt, r.notify) for r in dev.learned_rules.values()]
+                rt.register_mesh_device(
+                    dev.did,
+                    int(dev.pri_address),
+                    mac=dev.mac or "",
+                    model=dev.model or "",
+                    category=dev.category or "switch",
+                    dev_key=dk,
+                    rules=rules,
+                )
+            for mac, bk_bytes in self._mibeacon_key_bytes.items():
+                meta = self._mibeacon_keys.get(mac) or {}
+                model_s = str(meta.get("model") or "") if isinstance(meta, Mapping) else ""
+                rt.register_mibeacon_key(mac, bytes(bk_bytes), model=model_s)
+            for pkey in self.pool.connected_proxy_keys:
+                rt.set_proxy_gatt_state(str(pkey), True, False)
 
     def is_device_exposed(self, dev: MeshDevice) -> bool:
         """Whether `dev` should currently create Home Assistant entities."""
@@ -685,6 +724,8 @@ class XiaomiMeshCoordinator:
             "mismatched_network_ids": mismatched,
             "own_device_mismatched_network_ids": own_mismatched,
             "own_device_mismatched_labels": own_labels,
+            "rust_runtime": self.runtime.diagnostics_snapshot(),
+            "native_build": load_native().native_build_info(),
         }
         if device_did is not None:
             dev = mesh.devices_by_did.get(device_did)
@@ -2554,6 +2595,15 @@ class XiaomiMeshCoordinator:
                     changed_dids: dict[str, bool] = {}
                     ha_source = str(getattr(service_info, "source", "") or "ha_bluetooth")
                     for net_pdu in mesh_pdus:
+                        with contextlib.suppress(Exception):
+                            self.runtime.ingest_ble_adv(
+                                ha_source,
+                                mac,
+                                int(rssi),
+                                0x002A,
+                                bytes(net_pdu),
+                                int(now * 1000.0),
+                            )
                         decoded_evts = self.mesh.ingest_adv_mesh_pdu(net_pdu)
                         if decoded_evts:
                             should_watch = True
@@ -2704,6 +2754,15 @@ class XiaomiMeshCoordinator:
         frame = parse_mibeacon(raw, rssi=rssi, fallback_mac=mac)
         if frame is None:
             return
+        with contextlib.suppress(Exception):
+            self.runtime.ingest_ble_adv(
+                self.active_proxy_source or "ha_bluetooth",
+                mac,
+                int(rssi),
+                0xFE95,
+                bytes(raw),
+                int(now * 1000.0),
+            )
         if frame.is_mesh and frame.is_registered:
             self.mesh.note_registered_seen(frame.mac, now=now)
         if frame.is_mesh and frame.is_unprov:
@@ -3106,6 +3165,8 @@ class XiaomiMeshCoordinator:
         if not self._has_ha_bleak_gatt():
             self.active_proxy_mac = sess.ble_mac
             self.active_proxy_source = "esphome_pool"
+            with contextlib.suppress(Exception):
+                self.runtime.set_proxy_gatt_state(sess.proxy_key, True, False)
             self.last_gatt_error = ""
             self._schedule_runtime_save()
             self._notify_hub_listeners()

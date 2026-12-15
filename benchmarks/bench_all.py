@@ -140,60 +140,115 @@ def bench_50_devices_mount_and_io() -> dict[str, Any]:
 
 
 def bench_20k_adv_storm() -> dict[str, Any]:
+    """20,000 non-repeating 32-bit MiBeacon storm + 6-proxy duplicate burst with Python==Rust 5-metric parity."""
     mac = "AA:BB:CC:DD:EE:FF"
     mac_le = bytes.fromhex(mac.replace(":", ""))[::-1]
     bkey16 = bytes.fromhex("00112233445566778899aabbccddeeff")
-    obj = struct.pack("<HBhH", 0x100D, 4, 235, 550)
-    fctrl = 0x5058
-    pid = 0x055B
-    frames = []
-    for i in range(256):
-        ext = i.to_bytes(3, "little")
-        nonce = mac_le + struct.pack("<HB", pid, i & 0xFF) + ext
+    frames: list[bytes] = []
+    for cnt in range(1, 20_001):
+        ext = (cnt >> 8).to_bytes(3, "little")
+        obj = struct.pack("<HBhH", 0x100D, 4, 230 + (cnt % 10), 550)
+        nonce = mac_le + struct.pack("<HB", 0x055B, cnt & 0xFF) + ext
         ct = AESCCM(bkey16, tag_length=4).encrypt(nonce, obj, b"\x11")
-        frames.append(struct.pack("<HHB", fctrl, pid, i & 0xFF) + mac_le + ct[:-4] + ext + ct[-4:])
+        frames.append(struct.pack("<HHB", 0x5058, 0x055B, cnt & 0xFF) + mac_le + ct[:-4] + ext + ct[-4:])
 
-    # Test with 6 proxies pushing duplicate bursts when native_runtime is available, else Python MiBeacon path
-    try:
-        from xiaomi_mesh import _native_loader
+    from xiaomi_mesh import _native_loader
 
-        native = _native_loader.load_native()
-    except Exception:
-        native = None
+    native = _native_loader.load_native()
 
+    # 1. Python reference pass with equivalent dirty-state filtering
     tracemalloc.start()
-    t0 = time.perf_counter()
-    if native is not None and hasattr(native, "MeshRuntime"):
-        rt = native.MeshRuntime()
-        rt.register_mibeacon_key(mac, bkey16, model="miaomiaoce.sensor_ht.t2")
-        proxies = ("p0", "p1", "p2", "p3", "p4", "p5")
-        muts = 0
-        # Pre-convert Python loops cheaply to measure pure storm ingestion
-        for idx in range(20_000):
-            res = rt.ingest_ble_adv(proxies[idx % 6], mac, -55 - (idx % 15), 0xFE95, frames[idx >> 3 & 0xFF], idx * 5)
-            muts += len(res)
-    else:
-        tracker = mibeacon.MiBeaconCounterTracker()
-        muts = 0
-        for idx in range(20_000):
-            raw = frames[(idx >> 3) & 0xFF]
-            fr = mibeacon.parse_mibeacon(raw, rssi=-60)
-            if fr is not None:
-                fc = mibeacon.extract_mibeacon_frame_counter(fr)
-                now_s = idx * 0.005
-                if fc is not None and tracker.should_decrypt(mac, fc, now_s, strict_v4=True, payload=fr.payload):
-                    dec = mibeacon.decrypt_mibeacon(fr, bkey16)
-                    if dec is not None and tracker.commit(mac, dec[1], now_s, strict_v4=True, payload=fr.payload):
-                        muts += len(mibeacon.decode_mibeacon_payload(dec[0]))
-    dt_ms = (time.perf_counter() - t0) * 1000.0
-    _cur, peak_kb = [x / 1024.0 for x in tracemalloc.get_traced_memory()]
+    t_py0 = time.perf_counter()
+    tracker = mibeacon.MiBeaconCounterTracker()
+    py_last_vals: dict[str, object] = {}
+    py_auth_ok = 0
+    py_unique_events = 0
+    py_mutations = 0
+    for idx, raw in enumerate(frames):
+        fr = mibeacon.parse_mibeacon(raw, rssi=-60)
+        if fr is not None:
+            fc = mibeacon.extract_mibeacon_frame_counter(fr)
+            now_s = (idx + 1) * 0.5
+            if fc is not None and tracker.should_decrypt(mac, fc, now_s, strict_v4=True, payload=fr.payload):
+                dec = mibeacon.decrypt_mibeacon(fr, bkey16)
+                if dec is not None and tracker.commit(mac, dec[1], now_s, strict_v4=True, payload=fr.payload):
+                    py_auth_ok += 1
+                    py_unique_events += 1
+                    for key, val, _comp, _meta in mibeacon.decode_mibeacon_payload(dec[0]):
+                        if py_last_vals.get(key) != val:
+                            py_last_vals[key] = val
+                            py_mutations += 1
+    py_ms = (time.perf_counter() - t_py0) * 1000.0
+    _cur, py_peak_kb = [x / 1024.0 for x in tracemalloc.get_traced_memory()]
     tracemalloc.stop()
+    py_metrics = {
+        "ingested": 20_000,
+        "auth_ok": py_auth_ok,
+        "unique_events": py_unique_events,
+        "state_mutations": py_mutations,
+        "emitted_notifications": py_mutations,
+    }
+
+    # 2. Rust MeshRuntime pass on identical 20,000 non-repeating frames
+    tracemalloc.start()
+    t_rs0 = time.perf_counter()
+    rt = native.MeshRuntime(2048)
+    rt.register_mibeacon_key(mac, bkey16, model="miaomiaoce.sensor_ht.t2")
+    rs_notifications = 0
+    for idx, raw in enumerate(frames):
+        muts = rt.ingest_ble_adv("p0", mac, -60, 0xFE95, raw, (idx + 1) * 500)
+        rs_notifications += len(muts)
+    rs_ms = (time.perf_counter() - t_rs0) * 1000.0
+    _cur2, rs_peak_kb = [x / 1024.0 for x in tracemalloc.get_traced_memory()]
+    tracemalloc.stop()
+    snap = rt.diagnostics_snapshot()
+    rs_metrics = {
+        "ingested": int(snap["total_adv_ingested"]),
+        "auth_ok": int(snap["mibeacon_decoded"]),
+        "unique_events": int(snap["unique_events"]),
+        "state_mutations": int(snap["emitted_mutations"]),
+        "emitted_notifications": rs_notifications,
+    }
+    assert py_metrics == rs_metrics, f"Python/Rust parity mismatch: {py_metrics} != {rs_metrics}"
+
+    # 3. Multi-proxy 6-room duplicate burst: 2,000 unique frames x 6 proxies = 12,000 advs
+    rt_mp = native.MeshRuntime(2048)
+    rt_mp.register_mibeacon_key(mac, bkey16, model="miaomiaoce.sensor_ht.t2")
+    proxies = ("p0", "p1", "p2", "p3", "p4", "p5")
+    t_mp0 = time.perf_counter()
+    mp_notifs = 0
+    for u_idx in range(2_000):
+        raw = frames[u_idx]
+        base_ms = (u_idx + 1) * 1000
+        for p_idx, pname in enumerate(proxies):
+            mp_notifs += len(rt_mp.ingest_ble_adv(pname, mac, -55 - p_idx, 0xFE95, raw, base_ms + p_idx * 15))
+    mp_ms = (time.perf_counter() - t_mp0) * 1000.0
+    mp_snap = rt_mp.diagnostics_snapshot()
+    mp_metrics = {
+        "ingested": int(mp_snap["total_adv_ingested"]),
+        "auth_ok": int(mp_snap["mibeacon_decoded"]),
+        "duplicates_dropped": int(mp_snap["ble_engine_duplicates"]),
+        "unique_events": int(mp_snap["unique_events"]),
+        "state_mutations": int(mp_snap["emitted_mutations"]),
+        "emitted_notifications": mp_notifs,
+    }
+    assert mp_metrics["auth_ok"] == 2_000 and mp_metrics["duplicates_dropped"] == 10_000
+
     return {
         "frames": 20_000,
-        "elapsed_ms": round(dt_ms, 2),
-        "heap_peak_kb": round(peak_kb, 2),
-        "emitted_mutations": muts,
-        "backend": "rust" if native is not None and hasattr(native, "MeshRuntime") else "python",
+        "elapsed_ms": round(rs_ms, 2),
+        "python_adapter_ms": round(py_ms, 2),
+        "heap_peak_kb": round(rs_peak_kb, 2),
+        "python_heap_peak_kb": round(py_peak_kb, 2),
+        "emitted_mutations": rs_metrics["state_mutations"],
+        "backend": "rust",
+        "semantic_parity": True,
+        "metrics": rs_metrics,
+        "multi_proxy_12k": {
+            "elapsed_ms": round(mp_ms, 2),
+            "semantic_parity": True,
+            **mp_metrics,
+        },
     }
 
 

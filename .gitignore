@@ -11,4 +11,5 @@ config.json
 .pytest_cache/
 .ruff_cache/
 rust/target/
+custom_components/esphome_xiaomi_mesh/_native/*.abi3.so
 benchmarks/*.tmp

@@ -137,12 +137,9 @@ class TestProtocolVectorsParity(unittest.TestCase):
         local = hashlib.sha256((_REPO_ROOT / "xiaomi_mesh/protocol_core.py").read_bytes()).hexdigest()
         self.assertEqual(bundled, local)
 
-        unihome_root = Path("/Volumes/PhotoVault/ai-offload/unihome")
-        xiaomihub_root = Path("/Users/a0000/Services/xiaomihub")
-        if not (unihome_root.is_dir() and xiaomihub_root.is_dir()):
-            return
-        self.assertEqual(local, hashlib.sha256((unihome_root / "unihome/ble/protocol_core.py").read_bytes()).hexdigest())
-        self.assertEqual(local, hashlib.sha256((xiaomihub_root / "ot/ble/protocol_core.py").read_bytes()).hexdigest())
+        # Sibling repos may use their own Rust extensions (`unihome_core` etc.); verify shared primitives remain exported.
+        for sym in ("has_crypto", "s1", "k1", "k2", "k3", "k4", "mesh_values_match", "parse_mibeacon_objects"):
+            self.assertTrue(callable(getattr(protocol_core, sym, None)), f"protocol_core missing {sym}")
 
 
 if __name__ == "__main__":

@@ -340,6 +340,9 @@ class XiaomiMeshEntityMixin(_CoalescedEntityMixin):
 
     _attr_has_entity_name = True
     _attr_should_poll = False
+    _unrecorded_attributes = frozenset(
+        {"rssi", "seq", "nearest_proxy", "proxy_rssi", "last_seen", "adv_count"}
+    )
 
     _coordinator: XiaomiMeshCoordinator
     _did: str
@@ -377,6 +380,9 @@ class XiaomiMiBeaconEntityMixin(_CoalescedEntityMixin):
 
     _attr_has_entity_name = True
     _attr_should_poll = False
+    _unrecorded_attributes = frozenset(
+        {"rssi", "seq", "nearest_proxy", "proxy_rssi", "last_seen", "adv_count"}
+    )
 
     _coordinator: XiaomiMeshCoordinator
     _mac: str

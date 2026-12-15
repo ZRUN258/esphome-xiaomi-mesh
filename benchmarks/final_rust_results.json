@@ -1,0 +1,46 @@
+{
+  "loc": {
+    "custom_components_python_loc": 31460,
+    "xiaomi_mesh_python_loc": 34958,
+    "total_python_loc": 66418,
+    "rust_loc": 7751
+  },
+  "mount_50_devices": {
+    "mount_time_ms": 20.7,
+    "heap_net_kb": 298.89,
+    "heap_peak_kb": 342.75,
+    "catalog_io_reads": 0,
+    "resolved_specs": 50
+  },
+  "storm_20k_adv": {
+    "frames": 20000,
+    "elapsed_ms": 959.43,
+    "python_adapter_ms": 418.0,
+    "heap_peak_kb": 5.2,
+    "python_heap_peak_kb": 5.35,
+    "emitted_mutations": 20001,
+    "backend": "rust",
+    "semantic_parity": true,
+    "metrics": {
+      "ingested": 20000,
+      "auth_ok": 20000,
+      "unique_events": 20000,
+      "state_mutations": 20001,
+      "emitted_notifications": 20001
+    },
+    "multi_proxy_12k": {
+      "elapsed_ms": 18.45,
+      "semantic_parity": true,
+      "ingested": 12000,
+      "auth_ok": 2000,
+      "duplicates_dropped": 10000,
+      "unique_events": 2000,
+      "state_mutations": 2001,
+      "emitted_notifications": 2001
+    }
+  },
+  "mesh_crypto_10k": {
+    "cycles": 10000,
+    "elapsed_ms": 118.92
+  }
+}

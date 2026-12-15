@@ -2,7 +2,7 @@
 
 Maps multi-brand MIoT & SIG BLE Mesh models to `MiotDeviceSpec` definitions across
 primary entities, wireless events, settings, and diagnostic telemetry via:
-  1. Bundled compressed offline BLE Mesh catalog (`miot_mesh_catalog.json.gz`).
+  1. Compile-time Rust `.rodata` offline BLE Mesh catalog (`xiaomi_mesh_native`).
   2. Local persistent cache (disk JSON or Home Assistant `Store`).
   3. On-demand HTTPS fetch from `https://miot-spec.org/miot-spec-v2/`.
 """
@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import collections
 import contextlib
-import gzip
 import json
 import logging
 import math
@@ -21,13 +20,17 @@ import sys
 import tempfile
 import threading
 import time
-import zlib
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
+
+try:
+    from ._native_loader import load_native
+except ImportError:
+    from ..core._native_loader import load_native
 
 _LOGGER = logging.getLogger(__name__)
 _DEFAULT_BASE_URL = "https://miot-spec.org/miot-spec-v2"
@@ -894,23 +897,6 @@ def _infer_number_mode(vr: tuple[float, float, float] | None) -> str:
     span = abs(hi - lo)
     steps = span / step if step > 0 else span
     return "box" if (steps > 100 or span > 1000) else "slider"
-
-
-def _expand_catalog_urn(raw: str, dt_table: list[str], model: str = "") -> str:
-    s = str(raw or "").strip()
-    if not s or s.startswith("urn:") or not dt_table:
-        return s
-    di_str, sep, rest = s.partition(":")
-    if not sep or not di_str.isdigit():
-        return s
-    di = int(di_str)
-    if not (0 <= di < len(dt_table)):
-        return s
-    parts = rest.split(":")
-    if parts and parts[0] == "~" and model:
-        mp = model.split(".")
-        parts[0] = f"{mp[0]}-{mp[-1]}" if len(mp) >= 2 else model
-    return f"{_DEVICE_URN_PREFIX}{dt_table[di]}:" + ":".join(parts)
 
 
 def _is_q16_power_protect(
@@ -2479,180 +2465,112 @@ _EMPTY_STR_MAP: Mapping[str, str] = MappingProxyType({})
 _EMPTY_INT_MAP: Mapping[str, int] = MappingProxyType({})
 
 
-def _extract_catalog_templates(
-    raw: bytes,
-) -> tuple[bytes, tuple[tuple[int, int], ...], bytes] | None:
-    """Slice & zlib-compress contiguous `"templates":[...]` via fast C `bytes.find`."""
-    marker = b'"templates":['
-    pos = raw.find(marker)
-    if pos < 0:
-        return None
-    arr_start = pos + len(marker) - 1
-    end_pos = raw.find(b'],"urn_tpl":', arr_start)
-    if end_pos < 0:
-        end_pos = raw.find(b"]}", arr_start)
-    if end_pos < 0:
-        return None
-    tpl_arr = raw[arr_start : end_pos + 1]
-    offsets: list[tuple[int, int]] = []
-    if len(tpl_arr) >= 4 and tpl_arr[0] == 91 and tpl_arr[-1] == 93:
-        cur = 1
-        while True:
-            sep = tpl_arr.find(b'},{"s":', cur)
-            if sep < 0:
-                offsets.append((cur, len(tpl_arr) - 1))
-                break
-            offsets.append((cur, sep + 1))
-            cur = sep + 2
-    stripped = raw[:arr_start] + b"[]" + raw[end_pos + 1 :]
-    return zlib.compress(tpl_arr, 1), tuple(offsets), stripped
-
-
-class _CatalogData:
-    """Process-wide shared bundled MIoT catalog & template pool."""
-
-    __slots__ = (
-        "bundled_urn_tpl",
-        "dt_table",
-        "pooled_templates",
-        "raw_models",
-        "template_blob",
-        "template_offsets",
-        "vl_pool",
-        "vr_pool",
-    )
-
-    def __init__(
-        self,
-        *,
-        dt_table: tuple[str, ...],
-        raw_models: Mapping[str, str],
-        template_blob: bytes,
-        template_offsets: tuple[tuple[int, int], ...],
-        bundled_urn_tpl: Mapping[str, int],
-    ) -> None:
-        self.dt_table = dt_table
-        self.raw_models = raw_models
-        self.template_blob = template_blob
-        self.template_offsets = template_offsets
-        self.bundled_urn_tpl = bundled_urn_tpl
-        self.pooled_templates: dict[int, _CompiledSpecCore] = {}
-        self.vl_pool: dict[tuple[tuple[int, str], ...], tuple[tuple[int, str], ...]] = {}
-        self.vr_pool: dict[tuple[float, float, float], tuple[float, float, float]] = {}
-
-
 _CATALOG_LOCK = threading.Lock()
-_CATALOG_CACHE: _CatalogData | None = None
+_POOLED_TEMPLATES: dict[str, _CompiledSpecCore] = {}
+_VL_POOL: dict[tuple[tuple[int, str], ...], tuple[tuple[int, str], ...]] = {}
+_VR_POOL: dict[tuple[float, float, float], tuple[float, float, float]] = {}
 
 
-def _get_global_catalog() -> _CatalogData:
-    global _CATALOG_CACHE
-    with _CATALOG_LOCK:
-        if _CATALOG_CACHE is not None:
-            return _CATALOG_CACHE
-        dt_table: tuple[str, ...] = ()
-        raw_models: Mapping[str, str] = _EMPTY_STR_MAP
-        template_blob = b""
-        template_offsets: tuple[tuple[int, int], ...] = ()
-        bundled_urn_tpl: Mapping[str, int] = _EMPTY_INT_MAP
+class _NativeBundledUrnMapping(Mapping[str, int]):
+    """Zero-allocation mapping over bundled MIoT template URNs stored in Rust `.rodata`."""
 
-        here = Path(__file__).resolve().parent
-        for fname in ("miot_mesh_catalog.json.gz", "_miot_mesh_catalog.json.gz"):
-            cand = here / fname
-            if cand.is_file():
-                try:
-                    raw = gzip.decompress(cand.read_bytes())
-                    extracted = _extract_catalog_templates(raw)
-                    if extracted is not None:
-                        template_blob, template_offsets, stripped = extracted
-                        del raw
-                        data = json.loads(stripped.decode("utf-8"))
-                        del stripped
-                    else:
-                        data = json.loads(raw.decode("utf-8"))
-                        del raw
-                    if isinstance(data, dict):
-                        dt_raw = data.get("dt")
-                        if isinstance(dt_raw, list):
-                            dt_table = tuple(str(x) for x in dt_raw)
-                        models = data.get("models")
-                        if isinstance(models, dict):
-                            raw_models = MappingProxyType({str(k).lower(): str(v) for k, v in models.items()})
-                        if not template_blob:
-                            tpls = data.get("templates")
-                            if isinstance(tpls, list):
-                                enc = json.dumps(tpls, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-                                template_blob = zlib.compress(enc, 1)
-                        ut = data.get("urn_tpl")
-                        if isinstance(ut, dict):
-                            bundled_urn_tpl = MappingProxyType(
-                                {sys.intern(_expand_catalog_urn(str(k), list(dt_table))): int(v) for k, v in ut.items()}
-                            )
-                            if template_offsets and bundled_urn_tpl:
-                                max_idx = max(bundled_urn_tpl.values())
-                                if max_idx >= len(template_offsets):
-                                    template_offsets = ()
-                except Exception as exc:
-                    _LOGGER.debug("Failed loading bundled MIoT catalog %s: %s", cand.name, exc)
-                break
+    __slots__ = ("_bound", "_urn_cache")
 
-        _CATALOG_CACHE = _CatalogData(
-            dt_table=dt_table,
-            raw_models=raw_models,
-            template_blob=template_blob,
-            template_offsets=template_offsets,
-            bundled_urn_tpl=bundled_urn_tpl,
+    def __init__(self, *, bind: bool = False) -> None:
+        self._bound = bind
+        self._urn_cache: dict[str, int] | None = None
+
+    def _map(self) -> dict[str, int]:
+        if not self._bound:
+            return {}
+        if self._urn_cache is None:
+            self._urn_cache = dict(load_native().catalog_bundled_urns())
+        return self._urn_cache
+
+    def __getitem__(self, key: str) -> int:
+        if self._bound and load_native().catalog_lookup_template_by_urn(key) is not None:
+            return self._map().get(key, 0)
+        raise KeyError(key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if self._bound and load_native().catalog_lookup_template_by_urn(key) is not None:
+            return self._map().get(key, 0)
+        return default
+
+    def __contains__(self, key: object) -> bool:
+        return bool(
+            self._bound
+            and isinstance(key, str)
+            and load_native().catalog_lookup_template_by_urn(key) is not None
         )
-        return _CATALOG_CACHE
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._map())
+
+    def __len__(self) -> int:
+        if not self._bound:
+            return 0
+        return int(load_native().catalog_counts()["bundled_specs"])
 
 
 class _CatalogModelMapping(Mapping[str, str]):
-    """Lazy URN-expanding mapping over compact catalog models plus dynamic overrides."""
+    """Zero-Python-heap lookup over Rust `.rodata` catalog models plus dynamic overrides."""
 
-    __slots__ = ("_dt", "_extra", "_raw")
+    __slots__ = ("_bound", "_extra")
 
-    def __init__(
-        self,
-        raw: Mapping[str, str] = _EMPTY_STR_MAP,
-        dt: tuple[str, ...] = (),
-        extra: dict[str, str] | None = None,
-    ) -> None:
-        self._raw = raw
-        self._dt = dt
+    def __init__(self, extra: dict[str, str] | None = None) -> None:
+        self._bound = False
         self._extra: dict[str, str] = extra if extra is not None else {}
 
-    def _bind_catalog(self, raw: Mapping[str, str], dt: tuple[str, ...]) -> None:
-        self._raw = raw
-        self._dt = dt
+    def _bind_catalog(self) -> None:
+        self._bound = True
 
     def __getitem__(self, key: str) -> str:
         if key in self._extra:
             return self._extra[key]
-        raw_val = self._raw[key]
-        return _expand_catalog_urn(raw_val, list(self._dt), key)
+        if self._bound:
+            val = load_native().catalog_lookup_model_urn(key)
+            if val is not None:
+                return val
+        raise KeyError(key)
 
     def get(self, key: str, default: Any = None) -> Any:
         if key in self._extra:
             return self._extra[key]
-        raw_val = self._raw.get(key)
-        if raw_val is None:
-            return default
-        return _expand_catalog_urn(raw_val, list(self._dt), key)
+        if self._bound:
+            val = load_native().catalog_lookup_model_urn(key)
+            if val is not None:
+                return val
+        return default
 
     def __contains__(self, key: object) -> bool:
-        return key in self._extra or key in self._raw
+        if key in self._extra:
+            return True
+        return bool(
+            self._bound
+            and isinstance(key, str)
+            and load_native().catalog_lookup_model_urn(key) is not None
+        )
 
     def __iter__(self) -> Iterator[str]:
-        yield from self._raw
+        if self._bound:
+            models = load_native().catalog_all_models()
+            yield from models
         if self._extra:
             for k in self._extra:
-                if k not in self._raw:
+                if not (self._bound and load_native().catalog_lookup_model_urn(k) is not None):
                     yield k
 
     def __len__(self) -> int:
+        base = int(load_native().catalog_counts()["total_models"]) if self._bound else 0
         if not self._extra:
-            return len(self._raw)
-        return len(self._raw) + sum(1 for k in self._extra if k not in self._raw)
+            return base
+        extra_only = sum(
+            1
+            for k in self._extra
+            if not (self._bound and load_native().catalog_lookup_model_urn(k) is not None)
+        )
+        return base + extra_only
 
     def __setitem__(self, key: str, value: str) -> None:
         self._extra[key] = value
@@ -2660,9 +2578,10 @@ class _CatalogModelMapping(Mapping[str, str]):
     def setdefault(self, key: str, default: str = "") -> str:
         if key in self._extra:
             return self._extra[key]
-        raw_val = self._raw.get(key)
-        if raw_val is not None:
-            return _expand_catalog_urn(raw_val, list(self._dt), key)
+        if self._bound:
+            val = load_native().catalog_lookup_model_urn(key)
+            if val is not None:
+                return val
         self._extra[key] = default
         return default
 
@@ -2677,7 +2596,6 @@ class MiotSpecRegistry:
         "_base_url",
         "_bundled_urn_tpl",
         "_cached_compact",
-        "_catalog",
         "_catalog_loaded",
         "_compiled",
         "_dirty",
@@ -2696,10 +2614,9 @@ class MiotSpecRegistry:
         self._lock = threading.RLock()
         self._remote_fetch_lock = threading.Lock()
         self._catalog_loaded = False
-        self._catalog: _CatalogData | None = None
         self._extra_models: dict[str, str] = {}
         self._models_to_urn = _CatalogModelMapping(extra=self._extra_models)
-        self._template_lru: collections.OrderedDict[int, dict[str, Any]] = collections.OrderedDict()
+        self._template_lru: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()
         self._bundled_urn_tpl: Mapping[str, int] = _EMPTY_INT_MAP
         self._cached_compact: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()  # urn -> compact dict
         self._compiled: collections.OrderedDict[tuple[str, str], MiotDeviceSpec] = collections.OrderedDict()
@@ -2712,55 +2629,40 @@ class MiotSpecRegistry:
         if self._catalog_loaded:
             return
         self._catalog_loaded = True
-        cat = _get_global_catalog()
-        self._catalog = cat
-        self._models_to_urn._bind_catalog(cat.raw_models, cat.dt_table)
-        self._bundled_urn_tpl = cat.bundled_urn_tpl
+        self._models_to_urn._bind_catalog()
+        self._bundled_urn_tpl = _NativeBundledUrnMapping(bind=True)
 
-    def _get_bundled_template(self, tpl_idx: int) -> dict[str, Any] | None:
-        cat = self._catalog
-        if cat is None or not cat.template_blob:
-            return None
-        cached = self._template_lru.get(tpl_idx)
+    def _get_bundled_template(self, eff_urn: str) -> dict[str, Any] | None:
+        cached = self._template_lru.get(eff_urn)
         if cached is not None:
-            self._template_lru.move_to_end(tpl_idx)
+            self._template_lru.move_to_end(eff_urn)
             return cached
-        raw_arr = zlib.decompress(cat.template_blob)
-        if cat.template_offsets:
-            if not (0 <= tpl_idx < len(cat.template_offsets)):
-                return None
-            start, end = cat.template_offsets[tpl_idx]
-            comp = json.loads(raw_arr[start:end].decode("utf-8"))
-        else:
-            tpls = json.loads(raw_arr.decode("utf-8"))
-            if not isinstance(tpls, list) or not (0 <= tpl_idx < len(tpls)):
-                return None
-            comp = tpls[tpl_idx]
+        raw_tpl = load_native().catalog_lookup_template_by_urn(eff_urn)
+        if raw_tpl is None:
+            return None
+        comp = json.loads(bytes(raw_tpl).decode("utf-8"))
         if isinstance(comp, dict):
-            self._template_lru[tpl_idx] = comp
-            self._template_lru.move_to_end(tpl_idx)
+            self._template_lru[eff_urn] = comp
+            self._template_lru.move_to_end(eff_urn)
             while len(self._template_lru) > _MAX_DECODED_TEMPLATES:
                 self._template_lru.popitem(last=False)
             return comp
         return None
 
-    def _get_compiled_bundled_spec(self, tpl_idx: int, *, urn: str, model: str) -> MiotDeviceSpec | None:
-        cat = self._catalog
-        if cat is None:
-            return None
+    def _get_compiled_bundled_spec(self, eff_urn: str, *, model: str) -> MiotDeviceSpec | None:
         with _CATALOG_LOCK:
-            core = cat.pooled_templates.get(tpl_idx)
+            core = _POOLED_TEMPLATES.get(eff_urn)
         if core is None:
-            comp = self._get_bundled_template(tpl_idx)
+            comp = self._get_bundled_template(eff_urn)
             if comp is None:
                 return None
             with _CATALOG_LOCK:
-                core = cat.pooled_templates.get(tpl_idx)
+                core = _POOLED_TEMPLATES.get(eff_urn)
                 if core is None:
-                    core = _compile_spec_core(comp, vl_pool=cat.vl_pool, vr_pool=cat.vr_pool)
-                    cat.pooled_templates[tpl_idx] = core
+                    core = _compile_spec_core(comp, vl_pool=_VL_POOL, vr_pool=_VR_POOL)
+                    _POOLED_TEMPLATES[eff_urn] = core
         return MiotDeviceSpec(
-            urn=urn,
+            urn=eff_urn,
             model=model,
             switch_siids=core[0],
             properties=core[1],
@@ -2771,7 +2673,7 @@ class MiotSpecRegistry:
         )
 
     def preload_catalog(self) -> None:
-        """Load the bundled offline MIoT catalog into memory (safe to run in an executor thread)."""
+        """Bind the Rust `.rodata` offline MIoT catalog with zero disk I/O."""
         with self._lock:
             self._ensure_catalog_loaded()
 
@@ -2780,6 +2682,8 @@ class MiotSpecRegistry:
         with self._lock:
             self._template_lru.clear()
             self._compiled.clear()
+        with contextlib.suppress(Exception):
+            load_native().catalog_clear_cache()
 
     @property
     def catalog_model_count(self) -> int:
@@ -2931,10 +2835,7 @@ class MiotSpecRegistry:
             if comp is not None:
                 spec = build_device_spec(comp, urn=eff_urn, model=model or m_low)
             else:
-                tpl_idx = self._bundled_urn_tpl.get(eff_urn)
-                if tpl_idx is None:
-                    return None
-                spec = self._get_compiled_bundled_spec(tpl_idx, urn=eff_urn, model=model or m_low)
+                spec = self._get_compiled_bundled_spec(eff_urn, model=model or m_low)
                 if spec is None:
                     return None
             self._compiled[cache_key] = spec

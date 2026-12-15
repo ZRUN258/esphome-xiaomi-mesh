@@ -24,6 +24,11 @@ from typing import Any
 
 from . import protocol_core as _pc
 
+try:
+    from ._native_loader import load_native
+except ImportError:
+    from ..core._native_loader import load_native
+
 GATT_PROV_SERVICE_UUID = "00001827-0000-1000-8000-00805f9b34fb"
 GATT_PROV_DATA_IN_UUID = "00002adb-0000-1000-8000-00805f9b34fb"
 GATT_PROV_DATA_OUT_UUID = "00002adc-0000-1000-8000-00805f9b34fb"
@@ -164,8 +169,10 @@ _MAC_SEP_RE = re.compile(r"[:\-\.\s]")
 _HEX12_RE = re.compile(r"[0-9A-F]{12}")
 _ST_I8 = struct.Struct("<b")
 _ST_U16_LE = struct.Struct("<H")
+_ST_U16_BE = struct.Struct(">H")
 _ST_I16_LE = struct.Struct("<h")
 _ST_U32_LE = struct.Struct("<I")
+_ST_U32_BE = struct.Struct(">I")
 _ST_I32_LE = struct.Struct("<i")
 _ST_F32_LE = struct.Struct("<f")
 _ST_HB_LE = struct.Struct("<HB")
@@ -177,34 +184,10 @@ _ST_3H_LE = struct.Struct("<HHH")
 _ST_3HB_LE = struct.Struct("<HHHB")
 _ST_5H_LE = struct.Struct("<HHHHH")
 _ST_HBB_LE = struct.Struct("<HBB")
-_ST_U16_BE = struct.Struct(">H")
-_ST_U32_BE = struct.Struct(">I")
-_ST_BIH_BE = struct.Struct(">BIH")
-_ST_IH_BE = struct.Struct(">IH")
-_ST_NET_NONCE = struct.Struct(">BIH2xI")
-_ST_ACC_NONCE = struct.Struct(">BIHHI")
-
-_CRYPTO_CACHE: tuple | None = None
-_CRYPTO_CHECKED = False
-
-
-def _crypto():
-    global _CRYPTO_CACHE, _CRYPTO_CHECKED
-    if not _CRYPTO_CHECKED:
-        _CRYPTO_CHECKED = True
-        try:
-            from cryptography.hazmat.primitives import cmac
-            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-            from cryptography.hazmat.primitives.ciphers.aead import AESCCM
-
-            _CRYPTO_CACHE = (cmac, Cipher, algorithms, modes, AESCCM)
-        except Exception:
-            _CRYPTO_CACHE = None
-    return _CRYPTO_CACHE
 
 
 def has_crypto() -> bool:
-    """Return True if `cryptography` AES primitives are available."""
+    """Return True if the compiled Rust crypto engine is available."""
     return _pc.has_crypto()
 
 
@@ -217,43 +200,6 @@ def mesh_values_match(
 ) -> bool:
     """Return True when a reported Mesh property state satisfies a target write."""
     return _pc.mesh_values_match(reported, target, category=category, piid=piid)
-
-
-_ECB_TLS = threading.local()
-
-
-def _ecb_encryptor(key: bytes):
-    """Return a cached thread-local AES-ECB encryptor for *key* (max 64 keys per thread)."""
-    cache: dict[bytes, Any] | None = getattr(_ECB_TLS, "cache", None)
-    if cache is None:
-        cache = {}
-        _ECB_TLS.cache = cache
-    enc = cache.get(key)
-    if enc is None:
-        if len(cache) >= 64:
-            old_enc = cache.pop(next(iter(cache)))
-            with contextlib.suppress(Exception):
-                old_enc.finalize()
-        enc = _ecb_cipher(key).encryptor()
-        cache[key] = enc
-    return enc
-
-
-@functools.lru_cache(maxsize=64)
-def _ecb_cipher(key: bytes):
-    mod = _CRYPTO_CACHE or _crypto()
-    if mod is None:
-        raise RuntimeError("cryptography package is required")
-    _cmac, cipher_cls, algorithms, modes, _aesccm = mod
-    return cipher_cls(algorithms.AES(key), modes.ECB())
-
-
-@functools.lru_cache(maxsize=64)
-def _aesccm_cipher(key: bytes, tag_length: int):
-    mod = _CRYPTO_CACHE or _crypto()
-    if mod is None:
-        raise RuntimeError("cryptography package is required")
-    return mod[4](key, tag_length=tag_length)
 
 
 def aes_cmac(key: bytes, msg: bytes) -> bytes:
@@ -307,47 +253,13 @@ def match_proxy_service_data(
     scratch_in: bytearray | None = None,
     scratch_out: bytearray | None = None,
 ) -> tuple[bool, int | None]:
-    """Check if `0x1828` GATT Proxy Service Data belongs to our Mesh network.
-
-    Returns `(matched, matched_unicast_addr_or_None)`.
-    Supports Identification Type `0x00` (Network ID) and `0x01` (Node Identity).
-    """
+    """Check if `0x1828` GATT Proxy Service Data belongs to our Mesh network."""
+    del id_ecb, id_enc, scratch_in, scratch_out
     if not service_data or len(network_id) != 8:
         return False, None
-    id_type = service_data[0]
-    if id_type == 0x00 and len(service_data) >= 9:
-        return service_data[1:9] == network_id, None
-    if (
-        id_type == 0x01
-        and len(service_data) >= 17
-        and known_addresses
-        and (id_enc is not None or id_ecb is not None or len(identity_key) == 16)
-    ):
-        mv = memoryview(service_data)
-        adv_hash = mv[1:9]
-        blk = scratch_in if scratch_in is not None else bytearray(16)
-        blk[:6] = b"\x00\x00\x00\x00\x00\x00"
-        blk[6:14] = mv[9:17]
-        out = scratch_out if scratch_out is not None else bytearray(32)
-        out_tail = memoryview(out)[8:16]
-        if id_enc is not None:
-            for addr in known_addresses:
-                _ST_U16_BE.pack_into(blk, 14, addr & 0xFFFF)
-                id_enc.update_into(blk, out)
-                if out_tail == adv_hash:
-                    return True, addr
-            return False, None
-        enc = id_ecb.encryptor() if id_ecb is not None else _ecb_encryptor(identity_key)
-        try:
-            for addr in known_addresses:
-                _ST_U16_BE.pack_into(blk, 14, addr & 0xFFFF)
-                enc.update_into(blk, out)
-                if out_tail == adv_hash:
-                    return True, addr
-        finally:
-            if id_ecb is not None:
-                enc.finalize()
-    return False, None
+    ik = identity_key if len(identity_key) == 16 else None
+    addrs = [int(a) & 0xFFFF for a in known_addresses] if known_addresses else None
+    return load_native().match_proxy_service_data(bytes(service_data), bytes(network_id), ik, addrs)
 
 
 @functools.lru_cache(maxsize=64)
@@ -420,33 +332,6 @@ class ProxySarAssembler:
         return None
 
 
-def _pack_u24(val: int) -> bytes:
-    return bytes(((val >> 16) & 0xFF, (val >> 8) & 0xFF, val & 0xFF))
-
-
-def _unpack_u24(raw: bytes | memoryview) -> int:
-    return (raw[0] << 16) | (raw[1] << 8) | raw[2]
-
-
-def _build_net_nonce(ctl_ttl: int, seq: int, src: int, iv_index: int, is_proxy_config: bool) -> tuple[bytes, int]:
-    if is_proxy_config:
-        return _ST_NET_NONCE.pack(0x03, seq & 0xFFFFFF, src & 0xFFFF, iv_index & 0xFFFFFFFF), 8
-    return (
-        _ST_NET_NONCE.pack(0x00, ((ctl_ttl & 0xFF) << 24) | (seq & 0xFFFFFF), src & 0xFFFF, iv_index & 0xFFFFFFFF),
-        8 if (ctl_ttl & 0x80) else 4,
-    )
-
-
-def _build_access_nonce(is_dev_key: bool, aszmic: int, seq: int, src: int, dst: int, iv_index: int) -> bytes:
-    return _ST_ACC_NONCE.pack(
-        0x02 if is_dev_key else 0x01,
-        ((aszmic & 1) << 31) | (seq & 0xFFFFFF),
-        src & 0xFFFF,
-        dst & 0xFFFF,
-        iv_index & 0xFFFFFFFF,
-    )
-
-
 def encrypt_network_pdu(
     *,
     nid: int,
@@ -466,38 +351,21 @@ def encrypt_network_pdu(
     scratch_in: bytearray | None = None,
     scratch_out: bytearray | None = None,
 ) -> bytes:
-    """Encrypt & obfuscate a SIG Mesh Network PDU or Proxy Configuration PDU."""
-    ctl_ttl = ((1 if ctl else 0) << 7) | (ttl & 0x7F)
-    seq24 = seq & 0xFFFFFF
-    src16 = src & 0xFFFF
-    iv32 = iv_index & 0xFFFFFFFF
-    nonce, tag_len = _build_net_nonce(ctl_ttl, seq24, src16, iv32, is_proxy_config)
-    ccm = enc_ccm if enc_ccm is not None else _aesccm_cipher(enc_key, tag_len)
-    enc_payload = ccm.encrypt(nonce, _ST_U16_BE.pack(dst & 0xFFFF) + transport_pdu, b"")
-    in_buf = scratch_in if scratch_in is not None else bytearray(16)
-    out_buf = scratch_out if scratch_out is not None else bytearray(32)
-    in_buf[:5] = b"\x00\x00\x00\x00\x00"
-    _ST_U32_BE.pack_into(in_buf, 5, iv32)
-    if len(enc_payload) >= 7:
-        in_buf[9:16] = memoryview(enc_payload)[:7]
-    else:
-        in_buf[9:16] = b"\x00\x00\x00\x00\x00\x00\x00"
-        in_buf[9 : 9 + len(enc_payload)] = enc_payload
-    if priv_enc is not None:
-        priv_enc.update_into(in_buf, out_buf)
-    elif priv_ecb is not None:
-        ecb = priv_ecb.encryptor()
-        try:
-            ecb.update_into(in_buf, out_buf)
-        finally:
-            ecb.finalize()
-    else:
-        _ecb_encryptor(priv_key).update_into(in_buf, out_buf)
-    p_hi, p_lo = _ST_IH_BE.unpack_from(out_buf, 0)
-    hdr_hi = ((ctl_ttl << 24) | seq24) ^ p_hi
-    obf_src = src16 ^ p_lo
-    ivi_nid = ((iv_index & 1) << 7) | (nid & 0x7F)
-    return _ST_BIH_BE.pack(ivi_nid, hdr_hi, obf_src) + enc_payload
+    """Encrypt & obfuscate a SIG Mesh Network PDU or Proxy Configuration PDU via Rust."""
+    del enc_ccm, priv_ecb, priv_enc, scratch_in, scratch_out
+    return load_native().encrypt_network_pdu(
+        nid & 0x7F,
+        enc_key,
+        priv_key,
+        iv_index & 0xFFFFFFFF,
+        bool(ctl),
+        ttl & 0x7F,
+        seq & 0xFFFFFF,
+        src & 0xFFFF,
+        dst & 0xFFFF,
+        bytes(transport_pdu),
+        bool(is_proxy_config),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -527,69 +395,27 @@ def decrypt_network_pdu(
     scratch_in: bytearray | None = None,
     scratch_out: bytearray | None = None,
 ) -> DecryptedNetworkPdu | None:
-    """De-obfuscate & decrypt a SIG Mesh Network or Proxy Configuration PDU."""
-    if (_CRYPTO_CACHE is None and _crypto() is None) or len(pdu) < 14:
+    """De-obfuscate & decrypt a SIG Mesh Network or Proxy Configuration PDU via Rust."""
+    del enc_ccm4, enc_ccm8, priv_ecb, priv_enc, scratch_in, scratch_out
+    res = load_native().decrypt_network_pdu(
+        bytes(pdu),
+        nid & 0x7F,
+        enc_key,
+        priv_key,
+        iv_index & 0xFFFFFFFF,
+        bool(is_proxy_config),
+    )
+    if res is None:
         return None
-    b0 = pdu[0]
-    ivi = (b0 >> 7) & 0x01
-    pdu_nid = b0 & 0x7F
-    if pdu_nid != (nid & 0x7F):
-        return None
-
-    # SIG Mesh Profile 3.4.6.3: IVI matches current IV Index or IV Index - 1 (reject IVI=1 at IV=0)
-    if (iv_index & 1) == ivi:
-        eff_iv = iv_index
-    elif iv_index > 0:
-        eff_iv = iv_index - 1
-    else:
-        return None
-    iv32 = eff_iv & 0xFFFFFFFF
-    in_buf = scratch_in if scratch_in is not None else bytearray(16)
-    out_buf = scratch_out if scratch_out is not None else bytearray(32)
-    in_buf[:5] = b"\x00\x00\x00\x00\x00"
-    _ST_U32_BE.pack_into(in_buf, 5, iv32)
-    in_buf[9:16] = memoryview(pdu)[7:14]
-    if priv_enc is not None:
-        priv_enc.update_into(in_buf, out_buf)
-    elif priv_ecb is not None:
-        ecb = priv_ecb.encryptor()
-        try:
-            ecb.update_into(in_buf, out_buf)
-        finally:
-            ecb.finalize()
-    else:
-        _ecb_encryptor(priv_key).update_into(in_buf, out_buf)
-    obf_hi, obf_src = _ST_IH_BE.unpack_from(pdu, 1)
-    p_hi, p_lo = _ST_IH_BE.unpack_from(out_buf, 0)
-    hdr_hi = obf_hi ^ p_hi
-    ctl_ttl = (hdr_hi >> 24) & 0xFF
-    seq = hdr_hi & 0xFFFFFF
-    src = obf_src ^ p_lo
-    if not is_proxy_config and not (0x0001 <= src <= 0x7FFF):
-        return None
-    ctl = bool(ctl_ttl & 0x80)
-    ttl = ctl_ttl & 0x7F
-    nonce, tag_len = _build_net_nonce(ctl_ttl, seq, src, iv32, is_proxy_config)
-    if len(pdu) < 9 + tag_len:
-        return None
-    enc_payload = memoryview(pdu)[7:]
-    ccm = enc_ccm8 if tag_len == 8 else enc_ccm4
-    if ccm is None:
-        ccm = _aesccm_cipher(enc_key, tag_len)
-    try:
-        plain = ccm.decrypt(nonce, enc_payload, b"")
-    except Exception:
-        return None
-    dst = _ST_U16_BE.unpack_from(plain, 0)[0]
     return DecryptedNetworkPdu(
-        iv_index=eff_iv,
-        nid=pdu_nid,
-        ctl=ctl,
-        ttl=ttl,
-        seq=seq,
-        src=src,
-        dst=dst,
-        transport_pdu=plain[2:],
+        iv_index=res["iv_index"],
+        nid=res["nid"],
+        ctl=res["ctl"],
+        ttl=res["ttl"],
+        seq=res["seq"],
+        src=res["src"],
+        dst=res["dst"],
+        transport_pdu=res["transport_pdu"],
     )
 
 
@@ -605,10 +431,18 @@ def encrypt_access_payload(
     is_dev_key: bool = False,
     ccm: Any = None,
 ) -> bytes:
-    """Encrypt Upper Transport Access payload with `AppKey` (0x01) or `DevKey` (0x02)."""
-    nonce = _build_access_nonce(is_dev_key, aszmic, seq, src, dst, iv_index)
-    cipher = ccm if ccm is not None else _aesccm_cipher(app_key, 8 if aszmic else 4)
-    return cipher.encrypt(nonce, access_payload, b"")
+    """Encrypt Upper Transport Access payload with `AppKey` (0x01) or `DevKey` (0x02) via Rust."""
+    del ccm
+    return load_native().encrypt_access_payload(
+        app_key,
+        iv_index & 0xFFFFFFFF,
+        seq & 0xFFFFFF,
+        src & 0xFFFF,
+        dst & 0xFFFF,
+        bytes(access_payload),
+        int(aszmic) & 1,
+        bool(is_dev_key),
+    )
 
 
 def decrypt_access_payload(
@@ -623,16 +457,18 @@ def decrypt_access_payload(
     is_dev_key: bool = False,
     ccm: Any = None,
 ) -> bytes | None:
-    """Decrypt Upper Transport Access payload with `AppKey` (0x01) or `DevKey` (0x02)."""
-    tag_len = 8 if aszmic else 4
-    if (_CRYPTO_CACHE is None and _crypto() is None) or len(enc_access) < tag_len + 1:
-        return None
-    nonce = _build_access_nonce(is_dev_key, aszmic, seq, src, dst, iv_index)
-    cipher = ccm if ccm is not None else _aesccm_cipher(app_key, tag_len)
-    try:
-        return cipher.decrypt(nonce, enc_access, b"")
-    except Exception:
-        return None
+    """Decrypt Upper Transport Access payload with `AppKey` (0x01) or `DevKey` (0x02) via Rust."""
+    del ccm
+    return load_native().decrypt_access_payload(
+        app_key,
+        iv_index & 0xFFFFFFFF,
+        seq & 0xFFFFFF,
+        src & 0xFFFF,
+        dst & 0xFFFF,
+        bytes(enc_access),
+        int(aszmic) & 1,
+        bool(is_dev_key),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -983,21 +819,19 @@ def encode_property_set(
 
 def pack_two_key_indexes(first: int, second: int) -> bytes:
     """Pack two 12-bit SIG Mesh key indexes into 3 octets (Section 4.3.1.1)."""
-    a = first & 0x0FFF
-    b = second & 0x0FFF
-    return bytes((a & 0xFF, ((a >> 8) & 0x0F) | ((b & 0x0F) << 4), (b >> 4) & 0xFF))
+    return load_native().pack_two_key_indexes(first & 0x0FFF, second & 0x0FFF)
 
 
 def encode_config_composition_data_get(page: int = 0) -> bytes:
     """Encode `Config Composition Data Get` (`0x8008`, page 0)."""
-    return OP_CFG_COMPOSITION_DATA_GET + bytes((page & 0xFF,))
+    return load_native().encode_config_composition_data_get(page & 0xFF)
 
 
 def encode_config_appkey_add(app_key: bytes, *, net_key_idx: int = 0, app_key_idx: int = 0) -> bytes:
     """Encode `Config AppKey Add` (`0x00`, 20 bytes total)."""
     if len(app_key) != 16:
         raise ValueError("app_key must be 16 bytes")
-    return OP_CFG_APPKEY_ADD + pack_two_key_indexes(net_key_idx, app_key_idx) + app_key
+    return load_native().encode_config_appkey_add(bytes(app_key), net_key_idx & 0x0FFF, app_key_idx & 0x0FFF)
 
 
 def encode_config_model_app_bind(
@@ -1008,253 +842,22 @@ def encode_config_model_app_bind(
     company_id: int | None = None,
 ) -> bytes:
     """Encode `Config Model App Bind` (`0x803D`) for a SIG (2B) or Vendor (4B) model."""
-    head = OP_CFG_MODEL_APP_BIND + _ST_2H_LE.pack(elem_addr & 0x7FFF, app_key_idx & 0x0FFF)
-    if company_id is not None:
-        return head + _ST_2H_LE.pack(company_id & 0xFFFF, model_id & 0xFFFF)
-    return head + _ST_U16_LE.pack(model_id & 0xFFFF)
+    return load_native().encode_config_model_app_bind(
+        elem_addr & 0x7FFF,
+        model_id & 0xFFFF,
+        app_key_idx & 0x0FFF,
+        None if company_id is None else (company_id & 0xFFFF),
+    )
 
 
 def parse_composition_data_page0(data: bytes) -> dict | None:
     """Parse SIG Mesh Composition Data Page 0 (`CID/PID/VID/CRPL/Features/Elements`)."""
-    if len(data) < 10:
-        return None
-    cid, pid, vid, crpl, features = _ST_5H_LE.unpack_from(data, 0)
-    pos = 10
-    elements: list[dict] = []
-    all_sig: set[int] = set()
-    while pos + 4 <= len(data):
-        loc, num_s, num_v = _ST_HBB_LE.unpack_from(data, pos)
-        pos += 4
-        if pos + num_s * 2 + num_v * 4 > len(data):
-            break
-        sig_models: list[int] = []
-        for _ in range(num_s):
-            mid = _ST_U16_LE.unpack_from(data, pos)[0]
-            pos += 2
-            sig_models.append(mid)
-            all_sig.add(mid)
-        vendor_models: list[tuple[int, int]] = []
-        for _ in range(num_v):
-            vcid, vmid = _ST_2H_LE.unpack_from(data, pos)
-            pos += 4
-            vendor_models.append((vcid, vmid))
-        elements.append({"loc": loc, "sig_models": sig_models, "vendor_models": vendor_models})
-
-    if SIG_MODEL_LIGHT_HSL_SERVER in all_sig:
-        inferred = "rgb_light"
-    elif SIG_MODEL_LIGHT_CTL_SERVER in all_sig or SIG_MODEL_LIGHT_CTL_TEMP_SERVER in all_sig:
-        inferred = "cct_light"
-    elif SIG_MODEL_LIGHT_LIGHTNESS_SERVER in all_sig:
-        inferred = "light"
-    else:
-        inferred = "switch"
-    return {
-        "cid": cid,
-        "pid": pid,
-        "vid": vid,
-        "crpl": crpl,
-        "features": features,
-        "elements": elements,
-        "inferred_category": inferred,
-    }
+    return load_native().parse_composition_data_page0(bytes(data))
 
 
 def decode_access_message(src: int, dst: int, access: bytes) -> dict | None:
     """Decode Xiaomi `0x038F` MIoT Spec, SIG Mesh models, or Foundation Config status messages."""
-    if not access:
-        return None
-    b0 = access[0]
-    if (b0 & 0xC0) == 0xC0 and len(access) >= 3 and access[1] == 0x8F and access[2] == 0x03:
-        params = memoryview(access)[3:]
-        if b0 in (OP_MIOT_STATUS[0], OP_MIOT_INDICATION[0]) and len(params) >= 2:
-            is_typed8 = len(params) == 8 and params[7] in (MIOT_TYPE_NUMBER, MIOT_TYPE_BOOL, MIOT_TYPE_FLOAT)
-            out_msg: dict[str, object] = {
-                "kind": "miot_status",
-                "notify": "C5",
-                "src": src,
-                "dst": dst,
-                "siid": params[0],
-                "piid": params[1],
-                "_raw_data": bytes(params[2:6] if is_typed8 else params[2:]),
-            }
-            if is_typed8:
-                out_msg["tid"] = params[6]
-                out_msg["miot_type"] = params[7]
-            if b0 == OP_MIOT_INDICATION[0]:
-                out_msg["indication"] = True
-                out_msg["_raw_params"] = bytes(params[:8])
-            return out_msg
-        if b0 in (OP_MIOT_EVENT[0], OP_MIOT_EVENT_IND[0]) and len(params) >= 2:
-            return {
-                "kind": "miot_event",
-                "notify": f"{b0:02X}",
-                "src": src,
-                "dst": dst,
-                "siid": params[0],
-                "eiid": params[1],
-                "data_hex": bytes(params[2:]).hex(),
-            }
-        if b0 == OP_MIOT_ACTION_ACK[0] and len(params) >= 2:
-            return {
-                "kind": "miot_action_ack",
-                "notify": "C6",
-                "src": src,
-                "dst": dst,
-                "siid": params[0],
-                "aiid": params[1],
-                "data_hex": bytes(params[2:]).hex(),
-            }
-        return {
-            "kind": "miot_vendor",
-            "src": src,
-            "dst": dst,
-            "opcode": access[:3].hex(),
-            "data_hex": bytes(params).hex(),
-        }
-    if (b0 & 0xC0) == 0xC0 and len(access) >= 3:
-        return {
-            "kind": "vendor_3b",
-            "src": src,
-            "dst": dst,
-            "opcode": access[:3].hex(),
-            "data_hex": access[3:].hex(),
-        }
-    if (b0 & 0xC0) == 0x80 and len(access) >= 2:
-        op2 = access[:2]
-        params = access[2:]
-        if op2 == OP_CFG_APPKEY_STATUS and len(params) >= 4:
-            return {
-                "kind": "cfg_appkey_status",
-                "src": src,
-                "dst": dst,
-                "status": params[0],
-                "indexes_hex": params[1:4].hex(),
-            }
-        if op2 == OP_CFG_MODEL_APP_STATUS and len(params) >= 7:
-            status = params[0]
-            elem_addr, app_idx = _ST_2H_LE.unpack_from(params, 1)
-            model_raw = params[5:]
-            out_cfg: dict = {
-                "kind": "cfg_model_app_status",
-                "src": src,
-                "dst": dst,
-                "status": status,
-                "elem_addr": elem_addr,
-                "app_key_idx": app_idx,
-            }
-            if len(model_raw) >= 4:
-                vcid, vmid = _ST_2H_LE.unpack_from(model_raw, 0)
-                out_cfg["company_id"] = vcid
-                out_cfg["model_id"] = vmid
-            elif len(model_raw) >= 2:
-                out_cfg["model_id"] = _ST_U16_LE.unpack_from(model_raw, 0)[0]
-            return out_cfg
-        if op2 == OP_CFG_NODE_RESET_STATUS:
-            return {"kind": "cfg_node_reset_status", "src": src, "dst": dst}
-        if op2 == OP_GEN_ONOFF_STATUS and len(params) >= 1:
-            out_onoff: dict = {
-                "kind": "gen_onoff_status",
-                "notify": "8204",
-                "src": src,
-                "dst": dst,
-                "present_onoff": int(params[0] != 0),
-            }
-            if len(params) >= 3:
-                out_onoff["target_onoff"] = int(params[1] != 0)
-                out_onoff["remaining_time"] = params[2]
-            return out_onoff
-        if op2 == OP_GEN_LEVEL_STATUS and len(params) >= 2:
-            return {
-                "kind": "gen_level_status",
-                "notify": "8208",
-                "src": src,
-                "dst": dst,
-                "present_level": _ST_I16_LE.unpack_from(params, 0)[0],
-            }
-        if op2 == OP_LIGHTNESS_STATUS and len(params) >= 2:
-            out_light: dict[str, object] = {
-                "kind": "lightness_status",
-                "notify": "824E",
-                "src": src,
-                "dst": dst,
-                "present_lightness": _ST_U16_LE.unpack_from(params, 0)[0],
-            }
-            if len(params) >= 5:
-                out_light["target_lightness"] = _ST_U16_LE.unpack_from(params, 2)[0]
-                out_light["remaining_time"] = params[4]
-            return out_light
-        if op2 == OP_CTL_STATUS and len(params) >= 4:
-            lightness, temp = _ST_2H_LE.unpack_from(params, 0)
-            out_ctl: dict[str, object] = {
-                "kind": "ctl_status",
-                "notify": "8260",
-                "src": src,
-                "dst": dst,
-                "present_lightness": lightness,
-                "present_temperature": temp,
-            }
-            if len(params) >= 9:
-                t_lightness, t_temp = _ST_2H_LE.unpack_from(params, 4)
-                out_ctl["target_lightness"] = t_lightness
-                out_ctl["target_temperature"] = t_temp
-                out_ctl["remaining_time"] = params[8]
-            return out_ctl
-        if op2 == OP_CTL_TEMP_STATUS and len(params) >= 2:
-            out_temp: dict[str, object] = {
-                "kind": "ctl_temp_status",
-                "notify": "8266",
-                "src": src,
-                "dst": dst,
-                "present_temperature": _ST_U16_LE.unpack_from(params, 0)[0],
-            }
-            if len(params) >= 4:
-                out_temp["delta_uv"] = _ST_I16_LE.unpack_from(params, 2)[0]
-            if len(params) >= 9:
-                out_temp["target_temperature"] = _ST_U16_LE.unpack_from(params, 4)[0]
-                out_temp["target_delta_uv"] = _ST_I16_LE.unpack_from(params, 6)[0]
-                out_temp["remaining_time"] = params[8]
-            return out_temp
-        if op2 == OP_LIGHT_HSL_STATUS and len(params) >= 6:
-            lightness, hue, sat = _ST_3H_LE.unpack_from(params, 0)
-            rgb24 = hsl16_to_rgb24(hue, sat, lightness if 0 < lightness < 65535 else 32768)
-            out_hsl: dict[str, object] = {
-                "kind": "light_hsl_status",
-                "notify": "8278",
-                "src": src,
-                "dst": dst,
-                "present_lightness": lightness,
-                "present_hue": hue,
-                "present_saturation": sat,
-                "rgb24": rgb24,
-            }
-            if len(params) >= 7:
-                out_hsl["remaining_time"] = params[6]
-            return out_hsl
-        return {
-            "kind": "sig_2b",
-            "src": src,
-            "dst": dst,
-            "opcode": op2.hex(),
-            "data_hex": params.hex(),
-        }
-    if b0 == OP_CFG_COMPOSITION_DATA_STATUS[0] and len(access) >= 12:
-        page = access[1]
-        parsed = parse_composition_data_page0(access[2:]) if page == 0 else None
-        return {
-            "kind": "cfg_composition_data_status",
-            "src": src,
-            "dst": dst,
-            "page": page,
-            "composition": parsed,
-            "data_hex": access[2:].hex(),
-        }
-    return {
-        "kind": "sig_1b",
-        "src": src,
-        "dst": dst,
-        "opcode": f"{b0:02x}",
-        "data_hex": access[1:].hex(),
-    }
+    return load_native().decode_access_message(src & 0xFFFF, dst & 0xFFFF, bytes(access))
 
 
 def generate_local_mesh_keys() -> dict:
@@ -1646,18 +1249,6 @@ class MeshEngine:
         self.identity_key = derive_identity_key(nk)
         self.beacon_key = derive_beacon_key(nk)
         self.aid = k4(ak)
-        if self._priv_enc is not None:
-            with contextlib.suppress(Exception):
-                self._priv_enc.finalize()
-        if self._id_enc is not None:
-            with contextlib.suppress(Exception):
-                self._id_enc.finalize()
-        self._priv_enc = _ecb_cipher(priv_k).encryptor()
-        self._id_enc = _ecb_cipher(self.identity_key).encryptor()
-        self._enc_ccm4 = _aesccm_cipher(enc_k, 4)
-        self._enc_ccm8 = _aesccm_cipher(enc_k, 8)
-        self._app_ccm4 = _aesccm_cipher(ak, 4)
-        self._app_ccm8 = _aesccm_cipher(ak, 8)
         if keys_changed:
             self.rx_adv_foreign_nid = 0
             self.rx_adv_mic_failed = 0
@@ -2241,7 +1832,7 @@ class MeshEngine:
         for seg_o, seg_body in enumerate(segs):
             seg_seq = (seq0 + seg_o) & 0xFFFFFF
             hdr24 = (szmic << 23) | (seq_zero << 10) | ((seg_o & 0x1F) << 5) | (seg_n & 0x1F)
-            lt_pdu = bytes([0x80 | akf_aid]) + _pack_u24(hdr24) + seg_body
+            lt_pdu = bytes([0x80 | akf_aid]) + hdr24.to_bytes(3, "big") + seg_body
             net_pdu = encrypt_network_pdu(
                 nid=self.nid,
                 enc_key=self.enc_key,
@@ -2774,7 +2365,7 @@ class MeshEngine:
 
         if len(dec.transport_pdu) < 5:
             return []
-        hdr24 = _unpack_u24(dec.transport_pdu[1:4])
+        hdr24 = int.from_bytes(dec.transport_pdu[1:4], "big")
         szmic = (hdr24 >> 23) & 1
         seq_zero = (hdr24 >> 10) & 0x1FFF
         seg_o = (hdr24 >> 5) & 0x1F
