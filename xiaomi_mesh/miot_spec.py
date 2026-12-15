@@ -32,6 +32,11 @@ try:
 except ImportError:
     from ..core._native_loader import load_native
 
+try:
+    from .remote_catalog import community_catalog_pr_url, fetch_remote_model_entry
+except ImportError:
+    from ..core._remote_catalog import community_catalog_pr_url, fetch_remote_model_entry
+
 _LOGGER = logging.getLogger(__name__)
 _DEFAULT_BASE_URL = "https://miot-spec.org/miot-spec-v2"
 _DEVICE_URN_PREFIX = "urn:miot-spec-v2:device:"
@@ -2921,6 +2926,14 @@ class MiotSpecRegistry:
                     return None
 
         eff_urn = self.resolve_urn(model=m_low, urn=urn)
+        if not eff_urn and m_low:
+            # Fast O(1) lookup via elvin-li/miot-catalog static shards before fetching full instances index.
+            with contextlib.suppress(Exception):
+                remote_entry = fetch_remote_model_entry(m_low, timeout=min(timeout, 6.0))
+                if remote_entry and isinstance(remote_entry.get("urn"), str):
+                    eff_urn = remote_entry["urn"]
+                    with self._lock:
+                        self._models_to_urn.setdefault(m_low, eff_urn)
         if not eff_urn and m_low:
             try:
                 self._ensure_remote_instances(timeout=timeout)

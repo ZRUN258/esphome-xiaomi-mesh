@@ -66,7 +66,7 @@ jobs:
             echo "::error::SMARTHOME_CORE_TOKEN secret is required to fetch elvin-li/smarthome-core"
             exit 1
           fi
-          git config --global url."https://x-access-token:${SMARTHOME_CORE_TOKEN}@github.com/".insteadOf "https://github.com/"
+          git config --global url."https://x-access-token:${SMARTHOME_CORE_TOKEN}@github.com/elvin-li/smarthome-core.git".insteadOf "https://github.com/elvin-li/smarthome-core.git"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -78,6 +78,8 @@ jobs:
           pip install ziglang cargo-zigbuild
 
       - name: Build py-bridge (${{ matrix.tag }})
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
         run: |
           export PYO3_PYTHON="$(which python)"
           cd rust

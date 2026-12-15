@@ -23,22 +23,33 @@ jobs:
         env:
           SMARTHOME_CORE_TOKEN: ${{ secrets.SMARTHOME_CORE_TOKEN }}
         run: |
+          if [ "${{ github.event_name }}" != "pull_request" ] && [ -z "${SMARTHOME_CORE_TOKEN}" ]; then
+            echo "::error::SMARTHOME_CORE_TOKEN secret is required on push"
+            exit 1
+          fi
           if [ -n "${SMARTHOME_CORE_TOKEN}" ]; then
-            git config --global url."https://x-access-token:${SMARTHOME_CORE_TOKEN}@github.com/".insteadOf "https://github.com/"
+            git config --global url."https://x-access-token:${SMARTHOME_CORE_TOKEN}@github.com/elvin-li/smarthome-core.git".insteadOf "https://github.com/elvin-li/smarthome-core.git"
           fi
 
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Run Rust workspace tests & ESP32 no_std check
+        if: ${{ secrets.SMARTHOME_CORE_TOKEN != '' }}
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
         run: |
           cd rust
           cargo test --locked --workspace
           RUSTFLAGS="-C panic=abort" cargo check --locked -p esp32-ffi --no-default-features
 
       - name: Build host native extension & install Python dependencies
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
         run: |
-          chmod +x scripts/build_local_native.sh
-          PYO3_PYTHON="$(which python)" ./scripts/build_local_native.sh
+          if [ -n "${{ secrets.SMARTHOME_CORE_TOKEN }}" ]; then
+            chmod +x scripts/build_local_native.sh
+            PYO3_PYTHON="$(which python)" ./scripts/build_local_native.sh
+          fi
           pip install -r requirements.txt pytest
           pip install --no-deps .
 
