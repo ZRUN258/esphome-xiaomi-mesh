@@ -13,3 +13,4 @@ mesh-nostd = { path = "../mesh-nostd", features = ["std"] }
 rustc-hash.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+smallvec = "1"

@@ -94,8 +94,7 @@ def bench_50_devices_mount_and_io() -> dict[str, Any]:
     net_key = bytes.fromhex("7dd7364cd842ad18c17c2b820c84c3d6")
     app_key = bytes.fromhex("63964771734fbd76e3b40519d1d94a48")
 
-    tracemalloc.start()
-    snap_before = tracemalloc.take_snapshot()
+    # Pass 1: pure wall-clock timing & I/O count (no tracemalloc hook overhead)
     builtins.open = _cnt_open  # type: ignore[assignment]
     gzip.open = _cnt_gz  # type: ignore[assignment]
     Path.read_bytes = _cnt_rb  # type: ignore[method-assign]
@@ -125,6 +124,31 @@ def bench_50_devices_mount_and_io() -> dict[str, Any]:
         gzip.open = orig_gz_open
         Path.read_bytes = orig_read_bytes
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    # Pass 2: isolated tracemalloc heap measurement
+    with miot_spec._CATALOG_LOCK:
+        miot_spec._POOLED_TEMPLATES.clear()
+        miot_spec._VL_POOL.clear()
+        miot_spec._VR_POOL.clear()
+    tracemalloc.start()
+    snap_before = tracemalloc.take_snapshot()
+    reg_mem = miot_spec.MiotSpecRegistry()
+    eng_mem = MeshEngine()
+    eng_mem.configure(net_key_hex=net_key.hex(), app_key_hex=app_key.hex(), iv_index=5, unicast_address=0x7E88, seq=100)
+    for i in range(50):
+        m = models[i % len(models)]
+        spec = reg_mem.get_cached_spec(model=m)
+        eng_mem.register_device(
+            MeshDevice(
+                did=f"dev_{i}",
+                name=f"Device {i}",
+                mac=f"AA:BB:CC:11:22:{i:02X}",
+                pri_address=0x0010 + i * 4,
+                ele_num=2,
+                model=m,
+                category=spec.category if spec else "switch",
+            )
+        )
     snap_after = tracemalloc.take_snapshot()
     diffs = snap_after.compare_to(snap_before, "lineno")
     net_kb = sum(d.size_diff for d in diffs) / 1024.0
@@ -139,25 +163,7 @@ def bench_50_devices_mount_and_io() -> dict[str, Any]:
     }
 
 
-def bench_20k_adv_storm() -> dict[str, Any]:
-    """20,000 non-repeating 32-bit MiBeacon storm + 6-proxy duplicate burst with Python==Rust 5-metric parity."""
-    mac = "AA:BB:CC:DD:EE:FF"
-    mac_le = bytes.fromhex(mac.replace(":", ""))[::-1]
-    bkey16 = bytes.fromhex("00112233445566778899aabbccddeeff")
-    frames: list[bytes] = []
-    for cnt in range(1, 20_001):
-        ext = (cnt >> 8).to_bytes(3, "little")
-        obj = struct.pack("<HBhH", 0x100D, 4, 230 + (cnt % 10), 550)
-        nonce = mac_le + struct.pack("<HB", 0x055B, cnt & 0xFF) + ext
-        ct = AESCCM(bkey16, tag_length=4).encrypt(nonce, obj, b"\x11")
-        frames.append(struct.pack("<HHB", 0x5058, 0x055B, cnt & 0xFF) + mac_le + ct[:-4] + ext + ct[-4:])
-
-    from xiaomi_mesh import _native_loader
-
-    native = _native_loader.load_native()
-
-    # 1. Python reference pass with equivalent dirty-state filtering
-    tracemalloc.start()
+def _run_py_20k(frames: list[bytes], mac: str, bkey16: bytes) -> tuple[float, dict[str, int]]:
     t_py0 = time.perf_counter()
     tracker = mibeacon.MiBeaconCounterTracker()
     py_last_vals: dict[str, object] = {}
@@ -179,9 +185,7 @@ def bench_20k_adv_storm() -> dict[str, Any]:
                             py_last_vals[key] = val
                             py_mutations += 1
     py_ms = (time.perf_counter() - t_py0) * 1000.0
-    _cur, py_peak_kb = [x / 1024.0 for x in tracemalloc.get_traced_memory()]
-    tracemalloc.stop()
-    py_metrics = {
+    return py_ms, {
         "ingested": 20_000,
         "auth_ok": py_auth_ok,
         "unique_events": py_unique_events,
@@ -189,8 +193,8 @@ def bench_20k_adv_storm() -> dict[str, Any]:
         "emitted_notifications": py_mutations,
     }
 
-    # 2. Rust MeshRuntime pass on identical 20,000 non-repeating frames
-    tracemalloc.start()
+
+def _run_rust_single_20k(native: Any, frames: list[bytes], mac: str, bkey16: bytes) -> tuple[float, dict[str, int]]:
     t_rs0 = time.perf_counter()
     rt = native.MeshRuntime(2048)
     rt.register_mibeacon_key(mac, bkey16, model="miaomiaoce.sensor_ht.t2")
@@ -199,17 +203,66 @@ def bench_20k_adv_storm() -> dict[str, Any]:
         muts = rt.ingest_ble_adv("p0", mac, -60, 0xFE95, raw, (idx + 1) * 500)
         rs_notifications += len(muts)
     rs_ms = (time.perf_counter() - t_rs0) * 1000.0
-    _cur2, rs_peak_kb = [x / 1024.0 for x in tracemalloc.get_traced_memory()]
-    tracemalloc.stop()
     snap = rt.diagnostics_snapshot()
-    rs_metrics = {
+    return rs_ms, {
         "ingested": int(snap["total_adv_ingested"]),
         "auth_ok": int(snap["mibeacon_decoded"]),
         "unique_events": int(snap["unique_events"]),
         "state_mutations": int(snap["emitted_mutations"]),
         "emitted_notifications": rs_notifications,
     }
+
+
+def bench_20k_adv_storm() -> dict[str, Any]:
+    """20,000 non-repeating 32-bit MiBeacon storm + 6-proxy duplicate burst with Python==Rust 5-metric parity."""
+    mac = "AA:BB:CC:DD:EE:FF"
+    mac_le = bytes.fromhex(mac.replace(":", ""))[::-1]
+    bkey16 = bytes.fromhex("00112233445566778899aabbccddeeff")
+    frames: list[bytes] = []
+    for cnt in range(1, 20_001):
+        ext = (cnt >> 8).to_bytes(3, "little")
+        obj = struct.pack("<HBhH", 0x100D, 4, 230 + (cnt % 10), 550)
+        nonce = mac_le + struct.pack("<HB", 0x055B, cnt & 0xFF) + ext
+        ct = AESCCM(bkey16, tag_length=4).encrypt(nonce, obj, b"\x11")
+        frames.append(struct.pack("<HHB", 0x5058, 0x055B, cnt & 0xFF) + mac_le + ct[:-4] + ext + ct[-4:])
+
+    from xiaomi_mesh import _native_loader
+
+    native = _native_loader.load_native()
+
+    # 1. Python reference pass (pure wall-clock timing, separate from tracemalloc)
+    py_ms, py_metrics = _run_py_20k(frames, mac, bkey16)
+    tracemalloc.start()
+    _py_m_ms, py_metrics_mem = _run_py_20k(frames, mac, bkey16)
+    _cur, py_peak_kb = [x / 1024.0 for x in tracemalloc.get_traced_memory()]
+    tracemalloc.stop()
+    assert py_metrics == py_metrics_mem
+
+    # 2a. Rust MeshRuntime single-frame pass (pure wall-clock timing, separate from tracemalloc)
+    rs_ms, rs_metrics = _run_rust_single_20k(native, frames, mac, bkey16)
     assert py_metrics == rs_metrics, f"Python/Rust parity mismatch: {py_metrics} != {rs_metrics}"
+    tracemalloc.start()
+    _rs_m_ms, rs_metrics_mem = _run_rust_single_20k(native, frames, mac, bkey16)
+    _cur2, rs_peak_kb = [x / 1024.0 for x in tracemalloc.get_traced_memory()]
+    tracemalloc.stop()
+    assert rs_metrics == rs_metrics_mem
+
+    # 2b. Rust MeshRuntime batched pass (single GIL release for 20,000 frames)
+    batch_items = [("p0", mac, -60, 0xFE95, raw, (idx + 1) * 500) for idx, raw in enumerate(frames)]
+    t_rb0 = time.perf_counter()
+    rt_batch = native.MeshRuntime(2048)
+    rt_batch.register_mibeacon_key(mac, bkey16, model="miaomiaoce.sensor_ht.t2")
+    rs_batch_notifs = len(rt_batch.ingest_ble_adv_batch(batch_items))
+    rs_batch_ms = (time.perf_counter() - t_rb0) * 1000.0
+    snap_b = rt_batch.diagnostics_snapshot()
+    rs_batch_metrics = {
+        "ingested": int(snap_b["total_adv_ingested"]),
+        "auth_ok": int(snap_b["mibeacon_decoded"]),
+        "unique_events": int(snap_b["unique_events"]),
+        "state_mutations": int(snap_b["emitted_mutations"]),
+        "emitted_notifications": rs_batch_notifs,
+    }
+    assert rs_batch_metrics == rs_metrics, f"Rust batch parity mismatch: {rs_batch_metrics} != {rs_metrics}"
 
     # 3. Multi-proxy 6-room duplicate burst: 2,000 unique frames x 6 proxies = 12,000 advs
     rt_mp = native.MeshRuntime(2048)
@@ -234,9 +287,31 @@ def bench_20k_adv_storm() -> dict[str, Any]:
     }
     assert mp_metrics["auth_ok"] == 2_000 and mp_metrics["duplicates_dropped"] == 10_000
 
+    mp_batch_items = [
+        (pname, mac, -55 - p_idx, 0xFE95, frames[u_idx], (u_idx + 1) * 1000 + p_idx * 15)
+        for u_idx in range(2_000)
+        for p_idx, pname in enumerate(proxies)
+    ]
+    t_mpb0 = time.perf_counter()
+    rt_mp_b = native.MeshRuntime(2048)
+    rt_mp_b.register_mibeacon_key(mac, bkey16, model="miaomiaoce.sensor_ht.t2")
+    mp_b_notifs = len(rt_mp_b.ingest_ble_adv_batch(mp_batch_items))
+    mp_batch_ms = (time.perf_counter() - t_mpb0) * 1000.0
+    mp_b_snap = rt_mp_b.diagnostics_snapshot()
+    mp_b_metrics = {
+        "ingested": int(mp_b_snap["total_adv_ingested"]),
+        "auth_ok": int(mp_b_snap["mibeacon_decoded"]),
+        "duplicates_dropped": int(mp_b_snap["ble_engine_duplicates"]),
+        "unique_events": int(mp_b_snap["unique_events"]),
+        "state_mutations": int(mp_b_snap["emitted_mutations"]),
+        "emitted_notifications": mp_b_notifs,
+    }
+    assert mp_b_metrics == mp_metrics
+
     return {
         "frames": 20_000,
         "elapsed_ms": round(rs_ms, 2),
+        "batch_elapsed_ms": round(rs_batch_ms, 2),
         "python_adapter_ms": round(py_ms, 2),
         "heap_peak_kb": round(rs_peak_kb, 2),
         "python_heap_peak_kb": round(py_peak_kb, 2),
@@ -244,8 +319,10 @@ def bench_20k_adv_storm() -> dict[str, Any]:
         "backend": "rust",
         "semantic_parity": True,
         "metrics": rs_metrics,
+        "batch_metrics": rs_batch_metrics,
         "multi_proxy_12k": {
             "elapsed_ms": round(mp_ms, 2),
+            "batch_elapsed_ms": round(mp_batch_ms, 2),
             "semantic_parity": True,
             **mp_metrics,
         },

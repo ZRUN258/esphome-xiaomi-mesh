@@ -1,6 +1,8 @@
 //! Lower Transport (SAR segmentation & reassembly + Segment ACK) and Upper Transport AES-CCM.
 
-use mesh_core::crypto::{aes128_ccm_decrypt, aes128_ccm_encrypt};
+use mesh_core::crypto::{
+    aes128_ccm_decrypt_with_cipher, aes128_ccm_encrypt_with_cipher, Aes128Enc, AesKeyInit,
+};
 use rustc_hash::FxHashMap;
 
 const MAX_SAR_BYTES: usize = 1024;
@@ -29,8 +31,9 @@ fn build_access_nonce(
     nonce
 }
 
-pub fn encrypt_access_payload(
-    key: &[u8; 16],
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_access_payload_with_cipher(
+    cipher: &Aes128Enc,
     iv_index: u32,
     seq: u32,
     src: u16,
@@ -41,7 +44,7 @@ pub fn encrypt_access_payload(
 ) -> Vec<u8> {
     let tag_len = if aszmic != 0 { 8 } else { 4 };
     let nonce = build_access_nonce(is_dev_key, aszmic, seq, src, dst, iv_index);
-    let (ct, tag) = aes128_ccm_encrypt(key, &nonce, &[], access_payload, tag_len)
+    let (ct, tag) = aes128_ccm_encrypt_with_cipher(cipher, &nonce, &[], access_payload, tag_len)
         .expect("valid AES-CCM access encryption");
     let mut out = Vec::with_capacity(ct.len() + tag.len());
     out.extend_from_slice(&ct);
@@ -49,8 +52,23 @@ pub fn encrypt_access_payload(
     out
 }
 
-pub fn decrypt_access_payload(
+pub fn encrypt_access_payload(
     key: &[u8; 16],
+    iv_index: u32,
+    seq: u32,
+    src: u16,
+    dst: u16,
+    access_payload: &[u8],
+    aszmic: u8,
+    is_dev_key: bool,
+) -> Vec<u8> {
+    let cipher = Aes128Enc::new(key.into());
+    encrypt_access_payload_with_cipher(&cipher, iv_index, seq, src, dst, access_payload, aszmic, is_dev_key)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn decrypt_access_payload_with_cipher(
+    cipher: &Aes128Enc,
     iv_index: u32,
     seq: u32,
     src: u16,
@@ -65,7 +83,21 @@ pub fn decrypt_access_payload(
     }
     let nonce = build_access_nonce(is_dev_key, aszmic, seq, src, dst, iv_index);
     let split = enc_access.len() - tag_len;
-    aes128_ccm_decrypt(key, &nonce, &[], &enc_access[..split], &enc_access[split..]).ok()
+    aes128_ccm_decrypt_with_cipher(cipher, &nonce, &[], &enc_access[..split], &enc_access[split..]).ok()
+}
+
+pub fn decrypt_access_payload(
+    key: &[u8; 16],
+    iv_index: u32,
+    seq: u32,
+    src: u16,
+    dst: u16,
+    enc_access: &[u8],
+    aszmic: u8,
+    is_dev_key: bool,
+) -> Option<Vec<u8>> {
+    let cipher = Aes128Enc::new(key.into());
+    decrypt_access_payload_with_cipher(&cipher, iv_index, seq, src, dst, enc_access, aszmic, is_dev_key)
 }
 
 /// Segment an Upper Transport encrypted Access PDU into 1 or more Lower Transport PDUs.

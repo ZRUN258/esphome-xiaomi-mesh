@@ -32,6 +32,13 @@ import zlib
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, TypeAlias
 
+try:
+    import orjson as _orjson
+
+    _json_loads = _orjson.loads
+except ImportError:  # pragma: no cover
+    _json_loads = json.loads
+
 import bleak_retry_connector
 
 from bleak_retry_connector import BleakClientWithServiceCache as _BleakClientCls
@@ -2595,8 +2602,10 @@ class XiaomiMeshCoordinator:
                     changed_dids: dict[str, bool] = {}
                     ha_source = str(getattr(service_info, "source", "") or "ha_bluetooth")
                     for net_pdu in mesh_pdus:
+                        rt_muts: Any = ()
+                        rt_status = 0
                         with contextlib.suppress(Exception):
-                            self.runtime.ingest_ble_adv(
+                            rt_muts = self.runtime.ingest_ble_adv(
                                 ha_source,
                                 mac,
                                 int(rssi),
@@ -2604,6 +2613,22 @@ class XiaomiMeshCoordinator:
                                 bytes(net_pdu),
                                 int(now * 1000.0),
                             )
+                            rt_status = self.runtime.last_ingest_status()
+                        if rt_muts and self._apply_runtime_mesh_mutations(rt_muts, now, changed_dids):
+                            self.mesh.rx_adv_pdus += 1
+                            self.mesh.rx_adv_decrypted += 1
+                            should_watch = True
+                            continue
+                        if rt_status == 1:
+                            self.mesh.rx_adv_pdus += 1
+                            if (net_pdu[0] & 0x7F) != (self.mesh.nid & 0x7F):
+                                self.mesh.rx_adv_foreign_nid += 1
+                            continue
+                        if rt_status == 2 and not self._cmd_verifier.pending:
+                            self.mesh.rx_adv_pdus += 1
+                            self.mesh.rx_adv_decrypted += 1
+                            should_watch = True
+                            continue
                         decoded_evts = self.mesh.ingest_adv_mesh_pdu(net_pdu)
                         if decoded_evts:
                             should_watch = True
@@ -2627,6 +2652,72 @@ class XiaomiMeshCoordinator:
 
         if should_watch:
             self._watch_raw_adv_mac(mac)
+
+    def _apply_runtime_mesh_mutations(
+        self,
+        rt_muts: Sequence[Mapping[str, Any]],
+        now: float,
+        changed_dids: dict[str, bool],
+    ) -> bool:
+        """Apply pre-decoded Rust `MeshRuntime` mutations for known devices without Python re-decryption."""
+        resolved: list[tuple[MeshDevice, Mapping[str, Any]]] = []
+        for m in rt_muts:
+            kind = m.get("kind")
+            if kind not in ("prop", "sig", "event"):
+                return False
+            did = str(m.get("did") or "")
+            dev = self.mesh.devices_by_did.get(did)
+            if dev is None or dev.factory_reset_pending or did in self.suppressed_dids:
+                return False
+            resolved.append((dev, m))
+
+        for dev, m in resolved:
+            dev.last_seen = now
+            if dev.mac:
+                self._watch_raw_adv_mac(dev.mac)
+            if dev.did in self._unreachable_dids:
+                self._unreachable_dids.discard(dev.did)
+                self._notify_hub_listeners()
+            kind = m["kind"]
+            if kind in ("prop", "sig"):
+                siid = int(m["siid"])
+                piid = int(m["piid"])
+                val = _json_loads(m["value_json"])
+                dev.last_values[(siid, piid)] = val
+                props = [{"siid": siid, "piid": piid, "val": val}]
+                tx_meta = self._last_tx_meta.get(dev.did)
+                if tx_meta is not None:
+                    prev_matched = {
+                        k for k, p in self._cmd_verifier.pending.items() if k[0] == dev.did and p.matched
+                    }
+                    self._cmd_verifier.observe_properties(dev.did, props)
+                    if any(
+                        k not in prev_matched and p.matched
+                        for k, p in self._cmd_verifier.pending.items()
+                        if k[0] == dev.did
+                    ):
+                        self._last_tx_meta.pop(dev.did, None)
+                        tx_ts, tx_bearer, tx_proxy = tx_meta
+                        self._record_ack_latency(
+                            dev.did, (now - tx_ts) * 1000.0, bearer=tx_bearer, proxy_key=tx_proxy
+                        )
+                else:
+                    self._cmd_verifier.observe_properties(dev.did, props)
+                if maybe_update_restore_prefs(dev, self.self_healer):
+                    self._runtime_dirty = True
+                    self._schedule_runtime_save()
+                if not dev.is_group and siid == 2 and piid == 1:
+                    self._sync_group_state_from_member(dev.did, now)
+                changed_dids[dev.did] = changed_dids.get(dev.did, False)
+            else:
+                siid = int(m.get("siid") or 0)
+                eiid = int(m.get("eiid") or 0)
+                data_hex = str(_json_loads(m["value_json"]) or "")
+                ev_out = {"siid": siid, "eiid": eiid, "data_hex": data_hex}
+                dev.last_event = ev_out
+                self._notify_event_listeners(dev, ev_out)
+                changed_dids[dev.did] = changed_dids.get(dev.did, False)
+        return True
 
     def _cleanup_stale_device_registry(self, orphan_dids: tuple[str, ...]) -> None:
         if not orphan_dids:
@@ -2754,8 +2845,10 @@ class XiaomiMeshCoordinator:
         frame = parse_mibeacon(raw, rssi=rssi, fallback_mac=mac)
         if frame is None:
             return
+        rt_muts: Any = ()
+        rt_status = 0
         with contextlib.suppress(Exception):
-            self.runtime.ingest_ble_adv(
+            rt_muts = self.runtime.ingest_ble_adv(
                 self.active_proxy_source or "ha_bluetooth",
                 mac,
                 int(rssi),
@@ -2763,6 +2856,7 @@ class XiaomiMeshCoordinator:
                 bytes(raw),
                 int(now * 1000.0),
             )
+            rt_status = self.runtime.last_ingest_status()
         if frame.is_mesh and frame.is_registered:
             self.mesh.note_registered_seen(frame.mac, now=now)
         if frame.is_mesh and frame.is_unprov:
@@ -2870,6 +2964,16 @@ class XiaomiMeshCoordinator:
             return
         # Devices with a configured bindkey emit encrypted frames; reject matching plaintext spoofs
         if not frame.is_encrypted and bkey:
+            return
+        if rt_muts:
+            pre_cnt_rt = extract_mibeacon_frame_counter(frame)
+            if pre_cnt_rt is not None:
+                put_lru(self._mibeacon_last_cnt, frame.mac, pre_cnt_rt, 512)
+            items_rt = [(str(m["key"]), _json_loads(m["value_json"])) for m in rt_muts]
+            if items_rt:
+                self._record_passive_items(frame.mac, items_rt)
+            return
+        if rt_status in (1, 2):
             return
 
         strict_v4 = frame.is_encrypted and frame.version >= 4

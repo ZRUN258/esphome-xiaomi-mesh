@@ -195,6 +195,48 @@ class TestRustCoreEndToEnd(unittest.IsolatedAsyncioTestCase):
         rt_col.ingest_ble_adv("p0", mac, -55, 0xFE95, _build_mibeacon_v4(266, key16), 1100)
         self.assertEqual(rt_col.diagnostics_snapshot()["mibeacon_decoded"], 2)
 
+        # 4. Batched ingest + fused ESPHome raw adv protobuf batch + catalog_has_template
+        rt_bat = native.MeshRuntime()
+        rt_bat.register_mibeacon_key(mac, key16, model="miaomiaoce.sensor_ht.t2")
+        bat_muts = rt_bat.ingest_ble_adv_batch([
+            ("p0", mac, -55, 0xFE95, _build_mibeacon_v4(1, key16, temp_raw=231), 1000),
+            ("p1", mac, -62, 0xFE95, _build_mibeacon_v4(1, key16, temp_raw=231), 1010),
+            ("p0", mac, -55, 0xFE95, _build_mibeacon_v4(2, key16, temp_raw=232), 2000),
+        ])
+        self.assertEqual(len(bat_muts), 3)  # frame 1 emits temp+hum, frame 2 emits temp (hum filtered)
+        self.assertEqual(rt_bat.diagnostics_snapshot()["ble_engine_duplicates"], 1)
+
+        def _varint(v: int) -> bytes:
+            out = bytearray()
+            while True:
+                b = v & 0x7F
+                v >>= 7
+                if v:
+                    out.append(b | 0x80)
+                else:
+                    out.append(b)
+                    break
+            return bytes(out)
+
+        fe95_payload = _build_mibeacon_v4(1, key16, temp_raw=241)
+        ad_ltv = bytes([len(fe95_payload) + 3, 0x16, 0x95, 0xFE]) + fe95_payload
+        addr_int = int(mac.replace(":", ""), 16)
+        rssi_zz = ((-54 << 1) ^ (-54 >> 31)) & 0xFFFFFFFF
+        raw_adv_item = (
+            _varint(1 << 3) + _varint(addr_int)
+            + _varint(2 << 3) + _varint(rssi_zz)
+            + _varint((4 << 3) | 2) + _varint(len(ad_ltv)) + ad_ltv
+        )
+        proto_msg = _varint((1 << 3) | 2) + _varint(len(raw_adv_item)) + raw_adv_item
+        rt_esp = native.MeshRuntime()
+        rt_esp.register_mibeacon_key(mac, key16, model="miaomiaoce.sensor_ht.t2")
+        esp_muts = rt_esp.ingest_esphome_raw_adv_batch("esp_raw_0", proto_msg, 1000)
+        self.assertEqual(len(esp_muts), 2)
+        c2_urn = native.catalog_lookup_model_urn("linp.curtain.c2")
+        self.assertIsNotNone(c2_urn)
+        self.assertTrue(native.catalog_has_template(c2_urn))
+        self.assertFalse(native.catalog_has_template("urn:miot-spec-v2:device:nonexistent:0000:1"))
+
     def test_p0_2_seq_watermark_coalescing_sar_and_routing(self) -> None:
         native = load_native()
         nk = bytes.fromhex(_GOLDEN["mesh"]["net_key"])

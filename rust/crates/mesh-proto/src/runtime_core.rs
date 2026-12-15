@@ -10,53 +10,69 @@ use crate::access::{
     decode_access_message, decode_miot_value, encode_hsl_set, encode_miot_get_property,
     encode_miot_set_property, encode_miot_typed_value, rgb24_to_hsl16, MiotValue,
 };
-use crate::mibeacon::{decode_mibeacon_payload, DecodedEidItem, EidVal};
-use crate::net_pdu::{decrypt_network_pdu, encrypt_network_pdu};
+use crate::mibeacon::{
+    decode_mibeacon_payload_into, DecodedEidItem, EidVal,
+};
+use crate::net_pdu::{decrypt_network_pdu_with_ciphers, encrypt_network_pdu_with_ciphers};
 use crate::transport::{
-    decrypt_access_payload, encrypt_access_payload, segment_access_pdu, SarReassembler,
+    decrypt_access_payload_with_cipher, encrypt_access_payload_with_cipher, segment_access_pdu,
+    SarReassembler,
 };
 use anyhow::{bail, Result};
-use mesh_core::crypto::{mesh_k2, mesh_k4};
+use mesh_core::crypto::{mesh_k2, mesh_k4, Aes128Enc, AesKeyInit};
+use mesh_core::esphome::{
+    for_each_esphome_raw_adv, AD_MESH_BEACON, AD_MESH_MESSAGE, AD_SERVICE_DATA_16,
+};
 use mesh_core::mibeacon::{
-    decrypt_mibeacon_frame, expand_legacy_beaconkey, extract_mibeacon_full_counter, parse_mac_le,
-    parse_mibeacon, MiBeaconReplayWindow,
+    decrypt_mibeacon_ref_with_cipher, expand_legacy_beaconkey, extract_mibeacon_full_counter_ref,
+    parse_mac_u64, parse_mibeacon_ref, u64_to_mac_le, MiBeaconFrameRef, MiBeaconReplayWindow,
 };
 use mesh_core::{BleMeshEngine, CommittedSeqWindow, SEQ_MAX};
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub const DEFAULT_SEQ_BLOCK_STEP: u32 = 128;
 pub const COALESCE_WINDOW_MS: u64 = 40;
 pub const MAX_SEQ_INCLUSIVE: u32 = SEQ_MAX;
 pub const MAX_SEQ_EXCLUSIVE: u32 = SEQ_MAX + 1;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct NetKeys {
     pub app_key: [u8; 16],
+    pub app_cipher: Aes128Enc,
     pub nid: u8,
     pub enc_key: [u8; 16],
+    pub enc_cipher: Aes128Enc,
     pub priv_key: [u8; 16],
+    pub priv_cipher: Aes128Enc,
     pub aid: u8,
     pub iv_index: u32,
     pub unicast_address: u16,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DeviceState {
-    pub did: String,
+    pub did: Arc<str>,
     pub mac_u64: u64,
+    pub mac_str: Arc<str>,
     pub dev_key: Option<[u8; 16]>,
+    pub dev_cipher: Option<Aes128Enc>,
     pub rules_fmt: FxHashMap<(u8, u8), String>,
-    pub last_props: FxHashMap<(u8, u8), String>,
+    pub last_props: FxHashMap<(u8, u8), MiotValue>,
     pub current_proxy: Option<u16>,
 }
 
-#[derive(Clone, Debug)]
-pub struct MiBeaconDeviceKey {
-    pub mac_str: String,
-    pub key: Vec<u8>,
-    pub model: String,
-    pub last_values: FxHashMap<String, String>,
+#[derive(Clone)]
+pub struct MiBeaconKeyEntry {
+    pub did: Arc<str>,
+    pub mac_str: Arc<str>,
+    pub key: [u8; 16],
+    pub cipher: Aes128Enc,
+    pub model: Arc<str>,
+    pub last_values: FxHashMap<&'static str, EidVal>,
     pub current_proxy: Option<u16>,
 }
 
@@ -107,18 +123,18 @@ pub struct CoalescedEntry {
 #[derive(Clone, Debug)]
 pub struct NativeMutation {
     pub source: &'static str,
-    pub did: String,
-    pub mac: String,
-    pub kind: String,
+    pub did: Arc<str>,
+    pub mac: Arc<str>,
+    pub kind: Cow<'static, str>,
     pub siid: Option<u8>,
     pub piid: Option<u8>,
     pub eiid: Option<u8>,
-    pub key: String,
+    pub key: Cow<'static, str>,
     pub val_json: String,
-    pub component: String,
+    pub component: &'static str,
     pub rssi: i16,
-    pub proxy_id: String,
-    pub nearest_proxy: Option<String>,
+    pub proxy_id: Arc<str>,
+    pub nearest_proxy: Option<Arc<str>>,
 }
 
 #[derive(Clone, Debug)]
@@ -157,17 +173,9 @@ pub struct RuntimeDiagnostics {
     pub rssi_topology: Vec<(u64, String, f64)>,
 }
 
+#[inline]
 pub fn mac_str_to_u64(mac: &str) -> u64 {
-    parse_mac_le(mac)
-        .map(|le| {
-            ((le[5] as u64) << 40)
-                | ((le[4] as u64) << 32)
-                | ((le[3] as u64) << 24)
-                | ((le[2] as u64) << 16)
-                | ((le[1] as u64) << 8)
-                | (le[0] as u64)
-        })
-        .unwrap_or(0)
+    parse_mac_u64(mac).unwrap_or(0)
 }
 
 pub fn format_mac_u64(v: u64) -> String {
@@ -195,7 +203,7 @@ fn miot_val_to_json(val: &MiotValue) -> String {
 
 fn eid_val_to_json(val: &EidVal) -> String {
     match val {
-        EidVal::Str(s) => serde_json::to_string(s).unwrap_or_default(),
+        EidVal::Str(s) => serde_json::to_string(s.as_ref()).unwrap_or_default(),
         EidVal::Int(i) => i.to_string(),
         EidVal::Float(f) => f.to_string(),
     }
@@ -211,9 +219,10 @@ pub struct MeshRuntimeCore {
     devices_by_addr: FxHashMap<u16, DeviceState>,
     mac_to_addr: FxHashMap<u64, u16>,
     did_to_mac: FxHashMap<String, u64>,
-    mibeacon_keys: FxHashMap<u64, MiBeaconDeviceKey>,
+    mibeacon_keys: FxHashMap<u64, MiBeaconKeyEntry>,
     proxy_by_name: FxHashMap<String, u16>,
     proxies: Vec<ProxyState>,
+    proxy_arcs: Vec<Arc<str>>,
     pub coalesce: Vec<(String, CoalescedEntry)>,
     total_adv_in: u64,
     mesh_ok: u64,
@@ -223,6 +232,7 @@ pub struct MeshRuntimeCore {
     mibeacon_ok: u64,
     unique_events: u64,
     emitted_total: u64,
+    last_ingest_status: u8,
 }
 
 impl MeshRuntimeCore {
@@ -240,6 +250,7 @@ impl MeshRuntimeCore {
             mibeacon_keys: FxHashMap::default(),
             proxy_by_name: FxHashMap::default(),
             proxies: Vec::new(),
+            proxy_arcs: Vec::new(),
             coalesce: Vec::new(),
             total_adv_in: 0,
             mesh_ok: 0,
@@ -249,7 +260,13 @@ impl MeshRuntimeCore {
             mibeacon_ok: 0,
             unique_events: 0,
             emitted_total: 0,
+            last_ingest_status: 0,
         }
+    }
+
+    #[inline]
+    pub fn last_ingest_status(&self) -> u8 {
+        self.last_ingest_status
     }
 
     fn intern_proxy(&mut self, name: &str) -> u16 {
@@ -265,13 +282,22 @@ impl MeshRuntimeCore {
             gatt_online: false,
             adv_tx_capable: false,
         });
+        self.proxy_arcs.push(Arc::from(key));
         id
     }
 
+    #[inline]
     fn proxy_name(&self, id: u16) -> Option<&str> {
         self.proxies
             .get((id as usize).saturating_sub(1))
             .map(|p| p.name.as_str())
+    }
+
+    #[inline]
+    fn proxy_arc(&self, id: u16) -> Option<Arc<str>> {
+        self.proxy_arcs
+            .get((id as usize).saturating_sub(1))
+            .map(Arc::clone)
     }
 
     fn pin_mac(&mut self, mac_u64: u64) {
@@ -317,9 +343,12 @@ impl MeshRuntimeCore {
         let aid = mesh_k4(&ak);
         self.keys = Some(NetKeys {
             app_key: ak,
+            app_cipher: Aes128Enc::new((&ak).into()),
             nid,
             enc_key,
+            enc_cipher: Aes128Enc::new((&enc_key).into()),
             priv_key,
+            priv_cipher: Aes128Enc::new((&priv_key).into()),
             aid,
             iv_index,
             unicast_address,
@@ -357,6 +386,7 @@ impl MeshRuntimeCore {
     ) {
         let mac_u64 = mac_str_to_u64(mac);
         let dk: Option<[u8; 16]> = dev_key.and_then(|b| b.try_into().ok());
+        let dev_cipher = dk.as_ref().map(|k| Aes128Enc::new(k.into()));
         let mut rules_fmt = FxHashMap::default();
         if let Some(rs) = rules {
             for (s, p, fmt, _ntf) in rs {
@@ -369,12 +399,19 @@ impl MeshRuntimeCore {
             self.mac_to_addr.insert(mac_u64, pri_address);
             self.did_to_mac.insert(did.to_string(), mac_u64);
         }
+        let mac_str: Arc<str> = if mac_u64 != 0 {
+            Arc::from(format_mac_u64(mac_u64))
+        } else {
+            Arc::from("")
+        };
         self.devices_by_addr.insert(
             pri_address,
             DeviceState {
-                did: did.to_string(),
+                did: Arc::from(did),
                 mac_u64,
+                mac_str,
                 dev_key: dk,
+                dev_cipher,
                 rules_fmt,
                 last_props: FxHashMap::default(),
                 current_proxy: None,
@@ -387,22 +424,30 @@ impl MeshRuntimeCore {
         if mac_u64 == 0 {
             bail!("invalid MAC address");
         }
-        let expanded = if bindkey.len() == 12 {
-            expand_legacy_beaconkey(bindkey, true)?
+        let key16: [u8; 16] = if bindkey.len() == 12 {
+            let expanded = expand_legacy_beaconkey(bindkey, true)?;
+            expanded
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("expanded key must be 16 bytes"))?
         } else if bindkey.len() == 16 {
-            bindkey.to_vec()
+            bindkey.try_into().unwrap()
         } else {
             bail!("bindkey must be 12 or 16 bytes");
         };
+        let cipher = Aes128Enc::new((&key16).into());
         let mac_norm = format_mac_u64(mac_u64);
+        let did_str = format!("ble_{}", mac_norm.replace(':', "").to_ascii_lowercase());
         self.pin_mac(mac_u64);
         self.invalidate_mac(mac_u64);
         self.mibeacon_keys.insert(
             mac_u64,
-            MiBeaconDeviceKey {
-                mac_str: mac_norm,
-                key: expanded,
-                model: model.to_string(),
+            MiBeaconKeyEntry {
+                did: Arc::from(did_str),
+                mac_str: Arc::from(mac_norm),
+                key: key16,
+                cipher,
+                model: Arc::from(model),
                 last_values: FxHashMap::default(),
                 current_proxy: None,
             },
@@ -489,9 +534,9 @@ impl MeshRuntimeCore {
         repeat: u8,
         interval_ms: u16,
     ) -> Result<PreparedBatchNative> {
-        let Some(keys) = self.keys.clone() else {
+        if self.keys.is_none() {
             bail!("mesh keys not configured");
-        };
+        }
         let first_seq = self.seq_window.current();
         if first_seq > MAX_SEQ_INCLUSIVE {
             bail!("SEQ 24-bit space exhausted ({first_seq})");
@@ -524,17 +569,20 @@ impl MeshRuntimeCore {
             }
         };
 
-        let enc_app = encrypt_access_payload(
-            &keys.app_key,
-            keys.iv_index,
-            first_seq,
-            keys.unicast_address,
-            target_addr,
-            &access_payload,
-            0,
-            false,
-        );
-        let segs = segment_access_pdu(Some(keys.aid), (first_seq & 0x1FFF) as u16, 0, &enc_app);
+        let segs = {
+            let keys = self.keys.as_ref().unwrap();
+            let enc_app = encrypt_access_payload_with_cipher(
+                &keys.app_cipher,
+                keys.iv_index,
+                first_seq,
+                keys.unicast_address,
+                target_addr,
+                &access_payload,
+                0,
+                false,
+            );
+            segment_access_pdu(Some(keys.aid), (first_seq & 0x1FFF) as u16, 0, &enc_app)
+        };
         let seg_count = u32::try_from(segs.len()).unwrap_or(u32::MAX);
         if seg_count == 0 || seg_count > 32 {
             bail!("invalid segment count {seg_count}");
@@ -542,24 +590,28 @@ impl MeshRuntimeCore {
         let reserved_start = self.seq_window.reserve(seg_count)?;
         debug_assert_eq!(reserved_start, first_seq);
 
-        let mut pdus = Vec::with_capacity(segs.len());
-        for (i, seg) in segs.iter().enumerate() {
-            let cur_seq = first_seq + (i as u32);
-            let pdu = encrypt_network_pdu(
-                keys.nid,
-                &keys.enc_key,
-                &keys.priv_key,
-                keys.iv_index,
-                false,
-                7,
-                cur_seq,
-                keys.unicast_address,
-                target_addr,
-                seg,
-                false,
-            );
-            pdus.push(pdu);
-        }
+        let pdus = {
+            let keys = self.keys.as_ref().unwrap();
+            let mut pdus = Vec::with_capacity(segs.len());
+            for (i, seg) in segs.iter().enumerate() {
+                let cur_seq = first_seq + (i as u32);
+                let pdu = encrypt_network_pdu_with_ciphers(
+                    keys.nid,
+                    &keys.enc_cipher,
+                    &keys.priv_cipher,
+                    keys.iv_index,
+                    false,
+                    7,
+                    cur_seq,
+                    keys.unicast_address,
+                    target_addr,
+                    seg,
+                    false,
+                );
+                pdus.push(pdu);
+            }
+            pdus
+        };
 
         self.tid_counter = next_tid;
         let cur_after = self.seq_window.current();
@@ -599,38 +651,157 @@ impl MeshRuntimeCore {
         raw_payload: &[u8],
         now_ms: u64,
     ) -> Vec<NativeMutation> {
-        self.total_adv_in += 1;
         let mut out = Vec::new();
+        self.ingest_ble_adv_into(proxy_name, mac_u64, rssi, service_uuid, raw_payload, now_ms, &mut out);
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_ble_adv_into(
+        &mut self,
+        proxy_name: &str,
+        mac_u64: u64,
+        rssi: i16,
+        service_uuid: u16,
+        raw_payload: &[u8],
+        now_ms: u64,
+        out: &mut Vec<NativeMutation>,
+    ) {
         let pid = self.intern_proxy(proxy_name);
+        let proxy_arc = self.proxy_arc(pid).unwrap_or_else(|| Arc::from(proxy_name));
+        self.ingest_ble_adv_into_with_pid(
+            pid,
+            &proxy_arc,
+            mac_u64,
+            rssi,
+            service_uuid,
+            raw_payload,
+            now_ms,
+            out,
+        );
+    }
+
+    pub fn ingest_esphome_raw_adv_batch(
+        &mut self,
+        proxy_name: &str,
+        payload: &[u8],
+        now_ms: u64,
+    ) -> Vec<NativeMutation> {
+        let pid = self.intern_proxy(proxy_name);
+        let proxy_arc = self.proxy_arc(pid).unwrap_or_else(|| Arc::from(proxy_name));
+        let mut out = Vec::new();
+        for_each_esphome_raw_adv(payload, true, |adv| {
+            let rssi = adv.rssi.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            let data = adv.data;
+            let mut pos = 0usize;
+            let n = data.len();
+            while pos < n {
+                let ln = data[pos] as usize;
+                pos += 1;
+                if ln == 0 || pos + ln > n {
+                    break;
+                }
+                let ad_type = data[pos];
+                let body = &data[pos + 1..pos + ln];
+                pos += ln;
+                match ad_type {
+                    AD_MESH_MESSAGE if body.len() >= 14 => {
+                        self.ingest_ble_adv_into_with_pid(
+                            pid,
+                            &proxy_arc,
+                            adv.address,
+                            rssi,
+                            0x002A,
+                            body,
+                            now_ms,
+                            &mut out,
+                        );
+                    }
+                    AD_MESH_BEACON if body.len() >= 14 => {
+                        let v0 = body[0];
+                        let is_beacon = (v0 == 0x00 && body.len() >= 17)
+                            || (v0 == 0x01 && body.len() >= 22 && body[1] <= 0x03);
+                        if !is_beacon {
+                            self.ingest_ble_adv_into_with_pid(
+                                pid,
+                                &proxy_arc,
+                                adv.address,
+                                rssi,
+                                0x002A,
+                                body,
+                                now_ms,
+                                &mut out,
+                            );
+                        }
+                    }
+                    AD_SERVICE_DATA_16 if body.len() >= 2 => {
+                        let uuid16 = u16::from_le_bytes([body[0], body[1]]);
+                        if uuid16 == 0xFE95 {
+                            self.ingest_ble_adv_into_with_pid(
+                                pid,
+                                &proxy_arc,
+                                adv.address,
+                                rssi,
+                                0xFE95,
+                                &body[2..],
+                                now_ms,
+                                &mut out,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ingest_ble_adv_into_with_pid(
+        &mut self,
+        pid: u16,
+        proxy_arc: &Arc<str>,
+        mac_u64: u64,
+        rssi: i16,
+        service_uuid: u16,
+        raw_payload: &[u8],
+        now_ms: u64,
+        out: &mut Vec<NativeMutation>,
+    ) {
+        self.total_adv_in += 1;
+        self.last_ingest_status = 0;
 
         if service_uuid == 0xFE95 {
-            // Check MiBeacon registration BEFORE any dedup or replay mutation
-            let Ok(prelim) = parse_mibeacon(raw_payload, None) else {
-                // Allow fallback MAC when header omits explicit MAC bytes
-                let fb_s = if mac_u64 != 0 {
-                    Some(format_mac_u64(mac_u64))
-                } else {
-                    None
-                };
-                let Ok(fb_frame) = parse_mibeacon(raw_payload, fb_s.as_deref()) else {
-                    return out;
-                };
-                return self.ingest_parsed_mibeacon(pid, proxy_name, fb_frame, rssi, raw_payload, now_ms);
+            let fb_ml = if raw_payload.len() >= 2
+                && (u16::from_le_bytes([raw_payload[0], raw_payload[1]]) & 0x0010) == 0
+                && mac_u64 != 0
+            {
+                Some(u64_to_mac_le(mac_u64))
+            } else {
+                None
             };
-            return self.ingest_parsed_mibeacon(pid, proxy_name, prelim, rssi, raw_payload, now_ms);
+            let Ok(frame) = parse_mibeacon_ref(raw_payload, fb_ml) else {
+                return;
+            };
+            self.ingest_mibeacon_ref(pid, proxy_arc, &frame, rssi, raw_payload, now_ms, out);
+            return;
         }
 
         // Default / 0x2A Mesh Network PDU path
         if raw_payload.len() < 14 {
-            return out;
+            return;
         }
-        let Some(keys) = self.keys.clone() else {
-            return out;
+        let (keys_nid, keys_aid, keys_iv) = {
+            let Some(ref keys) = self.keys else {
+                return;
+            };
+            if (raw_payload[0] & 0x7F) != (keys.nid & 0x7F) {
+                self.foreign_nid_drops += 1;
+                self.last_ingest_status = 1;
+                return;
+            }
+            (keys.nid, keys.aid, keys.iv_index)
         };
-        if (raw_payload[0] & 0x7F) != (keys.nid & 0x7F) {
-            self.foreign_nid_drops += 1;
-            return out;
-        }
         let dedup_mac = if mac_u64 != 0 {
             mac_u64
         } else {
@@ -640,21 +811,28 @@ impl MeshRuntimeCore {
             .ble_engine
             .ingest_frame_and_check_new(pid, dedup_mac, raw_payload, rssi, now_ms)
         {
-            return out;
+            self.last_ingest_status = 1;
+            return;
         }
 
-        let Some(net_dec) = decrypt_network_pdu(
-            raw_payload,
-            keys.nid,
-            &keys.enc_key,
-            &keys.priv_key,
-            keys.iv_index,
-            false,
-        ) else {
-            return out;
+        let net_dec = {
+            let Some(ref keys) = self.keys else {
+                return;
+            };
+            let Some(d) = decrypt_network_pdu_with_ciphers(
+                raw_payload,
+                keys_nid,
+                &keys.enc_cipher,
+                &keys.priv_cipher,
+                keys_iv,
+                false,
+            ) else {
+                return;
+            };
+            d
         };
         if net_dec.ctl || net_dec.transport_pdu.is_empty() {
-            return out;
+            return;
         }
 
         let dev_mac = self
@@ -677,18 +855,21 @@ impl MeshRuntimeCore {
         );
 
         let Some(re) = reassembled_opt else {
-            return out;
+            return;
         };
         if re.enc_access.len() > 15 {
             self.sar_reassembled += 1;
         }
 
         let access_plain = if let Some(expected_aid) = re.aid {
-            if expected_aid != keys.aid {
-                return out;
+            if expected_aid != keys_aid {
+                return;
             }
-            let Some(p) = decrypt_access_payload(
-                &keys.app_key,
+            let Some(ref keys) = self.keys else {
+                return;
+            };
+            let Some(p) = decrypt_access_payload_with_cipher(
+                &keys.app_cipher,
                 re.iv_index,
                 re.seq_auth,
                 re.src,
@@ -697,18 +878,18 @@ impl MeshRuntimeCore {
                 re.szmic,
                 false,
             ) else {
-                return out;
+                return;
             };
             p
         } else {
             let Some(dev) = self.devices_by_addr.get(&net_dec.src) else {
-                return out;
+                return;
             };
-            let Some(dk) = dev.dev_key else {
-                return out;
+            let Some(ref d_cipher) = dev.dev_cipher else {
+                return;
             };
-            let Some(p) = decrypt_access_payload(
-                &dk,
+            let Some(p) = decrypt_access_payload_with_cipher(
+                d_cipher,
                 re.iv_index,
                 re.seq_auth,
                 re.src,
@@ -717,7 +898,7 @@ impl MeshRuntimeCore {
                 re.szmic,
                 true,
             ) else {
-                return out;
+                return;
             };
             p
         };
@@ -725,7 +906,8 @@ impl MeshRuntimeCore {
         self.mesh_ok += 1;
         self.unique_events += 1;
         let Some(decoded) = decode_access_message(net_dec.src, net_dec.dst, &access_plain) else {
-            return out;
+            self.last_ingest_status = 3;
+            return;
         };
 
         let cur_proxy = self.devices_by_addr.get(&net_dec.src).and_then(|d| d.current_proxy);
@@ -737,17 +919,27 @@ impl MeshRuntimeCore {
         if let Some(dev) = self.devices_by_addr.get_mut(&net_dec.src) {
             dev.current_proxy = nearest_id;
         }
-        let nearest = nearest_id.and_then(|nid| self.proxy_name(nid).map(ToString::to_string));
+        let nearest = nearest_id.and_then(|nid| self.proxy_arc(nid));
 
-        let dev_did = self
-            .devices_by_addr
-            .get(&net_dec.src)
-            .map(|d| d.did.clone())
-            .unwrap_or_else(|| format!("0x{:04x}", net_dec.src));
-        let mac_s = if dev_mac != 0 {
-            format_mac_u64(dev_mac)
-        } else {
-            String::new()
+        let (dev_did, mac_s): (Arc<str>, Arc<str>) = match self.devices_by_addr.get(&net_dec.src) {
+            Some(d) => (
+                Arc::clone(&d.did),
+                if !d.mac_str.is_empty() {
+                    Arc::clone(&d.mac_str)
+                } else if dev_mac != 0 {
+                    Arc::from(format_mac_u64(dev_mac))
+                } else {
+                    Arc::from("")
+                },
+            ),
+            None => (
+                Arc::from(format!("0x{:04x}", net_dec.src)),
+                if dev_mac != 0 {
+                    Arc::from(format_mac_u64(dev_mac))
+                } else {
+                    Arc::from("")
+                },
+            ),
         };
 
         match decoded.kind.as_str() {
@@ -762,15 +954,14 @@ impl MeshRuntimeCore {
                         .map(String::as_str)
                         .unwrap_or("");
                     if let Some(mval) = decode_miot_value(fmt, raw_data, decoded.miot_type, false) {
-                        let vj = miot_val_to_json(&mval);
                         let is_changed = if let Some(dev) = self.devices_by_addr.get_mut(&net_dec.src) {
                             let same = dev
                                 .last_props
                                 .get(&(siid, piid))
-                                .map(|prev| prev == &vj)
+                                .map(|prev| prev == &mval)
                                 .unwrap_or(false);
                             if !same {
-                                dev.last_props.insert((siid, piid), vj.clone());
+                                dev.last_props.insert((siid, piid), mval.clone());
                             }
                             !same
                         } else {
@@ -778,52 +969,59 @@ impl MeshRuntimeCore {
                         };
                         if is_changed {
                             self.emitted_total += 1;
+                            self.last_ingest_status = 4;
                             out.push(NativeMutation {
                                 source: "mesh",
                                 did: dev_did,
                                 mac: mac_s,
-                                kind: "prop".into(),
+                                kind: Cow::Borrowed("prop"),
                                 siid: Some(siid),
                                 piid: Some(piid),
                                 eiid: None,
-                                key: format!("{siid}:{piid}"),
-                                val_json: vj,
-                                component: "miot".into(),
+                                key: Cow::Owned(format!("{siid}:{piid}")),
+                                val_json: miot_val_to_json(&mval),
+                                component: "miot",
                                 rssi,
-                                proxy_id: proxy_name.to_string(),
+                                proxy_id: Arc::clone(proxy_arc),
                                 nearest_proxy: nearest,
                             });
                         } else {
                             self.dirty_filtered += 1;
+                            self.last_ingest_status = 2;
                         }
+                    } else {
+                        self.last_ingest_status = 3;
                     }
+                } else {
+                    self.last_ingest_status = 3;
                 }
             }
             "miot_event" => {
                 self.emitted_total += 1;
+                self.last_ingest_status = 4;
                 out.push(NativeMutation {
                     source: "mesh",
                     did: dev_did,
                     mac: mac_s,
-                    kind: "event".into(),
+                    kind: Cow::Borrowed("event"),
                     siid: decoded.siid,
                     piid: None,
                     eiid: decoded.eiid,
-                    key: format!("{}:e:{}", decoded.siid.unwrap_or(0), decoded.eiid.unwrap_or(0)),
+                    key: Cow::Owned(format!("{}:e:{}", decoded.siid.unwrap_or(0), decoded.eiid.unwrap_or(0))),
                     val_json: serde_json::to_string(&decoded.data_hex.unwrap_or_default()).unwrap_or_default(),
-                    component: "event".into(),
+                    component: "event",
                     rssi,
-                    proxy_id: proxy_name.to_string(),
+                    proxy_id: Arc::clone(proxy_arc),
                     nearest_proxy: nearest,
                 });
             }
             "gen_onoff_status" => {
                 let on = decoded.present_onoff.unwrap_or(0) != 0;
-                let vj = if on { "true" } else { "false" }.to_string();
+                let mval = MiotValue::Bool(on);
                 let is_changed = if let Some(dev) = self.devices_by_addr.get_mut(&net_dec.src) {
-                    let same = dev.last_props.get(&(2, 1)).map(|p| p == &vj).unwrap_or(false);
+                    let same = dev.last_props.get(&(2, 1)).map(|p| p == &mval).unwrap_or(false);
                     if !same {
-                        dev.last_props.insert((2, 1), vj.clone());
+                        dev.last_props.insert((2, 1), mval);
                     }
                     !same
                 } else {
@@ -831,141 +1029,162 @@ impl MeshRuntimeCore {
                 };
                 if is_changed {
                     self.emitted_total += 1;
+                    self.last_ingest_status = 4;
                     out.push(NativeMutation {
                         source: "mesh",
                         did: dev_did,
                         mac: mac_s,
-                        kind: "sig".into(),
+                        kind: Cow::Borrowed("sig"),
                         siid: Some(2),
                         piid: Some(1),
                         eiid: None,
-                        key: "on".into(),
-                        val_json: vj,
-                        component: "sig".into(),
+                        key: Cow::Borrowed("on"),
+                        val_json: if on { "true" } else { "false" }.to_string(),
+                        component: "sig",
                         rssi,
-                        proxy_id: proxy_name.to_string(),
+                        proxy_id: Arc::clone(proxy_arc),
                         nearest_proxy: nearest,
                     });
                 } else {
                     self.dirty_filtered += 1;
+                    self.last_ingest_status = 2;
                 }
             }
             _ => {
                 if let Some(json_s) = serde_json::to_string(&decoded).ok() {
                     self.emitted_total += 1;
+                    self.last_ingest_status = 4;
                     out.push(NativeMutation {
                         source: "mesh",
                         did: dev_did,
                         mac: mac_s,
-                        kind: decoded.kind,
+                        kind: Cow::Owned(decoded.kind),
                         siid: decoded.siid,
                         piid: decoded.piid,
                         eiid: decoded.eiid,
-                        key: decoded.notify.unwrap_or_else(|| "sig".to_string()),
+                        key: decoded
+                            .notify
+                            .map(Cow::Owned)
+                            .unwrap_or(Cow::Borrowed("sig")),
                         val_json: json_s,
-                        component: "sig".into(),
+                        component: "sig",
                         rssi,
-                        proxy_id: proxy_name.to_string(),
+                        proxy_id: Arc::clone(proxy_arc),
                         nearest_proxy: nearest,
                     });
+                } else {
+                    self.last_ingest_status = 3;
                 }
             }
         }
-
-        out
     }
 
-    fn ingest_parsed_mibeacon(
+    #[allow(clippy::too_many_arguments)]
+    fn ingest_mibeacon_ref(
         &mut self,
         pid: u16,
-        proxy_name: &str,
-        frame: mesh_core::mibeacon::MiBeaconFrame,
+        proxy_arc: &Arc<str>,
+        frame: &MiBeaconFrameRef<'_>,
         rssi: i16,
         raw_payload: &[u8],
         now_ms: u64,
-    ) -> Vec<NativeMutation> {
-        let mut out = Vec::new();
-        let eff_mac = mac_str_to_u64(&frame.mac);
-        let Some(mb_dev) = self.mibeacon_keys.get(&eff_mac).cloned() else {
+        out: &mut Vec<NativeMutation>,
+    ) {
+        let eff_mac = frame.mac_u64;
+        if !self.mibeacon_keys.contains_key(&eff_mac) {
             // Unregistered MiBeacon device: ignore without mutating dedup or replay windows
-            return out;
-        };
+            self.last_ingest_status = 0;
+            return;
+        }
         if !self
             .ble_engine
             .ingest_frame_and_check_new(pid, eff_mac, raw_payload, rssi, now_ms)
         {
-            return out;
+            self.last_ingest_status = 1;
+            return;
         }
         if frame.encrypted && frame.has_object {
-            let pre_cnt = extract_mibeacon_full_counter(&frame);
+            let pre_cnt = extract_mibeacon_full_counter_ref(frame);
             if !self
                 .mb_replay
-                .should_decrypt(eff_mac, pre_cnt, now_ms, &frame.payload)
+                .should_decrypt(eff_mac, pre_cnt, now_ms, frame.payload)
             {
-                return out;
+                self.last_ingest_status = 1;
+                return;
             }
         }
-        let Ok((plain, full_cnt)) = decrypt_mibeacon_frame(&frame, &mb_dev.key) else {
-            return out;
+        let (plain, full_cnt) = {
+            let mb_dev = self.mibeacon_keys.get(&eff_mac).unwrap();
+            let Ok(dec) = decrypt_mibeacon_ref_with_cipher(frame, Some(&mb_dev.cipher), &mb_dev.key) else {
+                self.last_ingest_status = 0;
+                return;
+            };
+            dec
         };
         if frame.encrypted
             && frame.has_object
             && !self
                 .mb_replay
-                .commit(eff_mac, full_cnt, now_ms, &frame.payload)
+                .commit(eff_mac, full_cnt, now_ms, frame.payload)
         {
-            return out;
+            self.last_ingest_status = 1;
+            return;
         }
         self.mibeacon_ok += 1;
         self.unique_events += 1;
 
-        let items: Vec<DecodedEidItem> = decode_mibeacon_payload(&plain, &mb_dev.model);
+        let mut items: SmallVec<[DecodedEidItem; 4]> = SmallVec::new();
+        let cur_proxy = {
+            let mb_dev = self.mibeacon_keys.get(&eff_mac).unwrap();
+            decode_mibeacon_payload_into(&plain, &mb_dev.model, &mut items);
+            mb_dev.current_proxy
+        };
         let nearest_id = self
             .ble_engine
-            .resolve_nearest_proxy(eff_mac, mb_dev.current_proxy, 5);
-        let nearest = nearest_id.and_then(|nid| self.proxy_name(nid).map(ToString::to_string));
+            .resolve_nearest_proxy(eff_mac, cur_proxy, 5);
+        let nearest = nearest_id.and_then(|nid| self.proxy_arc(nid));
 
+        let mut emitted_here = 0usize;
+        let mut filtered_here = 0usize;
         if let Some(dev_entry) = self.mibeacon_keys.get_mut(&eff_mac) {
             dev_entry.current_proxy = nearest_id;
             for item in items {
-                let vj = eid_val_to_json(&item.val);
                 let is_event = item.key == "action"
                     || item.key == "lock_action"
                     || item.component == "event";
-                if !is_event
-                    && dev_entry
-                        .last_values
-                        .get(&item.key)
-                        .map(|v| v == &vj)
-                        .unwrap_or(false)
-                {
+                if !is_event && dev_entry.last_values.get(item.key) == Some(&item.val) {
                     self.dirty_filtered += 1;
+                    filtered_here += 1;
                     continue;
                 }
-                dev_entry.last_values.insert(item.key.clone(), vj.clone());
+                let vj = eid_val_to_json(&item.val);
+                dev_entry.last_values.insert(item.key, item.val);
                 self.emitted_total += 1;
+                emitted_here += 1;
                 out.push(NativeMutation {
                     source: "mibeacon",
-                    did: format!("ble_{}", mb_dev.mac_str.replace(':', "").to_ascii_lowercase()),
-                    mac: mb_dev.mac_str.clone(),
-                    kind: if is_event {
-                        "event".into()
-                    } else {
-                        "mibeacon".into()
-                    },
+                    did: Arc::clone(&dev_entry.did),
+                    mac: Arc::clone(&dev_entry.mac_str),
+                    kind: Cow::Borrowed(if is_event { "event" } else { "mibeacon" }),
                     siid: None,
                     piid: None,
                     eiid: None,
-                    key: item.key,
+                    key: Cow::Borrowed(item.key),
                     val_json: vj,
                     component: item.component,
                     rssi,
-                    proxy_id: proxy_name.to_string(),
+                    proxy_id: Arc::clone(proxy_arc),
                     nearest_proxy: nearest.clone(),
                 });
             }
         }
-        out
+        self.last_ingest_status = if emitted_here > 0 {
+            4
+        } else if filtered_here > 0 {
+            2
+        } else {
+            3
+        };
     }
 
     pub fn flush_coalesced(

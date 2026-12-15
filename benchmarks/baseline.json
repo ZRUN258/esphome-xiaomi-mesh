@@ -1,26 +1,55 @@
 {
   "loc": {
-    "custom_components_python_loc": 33904,
-    "xiaomi_mesh_python_loc": 37469,
-    "total_python_loc": 71373,
-    "rust_loc": 0
+    "custom_components_python_loc": 31817,
+    "xiaomi_mesh_python_loc": 35211,
+    "total_python_loc": 67028,
+    "rust_loc": 8291
   },
   "mount_50_devices": {
-    "mount_time_ms": 38.14,
-    "heap_net_kb": 1031.58,
-    "heap_peak_kb": 2885.68,
-    "catalog_io_reads": 1,
+    "mount_time_ms": 10.89,
+    "heap_net_kb": 264.22,
+    "heap_peak_kb": 306.38,
+    "catalog_io_reads": 0,
     "resolved_specs": 50
   },
   "storm_20k_adv": {
     "frames": 20000,
-    "elapsed_ms": 245.15,
-    "heap_peak_kb": 4.58,
-    "emitted_mutations": 4982,
-    "backend": "python"
+    "elapsed_ms": 21.44,
+    "batch_elapsed_ms": 28.8,
+    "python_adapter_ms": 121.71,
+    "heap_peak_kb": 6.55,
+    "python_heap_peak_kb": 4.53,
+    "emitted_mutations": 20001,
+    "backend": "rust",
+    "semantic_parity": true,
+    "metrics": {
+      "ingested": 20000,
+      "auth_ok": 20000,
+      "unique_events": 20000,
+      "state_mutations": 20001,
+      "emitted_notifications": 20001
+    },
+    "batch_metrics": {
+      "ingested": 20000,
+      "auth_ok": 20000,
+      "unique_events": 20000,
+      "state_mutations": 20001,
+      "emitted_notifications": 20001
+    },
+    "multi_proxy_12k": {
+      "elapsed_ms": 4.66,
+      "batch_elapsed_ms": 3.68,
+      "semantic_parity": true,
+      "ingested": 12000,
+      "auth_ok": 2000,
+      "duplicates_dropped": 10000,
+      "unique_events": 2000,
+      "state_mutations": 2001,
+      "emitted_notifications": 2001
+    }
   },
   "mesh_crypto_10k": {
     "cycles": 10000,
-    "elapsed_ms": 87.59
+    "elapsed_ms": 41.23
   }
 }

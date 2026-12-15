@@ -124,7 +124,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 [[package]]
 name = "catalog-engine"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=a4af0a478974920bf7f02ebd744f2fe3a72f3897#a4af0a478974920bf7f02ebd744f2fe3a72f3897"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=f04b78029ab3ee265bdc94ac762056586898a2d8#f04b78029ab3ee265bdc94ac762056586898a2d8"
 dependencies = [
  "anyhow",
  "flate2",
@@ -779,7 +779,7 @@ dependencies = [
 [[package]]
 name = "mesh-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=a4af0a478974920bf7f02ebd744f2fe3a72f3897#a4af0a478974920bf7f02ebd744f2fe3a72f3897"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=f04b78029ab3ee265bdc94ac762056586898a2d8#f04b78029ab3ee265bdc94ac762056586898a2d8"
 dependencies = [
  "aes",
  "anyhow",
@@ -793,6 +793,7 @@ dependencies = [
  "rustc-hash",
  "sha1",
  "sha2",
+ "smallvec",
 ]
 
 [[package]]
@@ -810,6 +811,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "serde_json",
+ "smallvec",
 ]
 
 [[package]]
@@ -917,7 +919,7 @@ dependencies = [
 [[package]]
 name = "protocols-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=a4af0a478974920bf7f02ebd744f2fe3a72f3897#a4af0a478974920bf7f02ebd744f2fe3a72f3897"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=f04b78029ab3ee265bdc94ac762056586898a2d8#f04b78029ab3ee265bdc94ac762056586898a2d8"
 dependencies = [
  "aes",
  "aes-gcm",

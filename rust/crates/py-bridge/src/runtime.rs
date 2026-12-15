@@ -2,12 +2,13 @@
 
 use mesh_proto::access::MiotValue;
 use mesh_proto::runtime_core::{
-    mac_str_to_u64, CommandKind, CoalescedEntry, MeshRuntimeCore, PreparedBatchNative,
-    DEFAULT_SEQ_BLOCK_STEP,
+    mac_str_to_u64, CommandKind, CoalescedEntry, MeshRuntimeCore, NativeMutation,
+    PreparedBatchNative, DEFAULT_SEQ_BLOCK_STEP,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyDict, PyList};
+use pyo3::types::{PyAny, PyDict, PyList, PyTuple};
 
 fn py_to_miot_val(obj: &Bound<'_, PyAny>) -> PyResult<MiotValue> {
     if let Ok(b) = obj.extract::<bool>() {
@@ -31,17 +32,56 @@ fn py_to_miot_val(obj: &Bound<'_, PyAny>) -> PyResult<MiotValue> {
 fn batch_to_py(py: Python<'_>, batch: PreparedBatchNative, with_pending_flag: bool) -> PyResult<PyObject> {
     let d = PyDict::new_bound(py);
     if with_pending_flag {
-        d.set_item("coalesced_pending", false)?;
+        d.set_item(intern!(py, "coalesced_pending"), false)?;
     }
-    d.set_item("target_addr", batch.target_addr)?;
-    d.set_item("seq_start", batch.seq_start)?;
-    d.set_item("need_persist_seq", batch.need_persist_seq)?;
-    d.set_item("pdus", batch.pdus)?;
-    d.set_item("route_kind", batch.route_kind)?;
-    d.set_item("route_proxies", batch.route_proxies)?;
-    d.set_item("interval_ms", batch.interval_ms)?;
-    d.set_item("repeat", batch.repeat)?;
+    d.set_item(intern!(py, "target_addr"), batch.target_addr)?;
+    d.set_item(intern!(py, "seq_start"), batch.seq_start)?;
+    d.set_item(intern!(py, "need_persist_seq"), batch.need_persist_seq)?;
+    d.set_item(intern!(py, "pdus"), batch.pdus)?;
+    d.set_item(intern!(py, "route_kind"), batch.route_kind)?;
+    d.set_item(intern!(py, "route_proxies"), batch.route_proxies)?;
+    d.set_item(intern!(py, "interval_ms"), batch.interval_ms)?;
+    d.set_item(intern!(py, "repeat"), batch.repeat)?;
     Ok(d.into())
+}
+
+fn mutations_to_py(py: Python<'_>, muts: Vec<NativeMutation>) -> PyResult<PyObject> {
+    if muts.is_empty() {
+        return Ok(PyTuple::empty_bound(py).into());
+    }
+    let lst = PyList::empty_bound(py);
+    let k_source = intern!(py, "source");
+    let k_did = intern!(py, "did");
+    let k_mac = intern!(py, "mac");
+    let k_kind = intern!(py, "kind");
+    let k_siid = intern!(py, "siid");
+    let k_piid = intern!(py, "piid");
+    let k_eiid = intern!(py, "eiid");
+    let k_key = intern!(py, "key");
+    let k_value_json = intern!(py, "value_json");
+    let k_component = intern!(py, "component");
+    let k_rssi = intern!(py, "rssi");
+    let k_proxy_id = intern!(py, "proxy_id");
+    let k_nearest_proxy = intern!(py, "nearest_proxy");
+
+    for m in muts {
+        let d = PyDict::new_bound(py);
+        d.set_item(k_source, m.source)?;
+        d.set_item(k_did, m.did.as_ref())?;
+        d.set_item(k_mac, m.mac.as_ref())?;
+        d.set_item(k_kind, m.kind.as_ref())?;
+        d.set_item(k_siid, m.siid)?;
+        d.set_item(k_piid, m.piid)?;
+        d.set_item(k_eiid, m.eiid)?;
+        d.set_item(k_key, m.key.as_ref())?;
+        d.set_item(k_value_json, m.val_json)?;
+        d.set_item(k_component, m.component)?;
+        d.set_item(k_rssi, m.rssi)?;
+        d.set_item(k_proxy_id, m.proxy_id.as_ref())?;
+        d.set_item(k_nearest_proxy, m.nearest_proxy.as_deref())?;
+        lst.append(d)?;
+    }
+    Ok(lst.into())
 }
 
 #[pyclass(module = "xiaomi_mesh_native")]
@@ -115,6 +155,10 @@ impl MeshRuntime {
             .set_proxy_gatt_state(proxy_id, gatt_online, adv_tx_capable);
     }
 
+    pub fn last_ingest_status(&self) -> u8 {
+        self.core.last_ingest_status()
+    }
+
     #[pyo3(signature = (proxy_id, mac, rssi, service_uuid, raw_payload, now_ms=0))]
     #[allow(clippy::too_many_arguments)]
     pub fn ingest_ble_adv(
@@ -127,32 +171,79 @@ impl MeshRuntime {
         raw_payload: &[u8],
         now_ms: u64,
     ) -> PyResult<PyObject> {
-        let p_id = proxy_id.to_string();
         let mac_u64 = mac_str_to_u64(mac);
-        let payload = raw_payload.to_vec();
+        let muts = if raw_payload.len() < 4096 {
+            self.core
+                .ingest_ble_adv_inner(proxy_id, mac_u64, rssi, service_uuid, raw_payload, now_ms)
+        } else {
+            let p_id = proxy_id.to_string();
+            let payload = raw_payload.to_vec();
+            py.allow_threads(|| {
+                self.core
+                    .ingest_ble_adv_inner(&p_id, mac_u64, rssi, service_uuid, &payload, now_ms)
+            })
+        };
+        mutations_to_py(py, muts)
+    }
+
+    pub fn ingest_ble_adv_batch(
+        &mut self,
+        py: Python<'_>,
+        items: &Bound<'_, PyAny>,
+    ) -> PyResult<PyObject> {
+        let iter = items.iter()?;
+        let mut parsed: Vec<(String, u64, i16, u16, Vec<u8>, u64)> = Vec::new();
+        if let Ok(len_hint) = items.len() {
+            parsed.reserve(len_hint);
+        }
+        for entry in iter {
+            let entry = entry?;
+            let (p_id, mac_any, rssi, svc_uuid, payload_any, now_ms): (
+                String,
+                Bound<'_, PyAny>,
+                i16,
+                u16,
+                Bound<'_, PyAny>,
+                u64,
+            ) = entry.extract()?;
+            let mac_u64 = if let Ok(s) = mac_any.extract::<&str>() {
+                mac_str_to_u64(s)
+            } else {
+                mac_any.extract::<u64>()?
+            };
+            let payload = if let Ok(slice) = payload_any.extract::<&[u8]>() {
+                slice.to_vec()
+            } else {
+                payload_any.extract::<Vec<u8>>()?
+            };
+            parsed.push((p_id, mac_u64, rssi, svc_uuid, payload, now_ms));
+        }
+        let muts = py.allow_threads(|| {
+            let mut out = Vec::new();
+            for (p_id, mac_u64, rssi, svc_uuid, payload, now_ms) in &parsed {
+                self.core
+                    .ingest_ble_adv_into(p_id, *mac_u64, *rssi, *svc_uuid, payload, *now_ms, &mut out);
+            }
+            out
+        });
+        mutations_to_py(py, muts)
+    }
+
+    #[pyo3(signature = (proxy_id, payload, now_ms=0))]
+    pub fn ingest_esphome_raw_adv_batch(
+        &mut self,
+        py: Python<'_>,
+        proxy_id: &str,
+        payload: &[u8],
+        now_ms: u64,
+    ) -> PyResult<PyObject> {
+        let p_id = proxy_id.to_string();
+        let buf = payload.to_vec();
         let muts = py.allow_threads(|| {
             self.core
-                .ingest_ble_adv_inner(&p_id, mac_u64, rssi, service_uuid, &payload, now_ms)
+                .ingest_esphome_raw_adv_batch(&p_id, &buf, now_ms)
         });
-        let lst = PyList::empty_bound(py);
-        for m in muts {
-            let d = PyDict::new_bound(py);
-            d.set_item("source", m.source)?;
-            d.set_item("did", m.did)?;
-            d.set_item("mac", m.mac)?;
-            d.set_item("kind", m.kind)?;
-            d.set_item("siid", m.siid)?;
-            d.set_item("piid", m.piid)?;
-            d.set_item("eiid", m.eiid)?;
-            d.set_item("key", m.key)?;
-            d.set_item("value_json", m.val_json)?;
-            d.set_item("component", m.component)?;
-            d.set_item("rssi", m.rssi)?;
-            d.set_item("proxy_id", m.proxy_id)?;
-            d.set_item("nearest_proxy", m.nearest_proxy)?;
-            lst.append(d)?;
-        }
-        Ok(lst.into())
+        mutations_to_py(py, muts)
     }
 
     #[pyo3(signature = (target_addr, command_dict, now_ms=0, force_flush=true, repeat=1, interval_ms=120))]
@@ -168,22 +259,22 @@ impl MeshRuntime {
         interval_ms: u16,
     ) -> PyResult<PyObject> {
         let op = command_dict
-            .get_item("op")?
+            .get_item(intern!(py, "op"))?
             .and_then(|v| v.extract::<String>().ok())
             .unwrap_or_else(|| "miot_set".to_string());
         let ack = command_dict
-            .get_item("ack")?
+            .get_item(intern!(py, "ack"))?
             .and_then(|v| v.extract::<bool>().ok())
             .unwrap_or(true);
         let (slot_key, cmd) = match op.as_str() {
             "miot_get" => {
                 let siid = command_dict
-                    .get_item("siid")?
+                    .get_item(intern!(py, "siid"))?
                     .map(|v| v.extract::<u8>())
                     .transpose()?
                     .unwrap_or(2);
                 let piid = command_dict
-                    .get_item("piid")?
+                    .get_item(intern!(py, "piid"))?
                     .map(|v| v.extract::<u8>())
                     .transpose()?
                     .unwrap_or(1);
@@ -191,52 +282,52 @@ impl MeshRuntime {
             }
             "onoff" => {
                 let on = command_dict
-                    .get_item("on")?
+                    .get_item(intern!(py, "on"))?
                     .and_then(|v| v.extract::<bool>().ok())
                     .unwrap_or(true);
                 (format!("{target_addr}:onoff"), CommandKind::GenOnOff { on, ack })
             }
             "ctl" => {
                 let lightness = command_dict
-                    .get_item("lightness")?
+                    .get_item(intern!(py, "lightness"))?
                     .and_then(|v| v.extract::<u16>().ok())
                     .unwrap_or(32768);
                 let temp_k = command_dict
-                    .get_item("temp_k")?
+                    .get_item(intern!(py, "temp_k"))?
                     .and_then(|v| v.extract::<u16>().ok())
                     .unwrap_or(4000);
                 (format!("{target_addr}:ctl"), CommandKind::LightCtl { lightness, temp_k, ack })
             }
             "hsl" => {
                 let rgb24 = command_dict
-                    .get_item("rgb24")?
+                    .get_item(intern!(py, "rgb24"))?
                     .and_then(|v| v.extract::<u32>().ok())
                     .unwrap_or(0xFFFFFF);
                 let lightness = command_dict
-                    .get_item("lightness")?
+                    .get_item(intern!(py, "lightness"))?
                     .and_then(|v| v.extract::<u16>().ok())
                     .unwrap_or(32768);
                 (format!("{target_addr}:hsl"), CommandKind::LightHsl { rgb24, lightness, ack })
             }
             _ => {
                 let siid = command_dict
-                    .get_item("siid")?
+                    .get_item(intern!(py, "siid"))?
                     .map(|v| v.extract::<u8>())
                     .transpose()?
                     .unwrap_or(2);
                 let piid = command_dict
-                    .get_item("piid")?
+                    .get_item(intern!(py, "piid"))?
                     .map(|v| v.extract::<u8>())
                     .transpose()?
                     .unwrap_or(1);
                 let fmt = command_dict
-                    .get_item("fmt")?
+                    .get_item(intern!(py, "fmt"))?
                     .and_then(|v| v.extract::<String>().ok())
                     .unwrap_or_default();
-                let val_obj = match command_dict.get_item("value")? {
+                let val_obj = match command_dict.get_item(intern!(py, "value"))? {
                     Some(v) => v,
                     None => command_dict
-                        .get_item("val")?
+                        .get_item(intern!(py, "val"))?
                         .ok_or_else(|| PyValueError::new_err("missing value"))?,
                 };
                 let val = py_to_miot_val(&val_obj)?;
@@ -262,8 +353,8 @@ impl MeshRuntime {
 
         if !force_flush {
             let d = PyDict::new_bound(py);
-            d.set_item("coalesced_pending", true)?;
-            d.set_item("pdus", PyList::empty_bound(py))?;
+            d.set_item(intern!(py, "coalesced_pending"), true)?;
+            d.set_item(intern!(py, "pdus"), PyList::empty_bound(py))?;
             return Ok(d.into());
         }
 

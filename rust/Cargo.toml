@@ -17,11 +17,11 @@ license = "MIT"
 [workspace.dependencies]
 anyhow = "1"
 base64 = "0.22"
-catalog-engine = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "a4af0a478974920bf7f02ebd744f2fe3a72f3897" }
-flate2 = "1.1"
+catalog-engine = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "f04b78029ab3ee265bdc94ac762056586898a2d8" }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 hex = "0.4"
-mesh-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "a4af0a478974920bf7f02ebd744f2fe3a72f3897" }
-protocols-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "a4af0a478974920bf7f02ebd744f2fe3a72f3897" }
+mesh-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "f04b78029ab3ee265bdc94ac762056586898a2d8" }
+protocols-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "f04b78029ab3ee265bdc94ac762056586898a2d8" }
 pyo3 = { version = "0.22", features = ["extension-module", "abi3-py312"] }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "gzip", "cookies", "json", "blocking"] }

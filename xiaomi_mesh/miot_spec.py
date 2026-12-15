@@ -28,6 +28,13 @@ from types import MappingProxyType
 from typing import Any
 
 try:
+    import orjson as _orjson
+
+    _json_loads = _orjson.loads
+except ImportError:  # pragma: no cover
+    _json_loads = json.loads
+
+try:
     from ._native_loader import load_native
 except ImportError:
     from ..core._native_loader import load_native
@@ -535,7 +542,7 @@ def _user_agent() -> str:
     for manifest in (here.parent / "manifest.json", here / "manifest.json"):
         if manifest.is_file():
             try:
-                ver = json.loads(manifest.read_text(encoding="utf-8")).get("version")
+                ver = _json_loads(manifest.read_text(encoding="utf-8")).get("version")
                 if ver:
                     return f"esphome-xiaomi-mesh/{ver}"
             except (OSError, ValueError):
@@ -2470,6 +2477,9 @@ _EMPTY_STR_MAP: Mapping[str, str] = MappingProxyType({})
 _EMPTY_INT_MAP: Mapping[str, int] = MappingProxyType({})
 
 
+_MAX_POOLED_TEMPLATES = 128
+_MAX_VL_POOL = 256
+_MAX_VR_POOL = 256
 _CATALOG_LOCK = threading.Lock()
 _POOLED_TEMPLATES: dict[str, _CompiledSpecCore] = {}
 _VL_POOL: dict[tuple[tuple[int, str], ...], tuple[tuple[int, str], ...]] = {}
@@ -2493,12 +2503,12 @@ class _NativeBundledUrnMapping(Mapping[str, int]):
         return self._urn_cache
 
     def __getitem__(self, key: str) -> int:
-        if self._bound and load_native().catalog_lookup_template_by_urn(key) is not None:
+        if self._bound and load_native().catalog_has_template(key):
             return self._map().get(key, 0)
         raise KeyError(key)
 
     def get(self, key: str, default: Any = None) -> Any:
-        if self._bound and load_native().catalog_lookup_template_by_urn(key) is not None:
+        if self._bound and load_native().catalog_has_template(key):
             return self._map().get(key, 0)
         return default
 
@@ -2506,7 +2516,7 @@ class _NativeBundledUrnMapping(Mapping[str, int]):
         return bool(
             self._bound
             and isinstance(key, str)
-            and load_native().catalog_lookup_template_by_urn(key) is not None
+            and load_native().catalog_has_template(key)
         )
 
     def __iter__(self) -> Iterator[str]:
@@ -2645,7 +2655,7 @@ class MiotSpecRegistry:
         raw_tpl = load_native().catalog_lookup_template_by_urn(eff_urn)
         if raw_tpl is None:
             return None
-        comp = json.loads(bytes(raw_tpl).decode("utf-8"))
+        comp = _json_loads(bytes(raw_tpl))
         if isinstance(comp, dict):
             self._template_lru[eff_urn] = comp
             self._template_lru.move_to_end(eff_urn)
@@ -2687,6 +2697,13 @@ class MiotSpecRegistry:
         with self._lock:
             self._template_lru.clear()
             self._compiled.clear()
+        with _CATALOG_LOCK:
+            while len(_POOLED_TEMPLATES) > _MAX_POOLED_TEMPLATES:
+                _POOLED_TEMPLATES.pop(next(iter(_POOLED_TEMPLATES)))
+            while len(_VL_POOL) > _MAX_VL_POOL:
+                _VL_POOL.pop(next(iter(_VL_POOL)))
+            while len(_VR_POOL) > _MAX_VR_POOL:
+                _VR_POOL.pop(next(iter(_VR_POOL)))
         with contextlib.suppress(Exception):
             load_native().catalog_clear_cache()
 
@@ -2767,7 +2784,7 @@ class MiotSpecRegistry:
                 total += len(part)
             raw = b"".join(chunks)
             if 0 < len(raw) <= max_bytes:
-                self.load_cache_dict(json.loads(raw.decode("utf-8")))
+                self.load_cache_dict(_json_loads(raw))
         except Exception as exc:
             _LOGGER.debug("Failed loading MIoT cache %s: %s", path, exc)
         finally:
@@ -2859,7 +2876,7 @@ class MiotSpecRegistry:
             raw = resp.read(max_bytes + 1)
             if len(raw) > max_bytes:
                 raise RuntimeError("MIoT-Spec response exceeds size limit")
-        obj = json.loads(raw.decode("utf-8"))
+        obj = _json_loads(raw)
         if not isinstance(obj, dict):
             raise RuntimeError("unexpected MIoT-Spec JSON root")
         return obj

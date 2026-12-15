@@ -1,6 +1,9 @@
 //! SIG Mesh Network PDU & Proxy Configuration PDU obfuscation and AES-CCM encryption/decryption.
 
-use mesh_core::crypto::{aes128_ccm_decrypt, aes128_ccm_encrypt, aes128_ecb_encrypt};
+use mesh_core::crypto::{
+    aes128_ccm_decrypt_into, aes128_ccm_decrypt_with_cipher, aes128_ccm_encrypt_with_cipher,
+    aes128_ecb_encrypt_with_cipher, Aes128Enc, AesKeyInit,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecryptedNetworkPdu {
@@ -34,10 +37,10 @@ fn build_net_nonce(ctl_ttl: u8, seq: u32, src: u16, iv_index: u32, is_proxy_conf
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn encrypt_network_pdu(
+pub fn encrypt_network_pdu_with_ciphers(
     nid: u8,
-    enc_key: &[u8; 16],
-    priv_key: &[u8; 16],
+    enc_cipher: &Aes128Enc,
+    priv_cipher: &Aes128Enc,
     iv_index: u32,
     ctl: bool,
     ttl: u8,
@@ -51,21 +54,30 @@ pub fn encrypt_network_pdu(
     let seq24 = seq & 0x00FF_FFFF;
     let (nonce, tag_len) = build_net_nonce(ctl_ttl, seq24, src, iv_index, is_proxy_config);
 
-    let mut plain = Vec::with_capacity(2 + transport_pdu.len());
-    plain.extend_from_slice(&dst.to_be_bytes());
-    plain.extend_from_slice(transport_pdu);
-
-    let (ct, tag) = aes128_ccm_encrypt(enc_key, &nonce, &[], &plain, tag_len)
-        .expect("AES-CCM encrypt valid network PDU");
-    let mut enc_payload = Vec::with_capacity(ct.len() + tag.len());
-    enc_payload.extend_from_slice(&ct);
-    enc_payload.extend_from_slice(&tag);
+    let plain_len = 2 + transport_pdu.len();
+    let (ct, tag) = if plain_len <= 64 {
+        let mut stack_plain = [0u8; 64];
+        stack_plain[0..2].copy_from_slice(&dst.to_be_bytes());
+        stack_plain[2..plain_len].copy_from_slice(transport_pdu);
+        aes128_ccm_encrypt_with_cipher(enc_cipher, &nonce, &[], &stack_plain[..plain_len], tag_len)
+            .expect("AES-CCM encrypt valid network PDU")
+    } else {
+        let mut plain = Vec::with_capacity(plain_len);
+        plain.extend_from_slice(&dst.to_be_bytes());
+        plain.extend_from_slice(transport_pdu);
+        aes128_ccm_encrypt_with_cipher(enc_cipher, &nonce, &[], &plain, tag_len)
+            .expect("AES-CCM encrypt valid network PDU")
+    };
 
     let mut pecb_in = [0u8; 16];
     pecb_in[5..9].copy_from_slice(&iv_index.to_be_bytes());
-    let copy_len = enc_payload.len().min(7);
-    pecb_in[9..9 + copy_len].copy_from_slice(&enc_payload[..copy_len]);
-    let pecb = aes128_ecb_encrypt(priv_key, &pecb_in);
+    let ct_copy = ct.len().min(7);
+    pecb_in[9..9 + ct_copy].copy_from_slice(&ct[..ct_copy]);
+    if ct_copy < 7 {
+        let rem = (7 - ct_copy).min(tag.len());
+        pecb_in[9 + ct_copy..9 + ct_copy + rem].copy_from_slice(&tag[..rem]);
+    }
+    let pecb = aes128_ecb_encrypt_with_cipher(priv_cipher, &pecb_in);
 
     let p_hi = u32::from_be_bytes([pecb[0], pecb[1], pecb[2], pecb[3]]);
     let p_lo = u16::from_be_bytes([pecb[4], pecb[5]]);
@@ -73,19 +85,51 @@ pub fn encrypt_network_pdu(
     let obf_src = src ^ p_lo;
     let ivi_nid = (((iv_index as u8) & 1) << 7) | (nid & 0x7F);
 
-    let mut out = Vec::with_capacity(7 + enc_payload.len());
+    let mut out = Vec::with_capacity(7 + ct.len() + tag.len());
     out.push(ivi_nid);
     out.extend_from_slice(&hdr_hi.to_be_bytes());
     out.extend_from_slice(&obf_src.to_be_bytes());
-    out.extend_from_slice(&enc_payload);
+    out.extend_from_slice(&ct);
+    out.extend_from_slice(&tag);
     out
 }
 
-pub fn decrypt_network_pdu(
-    pdu: &[u8],
-    expected_nid: u8,
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_network_pdu(
+    nid: u8,
     enc_key: &[u8; 16],
     priv_key: &[u8; 16],
+    iv_index: u32,
+    ctl: bool,
+    ttl: u8,
+    seq: u32,
+    src: u16,
+    dst: u16,
+    transport_pdu: &[u8],
+    is_proxy_config: bool,
+) -> Vec<u8> {
+    let enc_cipher = Aes128Enc::new(enc_key.into());
+    let priv_cipher = Aes128Enc::new(priv_key.into());
+    encrypt_network_pdu_with_ciphers(
+        nid,
+        &enc_cipher,
+        &priv_cipher,
+        iv_index,
+        ctl,
+        ttl,
+        seq,
+        src,
+        dst,
+        transport_pdu,
+        is_proxy_config,
+    )
+}
+
+pub fn decrypt_network_pdu_with_ciphers(
+    pdu: &[u8],
+    expected_nid: u8,
+    enc_cipher: &Aes128Enc,
+    priv_cipher: &Aes128Enc,
     iv_index: u32,
     is_proxy_config: bool,
 ) -> Option<DecryptedNetworkPdu> {
@@ -110,7 +154,7 @@ pub fn decrypt_network_pdu(
     let mut pecb_in = [0u8; 16];
     pecb_in[5..9].copy_from_slice(&eff_iv.to_be_bytes());
     pecb_in[9..16].copy_from_slice(&pdu[7..14]);
-    let pecb = aes128_ecb_encrypt(priv_key, &pecb_in);
+    let pecb = aes128_ecb_encrypt_with_cipher(priv_cipher, &pecb_in);
 
     let obf_hi = u32::from_be_bytes([pdu[1], pdu[2], pdu[3], pdu[4]]);
     let obf_src = u16::from_be_bytes([pdu[5], pdu[6]]);
@@ -133,7 +177,40 @@ pub fn decrypt_network_pdu(
     }
     let body = &pdu[7..];
     let split = body.len() - tag_len;
-    let plain = aes128_ccm_decrypt(enc_key, &nonce, &[], &body[..split], &body[split..]).ok()?;
+    if split <= 64 {
+        let mut plain = [0u8; 64];
+        let n = aes128_ccm_decrypt_into(
+            enc_cipher,
+            &nonce,
+            &[],
+            &body[..split],
+            &body[split..],
+            &mut plain[..split],
+        )
+        .ok()?;
+        if n < 2 {
+            return None;
+        }
+        let dst = u16::from_be_bytes([plain[0], plain[1]]);
+        return Some(DecryptedNetworkPdu {
+            iv_index: eff_iv,
+            nid: pdu_nid,
+            ctl,
+            ttl,
+            seq,
+            src,
+            dst,
+            transport_pdu: plain[2..n].to_vec(),
+        });
+    }
+    let plain = aes128_ccm_decrypt_with_cipher(
+        enc_cipher,
+        &nonce,
+        &[],
+        &body[..split],
+        &body[split..],
+    )
+    .ok()?;
     if plain.len() < 2 {
         return None;
     }
@@ -148,4 +225,17 @@ pub fn decrypt_network_pdu(
         dst,
         transport_pdu: plain[2..].to_vec(),
     })
+}
+
+pub fn decrypt_network_pdu(
+    pdu: &[u8],
+    expected_nid: u8,
+    enc_key: &[u8; 16],
+    priv_key: &[u8; 16],
+    iv_index: u32,
+    is_proxy_config: bool,
+) -> Option<DecryptedNetworkPdu> {
+    let enc_cipher = Aes128Enc::new(enc_key.into());
+    let priv_cipher = Aes128Enc::new(priv_key.into());
+    decrypt_network_pdu_with_ciphers(pdu, expected_nid, &enc_cipher, &priv_cipher, iv_index, is_proxy_config)
 }

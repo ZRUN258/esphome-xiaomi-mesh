@@ -2,7 +2,16 @@
 git-fetch-with-cli = true
 
 [target.aarch64-apple-darwin]
-rustflags = ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"]
+rustflags = [
+    "-C", "link-arg=-undefined",
+    "-C", "link-arg=dynamic_lookup",
+    "-C", "target-feature=+aes,+sha2",
+    "--cfg", "aes_armv8",
+    "--cfg", "polyval_armv8",
+]
+
+[target.'cfg(all(target_arch = "aarch64", target_os = "linux"))']
+rustflags = ["--cfg", "aes_armv8", "--cfg", "polyval_armv8"]
 
 [target.x86_64-apple-darwin]
 rustflags = ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"]

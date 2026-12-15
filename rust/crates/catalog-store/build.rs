@@ -87,16 +87,20 @@ fn main() -> Result<()> {
         }
     }
 
+    for (idx, tpl) in templates.iter().enumerate() {
+        let tpl_bytes = serde_json::to_vec(tpl)?;
+        builder.insert_bytes(format!("tpl:{idx}"), &tpl_bytes);
+    }
+
     let mut bundled_urns: BTreeMap<String, usize> = BTreeMap::new();
     if let Some(urn_tpl) = root.get("urn_tpl").and_then(|v| v.as_object()) {
         for (raw_urn, idx_val) in urn_tpl {
             let Some(idx) = idx_val.as_u64().map(|v| v as usize) else {
                 continue;
             };
-            if let Some(tpl) = templates.get(idx) {
+            if idx < templates.len() {
                 let expanded_urn = expand_catalog_urn(raw_urn, &dt_table, "");
-                let tpl_bytes = serde_json::to_vec(tpl)?;
-                builder.insert_bytes(format!("t:{expanded_urn}"), &tpl_bytes);
+                builder.insert_bytes(format!("ti:{expanded_urn}"), idx.to_string().as_bytes());
                 bundled_urns.insert(expanded_urn, idx);
             }
         }

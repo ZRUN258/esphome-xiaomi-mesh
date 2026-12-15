@@ -32,6 +32,7 @@ use mesh_proto::transport::{
     build_segment_ack_pdu, decrypt_access_payload, encrypt_access_payload, segment_access_pdu,
 };
 use pyo3::exceptions::PyValueError;
+use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyDict, PyList};
 use runtime::MeshRuntime;
@@ -70,7 +71,7 @@ fn eid_items_to_py(py: Python<'_>, items: Vec<mesh_proto::mibeacon::DecodedEidIt
     let lst = PyList::empty_bound(py);
     for it in items {
         let v_obj: PyObject = match it.val {
-            EidVal::Str(s) => s.into_py(py),
+            EidVal::Str(s) => s.as_ref().into_py(py),
             EidVal::Int(i) => i.into_py(py),
             EidVal::Float(f) => f.into_py(py),
         };
@@ -321,14 +322,14 @@ fn py_decrypt_network_pdu(
         return Ok(None);
     };
     let d = PyDict::new_bound(py);
-    d.set_item("iv_index", dec.iv_index)?;
-    d.set_item("nid", dec.nid)?;
-    d.set_item("ctl", dec.ctl)?;
-    d.set_item("ttl", dec.ttl)?;
-    d.set_item("seq", dec.seq)?;
-    d.set_item("src", dec.src)?;
-    d.set_item("dst", dec.dst)?;
-    d.set_item("transport_pdu", PyBytes::new_bound(py, &dec.transport_pdu))?;
+    d.set_item(intern!(py, "iv_index"), dec.iv_index)?;
+    d.set_item(intern!(py, "nid"), dec.nid)?;
+    d.set_item(intern!(py, "ctl"), dec.ctl)?;
+    d.set_item(intern!(py, "ttl"), dec.ttl)?;
+    d.set_item(intern!(py, "seq"), dec.seq)?;
+    d.set_item(intern!(py, "src"), dec.src)?;
+    d.set_item(intern!(py, "dst"), dec.dst)?;
+    d.set_item(intern!(py, "transport_pdu"), PyBytes::new_bound(py, &dec.transport_pdu))?;
     Ok(Some(d.into()))
 }
 
@@ -411,110 +412,107 @@ fn py_decode_access_message(
     let Some(msg) = decode_access_message(src, dst, access) else {
         return Ok(None);
     };
-    let val = serde_json::to_value(&msg).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let json_s = serde_json::to_string(&val).map_err(|e| PyValueError::new_err(e.to_string()))?;
     let d = PyDict::new_bound(py);
-    d.set_item("kind", msg.kind)?;
-    d.set_item("notify", msg.notify)?;
-    d.set_item("src", msg.src)?;
-    d.set_item("dst", msg.dst)?;
+    d.set_item(intern!(py, "kind"), msg.kind)?;
+    d.set_item(intern!(py, "notify"), msg.notify)?;
+    d.set_item(intern!(py, "src"), msg.src)?;
+    d.set_item(intern!(py, "dst"), msg.dst)?;
     if let Some(s) = msg.siid {
-        d.set_item("siid", s)?;
+        d.set_item(intern!(py, "siid"), s)?;
     }
     if let Some(p) = msg.piid {
-        d.set_item("piid", p)?;
+        d.set_item(intern!(py, "piid"), p)?;
     }
     if let Some(a) = msg.aiid {
-        d.set_item("aiid", a)?;
+        d.set_item(intern!(py, "aiid"), a)?;
     }
     if let Some(e) = msg.eiid {
-        d.set_item("eiid", e)?;
+        d.set_item(intern!(py, "eiid"), e)?;
     }
     if let Some(t) = msg.tid {
-        d.set_item("tid", t)?;
+        d.set_item(intern!(py, "tid"), t)?;
     }
     if let Some(mt) = msg.miot_type {
-        d.set_item("miot_type", mt)?;
+        d.set_item(intern!(py, "miot_type"), mt)?;
     }
     if let Some(rd) = msg.raw_data {
-        d.set_item("_raw_data", PyBytes::new_bound(py, &rd))?;
+        d.set_item(intern!(py, "_raw_data"), PyBytes::new_bound(py, &rd))?;
     }
     if let Some(rp) = msg.raw_params {
-        d.set_item("_raw_params", PyBytes::new_bound(py, &rp))?;
+        d.set_item(intern!(py, "_raw_params"), PyBytes::new_bound(py, &rp))?;
     }
     if msg.indication {
-        d.set_item("indication", true)?;
+        d.set_item(intern!(py, "indication"), true)?;
     }
     if let Some(dh) = msg.data_hex {
-        d.set_item("data_hex", dh)?;
+        d.set_item(intern!(py, "data_hex"), dh)?;
     }
     if let Some(op) = msg.opcode {
-        d.set_item("opcode", op)?;
+        d.set_item(intern!(py, "opcode"), op)?;
     }
     if let Some(po) = msg.present_onoff {
-        d.set_item("present_onoff", po)?;
+        d.set_item(intern!(py, "present_onoff"), po)?;
     }
     if let Some(to) = msg.target_onoff {
-        d.set_item("target_onoff", to)?;
+        d.set_item(intern!(py, "target_onoff"), to)?;
     }
     if let Some(rt) = msg.remaining_time {
-        d.set_item("remaining_time", rt)?;
+        d.set_item(intern!(py, "remaining_time"), rt)?;
     }
     if let Some(pl) = msg.present_level {
-        d.set_item("present_level", pl)?;
+        d.set_item(intern!(py, "present_level"), pl)?;
     }
     if let Some(pli) = msg.present_lightness {
-        d.set_item("present_lightness", pli)?;
+        d.set_item(intern!(py, "present_lightness"), pli)?;
     }
     if let Some(tli) = msg.target_lightness {
-        d.set_item("target_lightness", tli)?;
+        d.set_item(intern!(py, "target_lightness"), tli)?;
     }
     if let Some(pt) = msg.present_temperature {
-        d.set_item("present_temperature", pt)?;
+        d.set_item(intern!(py, "present_temperature"), pt)?;
     }
     if let Some(tt) = msg.target_temperature {
-        d.set_item("target_temperature", tt)?;
+        d.set_item(intern!(py, "target_temperature"), tt)?;
     }
     if let Some(duv) = msg.delta_uv {
-        d.set_item("delta_uv", duv)?;
+        d.set_item(intern!(py, "delta_uv"), duv)?;
     }
     if let Some(tduv) = msg.target_delta_uv {
-        d.set_item("target_delta_uv", tduv)?;
+        d.set_item(intern!(py, "target_delta_uv"), tduv)?;
     }
     if let Some(ph) = msg.present_hue {
-        d.set_item("present_hue", ph)?;
+        d.set_item(intern!(py, "present_hue"), ph)?;
     }
     if let Some(ps) = msg.present_saturation {
-        d.set_item("present_saturation", ps)?;
+        d.set_item(intern!(py, "present_saturation"), ps)?;
     }
     if let Some(rgb) = msg.rgb24 {
-        d.set_item("rgb24", rgb)?;
+        d.set_item(intern!(py, "rgb24"), rgb)?;
     }
     if let Some(cs) = msg.cfg_status {
-        d.set_item("status", cs)?;
+        d.set_item(intern!(py, "status"), cs)?;
     }
     if let Some(ea) = msg.elem_addr {
-        d.set_item("elem_addr", ea)?;
+        d.set_item(intern!(py, "elem_addr"), ea)?;
     }
     if let Some(aki) = msg.app_key_idx {
-        d.set_item("app_key_idx", aki)?;
+        d.set_item(intern!(py, "app_key_idx"), aki)?;
     }
     if let Some(ci) = msg.company_id {
-        d.set_item("company_id", ci)?;
+        d.set_item(intern!(py, "company_id"), ci)?;
     }
     if let Some(mi) = msg.model_id {
-        d.set_item("model_id", mi)?;
+        d.set_item(intern!(py, "model_id"), mi)?;
     }
     if let Some(ih) = msg.indexes_hex {
-        d.set_item("indexes_hex", ih)?;
+        d.set_item(intern!(py, "indexes_hex"), ih)?;
     }
     if let Some(pg) = msg.page {
-        d.set_item("page", pg)?;
+        d.set_item(intern!(py, "page"), pg)?;
     }
     if let Some(comp) = msg.composition {
-        d.set_item("composition", comp_to_py(py, comp)?)?;
+        d.set_item(intern!(py, "composition"), comp_to_py(py, comp)?)?;
     }
-    d.set_item("_json", json_s)?;
     Ok(Some(d.into()))
 }
 
@@ -771,20 +769,20 @@ fn py_parse_mibeacon(py: Python<'_>, raw: &[u8], fallback_mac: &str) -> PyResult
         return Ok(None);
     };
     let d = PyDict::new_bound(py);
-    d.set_item("version", f.version)?;
-    d.set_item("frame_ctrl", f.frame_ctrl)?;
-    d.set_item("product_id", f.product_id)?;
-    d.set_item("frame_cnt", f.frame_cnt)?;
-    d.set_item("mac", f.mac)?;
-    d.set_item("mac_le", PyBytes::new_bound(py, &f.mac_le))?;
-    d.set_item("encrypted", f.encrypted)?;
-    d.set_item("has_object", f.has_object)?;
-    d.set_item("is_mesh", f.is_mesh)?;
-    d.set_item("registered", f.registered)?;
-    d.set_item("auth_mode", f.auth_mode)?;
-    d.set_item("capability", f.capability)?;
-    d.set_item("payload", PyBytes::new_bound(py, &f.payload))?;
-    d.set_item("mesh_info", f.mesh_info)?;
+    d.set_item(intern!(py, "version"), f.version)?;
+    d.set_item(intern!(py, "frame_ctrl"), f.frame_ctrl)?;
+    d.set_item(intern!(py, "product_id"), f.product_id)?;
+    d.set_item(intern!(py, "frame_cnt"), f.frame_cnt)?;
+    d.set_item(intern!(py, "mac"), f.mac)?;
+    d.set_item(intern!(py, "mac_le"), PyBytes::new_bound(py, &f.mac_le))?;
+    d.set_item(intern!(py, "encrypted"), f.encrypted)?;
+    d.set_item(intern!(py, "has_object"), f.has_object)?;
+    d.set_item(intern!(py, "is_mesh"), f.is_mesh)?;
+    d.set_item(intern!(py, "registered"), f.registered)?;
+    d.set_item(intern!(py, "auth_mode"), f.auth_mode)?;
+    d.set_item(intern!(py, "capability"), f.capability)?;
+    d.set_item(intern!(py, "payload"), PyBytes::new_bound(py, &f.payload))?;
+    d.set_item(intern!(py, "mesh_info"), f.mesh_info)?;
     Ok(Some(d.into()))
 }
 
@@ -917,13 +915,13 @@ fn py_parse_raw_ble_adv(py: Python<'_>, raw_ad: &[u8], require_relevant: bool) -
     for (cid, v) in p.mfr_data {
         mfr.set_item(cid, PyBytes::new_bound(py, &v))?;
     }
-    d.set_item("mesh_message", mm)?;
-    d.set_item("mesh_beacon", mb)?;
-    d.set_item("service_data_16", sd16)?;
-    d.set_item("uuids_16", p.uuids_16)?;
-    d.set_item("manufacturer_data", mfr)?;
-    d.set_item("local_name", p.local_name)?;
-    d.set_item("relevant", p.relevant)?;
+    d.set_item(intern!(py, "mesh_message"), mm)?;
+    d.set_item(intern!(py, "mesh_beacon"), mb)?;
+    d.set_item(intern!(py, "service_data_16"), sd16)?;
+    d.set_item(intern!(py, "uuids_16"), p.uuids_16)?;
+    d.set_item(intern!(py, "manufacturer_data"), mfr)?;
+    d.set_item(intern!(py, "local_name"), p.local_name)?;
+    d.set_item(intern!(py, "relevant"), p.relevant)?;
     Ok(Some(d.into()))
 }
 
@@ -997,6 +995,11 @@ fn py_infer_nearest_room(
 // ---------------------------------------------------------------------------
 
 #[pyfunction]
+fn catalog_has_template(urn: &str) -> bool {
+    catalog_store::has_template(urn)
+}
+
+#[pyfunction]
 fn catalog_lookup_model_urn(model: &str) -> Option<String> {
     catalog_store::lookup_model_urn(model)
 }
@@ -1006,7 +1009,7 @@ fn catalog_lookup_template_by_urn<'py>(
     py: Python<'py>,
     urn: &str,
 ) -> Option<Bound<'py, PyBytes>> {
-    catalog_store::lookup_template_by_urn(urn).map(|v| PyBytes::new_bound(py, &v))
+    catalog_store::lookup_template_arc_by_urn(urn).map(|v| PyBytes::new_bound(py, &v))
 }
 
 #[pyfunction]
@@ -1014,7 +1017,7 @@ fn catalog_lookup_template_for_model<'py>(
     py: Python<'py>,
     model: &str,
 ) -> Option<(String, Bound<'py, PyBytes>)> {
-    catalog_store::lookup_template_for_model(model)
+    catalog_store::lookup_template_arc_for_model(model)
         .map(|(urn, tpl)| (urn, PyBytes::new_bound(py, &tpl)))
 }
 
@@ -1022,25 +1025,25 @@ fn catalog_lookup_template_for_model<'py>(
 fn catalog_counts(py: Python<'_>) -> PyResult<PyObject> {
     let c = catalog_store::counts();
     let d = PyDict::new_bound(py);
-    d.set_item("total_models", c.total_models)?;
-    d.set_item("bundled_specs", c.bundled_specs)?;
-    d.set_item("dt_count", c.dt_count)?;
-    d.set_item("template_count", c.template_count)?;
-    d.set_item("rodata_bytes", catalog_store::rodata_bytes())?;
+    d.set_item(intern!(py, "total_models"), c.total_models)?;
+    d.set_item(intern!(py, "bundled_specs"), c.bundled_specs)?;
+    d.set_item(intern!(py, "dt_count"), c.dt_count)?;
+    d.set_item(intern!(py, "template_count"), c.template_count)?;
+    d.set_item(intern!(py, "rodata_bytes"), catalog_store::rodata_bytes())?;
     Ok(d.into())
 }
 
 #[pyfunction]
 fn catalog_all_models() -> PyResult<Vec<String>> {
-    catalog_store::all_models().map_err(|e| PyValueError::new_err(e.to_string()))
+    Ok(catalog_store::all_models_slice().to_vec())
 }
 
 #[pyfunction]
 fn catalog_bundled_urns(py: Python<'_>) -> PyResult<PyObject> {
-    let map = catalog_store::bundled_urns().map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let map = catalog_store::bundled_urns_map();
     let d = PyDict::new_bound(py);
     for (k, v) in map {
-        d.set_item(k, v)?;
+        d.set_item(k, *v)?;
     }
     Ok(d.into())
 }
@@ -1126,6 +1129,7 @@ fn xiaomi_mesh_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_canonicalize_room_name, m)?)?;
     m.add_function(wrap_pyfunction!(py_infer_proxy_room_from_peers, m)?)?;
     m.add_function(wrap_pyfunction!(py_infer_nearest_room, m)?)?;
+    m.add_function(wrap_pyfunction!(catalog_has_template, m)?)?;
     m.add_function(wrap_pyfunction!(catalog_lookup_model_urn, m)?)?;
     m.add_function(wrap_pyfunction!(catalog_lookup_template_by_urn, m)?)?;
     m.add_function(wrap_pyfunction!(catalog_lookup_template_for_model, m)?)?;

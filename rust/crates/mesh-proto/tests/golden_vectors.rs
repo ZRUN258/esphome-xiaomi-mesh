@@ -125,7 +125,7 @@ fn golden_mesh_kdf_pdu_sar_access_and_hsl() {
 
 fn eid_val_matches_json(val: &EidVal, jv: &Value) -> bool {
     match val {
-        EidVal::Str(s) => jv.as_str() == Some(s.as_str()),
+        EidVal::Str(s) => jv.as_str() == Some(s.as_ref()),
         EidVal::Int(i) => jv.as_i64() == Some(*i),
         EidVal::Float(f) => jv.as_f64().is_some_and(|x| (x - f).abs() < 1e-4),
     }

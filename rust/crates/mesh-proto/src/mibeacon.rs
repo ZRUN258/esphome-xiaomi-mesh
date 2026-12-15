@@ -4,13 +4,17 @@
 pub use mesh_core::esphome::{decode_esphome_raw_advs, has_relevant_ble_ad, EspHomeRawAdv};
 pub use mesh_core::mibeacon::{
     build_mibeacon_v2_nonce, build_mibeacon_v4_nonce, decrypt_mibeacon_frame,
-    expand_legacy_beaconkey, extract_fe95_dedup_fields, extract_mibeacon_full_counter,
-    is_placeholder_beaconkey, parse_beaconkey_hex, parse_mac_le, parse_mibeacon,
-    parse_mibeacon_objects, MiBeaconDedupFields, MiBeaconFrame, MiBeaconObject,
-    MiBeaconReplayWindow, LEGACY_MIBEACON_KEY_PAD,
+    decrypt_mibeacon_ref_with_cipher, expand_legacy_beaconkey, extract_fe95_dedup_fields,
+    extract_mibeacon_full_counter, extract_mibeacon_full_counter_ref, is_placeholder_beaconkey,
+    mac_le_to_u64, parse_beaconkey_hex, parse_mac_le, parse_mac_u64, parse_mibeacon,
+    parse_mibeacon_objects, parse_mibeacon_objects_ref, parse_mibeacon_ref, u64_to_mac_le,
+    MiBeaconDedupFields, MiBeaconFrame, MiBeaconFrameRef, MiBeaconObject, MiBeaconReplayWindow,
+    LEGACY_MIBEACON_KEY_PAD,
 };
 
 use serde::Serialize;
+use smallvec::SmallVec;
+use std::borrow::Cow;
 
 const MIOT_TS_MIN: u32 = 1_500_000_000;
 const MIOT_TS_MAX: u32 = 2_500_000_000;
@@ -18,43 +22,64 @@ const MIOT_TS_MAX: u32 = 2_500_000_000;
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "k", content = "v")]
 pub enum EidVal {
-    Str(String),
+    Str(Cow<'static, str>),
     Int(i64),
     Float(f64),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DecodedEidItem {
-    pub key: String,
+    pub key: &'static str,
     pub val: EidVal,
-    pub component: String,
-    pub meta_kind: String,
+    pub component: &'static str,
+    pub meta_kind: &'static str,
 }
 
-fn push_str(out: &mut Vec<DecodedEidItem>, key: &str, v: &str, comp: &str, meta: &str) {
+#[inline]
+fn push_str(
+    out: &mut SmallVec<[DecodedEidItem; 4]>,
+    key: &'static str,
+    v: impl Into<Cow<'static, str>>,
+    comp: &'static str,
+    meta: &'static str,
+) {
     out.push(DecodedEidItem {
-        key: key.to_string(),
-        val: EidVal::Str(v.to_string()),
-        component: comp.to_string(),
-        meta_kind: meta.to_string(),
+        key,
+        val: EidVal::Str(v.into()),
+        component: comp,
+        meta_kind: meta,
     });
 }
 
-fn push_int(out: &mut Vec<DecodedEidItem>, key: &str, v: i64, comp: &str, meta: &str) {
+#[inline]
+fn push_int(
+    out: &mut SmallVec<[DecodedEidItem; 4]>,
+    key: &'static str,
+    v: i64,
+    comp: &'static str,
+    meta: &'static str,
+) {
     out.push(DecodedEidItem {
-        key: key.to_string(),
+        key,
         val: EidVal::Int(v),
-        component: comp.to_string(),
-        meta_kind: meta.to_string(),
+        component: comp,
+        meta_kind: meta,
     });
 }
 
-fn push_float(out: &mut Vec<DecodedEidItem>, key: &str, v: f64, comp: &str, meta: &str) {
+#[inline]
+fn push_float(
+    out: &mut SmallVec<[DecodedEidItem; 4]>,
+    key: &'static str,
+    v: f64,
+    comp: &'static str,
+    meta: &'static str,
+) {
     out.push(DecodedEidItem {
-        key: key.to_string(),
+        key,
         val: EidVal::Float(v),
-        component: comp.to_string(),
-        meta_kind: meta.to_string(),
+        component: comp,
+        meta_kind: meta,
     });
 }
 
@@ -67,7 +92,7 @@ fn round_digits(val: f64, digits: u32) -> f64 {
     }
 }
 
-fn emit_temp(out: &mut Vec<DecodedEidItem>, raw_t: f64, digits: u32) {
+fn emit_temp(out: &mut SmallVec<[DecodedEidItem; 4]>, raw_t: f64, digits: u32) {
     if raw_t.is_finite() {
         let t = round_digits(raw_t, digits);
         if (-60.0..=125.0).contains(&t) {
@@ -76,7 +101,7 @@ fn emit_temp(out: &mut Vec<DecodedEidItem>, raw_t: f64, digits: u32) {
     }
 }
 
-fn emit_hum(out: &mut Vec<DecodedEidItem>, raw_h: f64, digits: u32) {
+fn emit_hum(out: &mut SmallVec<[DecodedEidItem; 4]>, raw_h: f64, digits: u32) {
     if raw_h.is_finite() {
         let h = if digits > 0 { round_digits(raw_h, digits) } else { raw_h };
         if (0.0..=100.0).contains(&h) {
@@ -85,11 +110,11 @@ fn emit_hum(out: &mut Vec<DecodedEidItem>, raw_h: f64, digits: u32) {
     }
 }
 
-fn emit_bat(out: &mut Vec<DecodedEidItem>, val: u8) {
+fn emit_bat(out: &mut SmallVec<[DecodedEidItem; 4]>, val: u8) {
     push_int(out, "battery", val.min(100) as i64, "sensor", "bat");
 }
 
-fn emit_lux(out: &mut Vec<DecodedEidItem>, raw_l: f64, digits: u32) {
+fn emit_lux(out: &mut SmallVec<[DecodedEidItem; 4]>, raw_l: f64, digits: u32) {
     if raw_l.is_finite() {
         let lx = if digits > 0 { round_digits(raw_l, digits) } else { raw_l };
         if (0.0..=200_000.0).contains(&lx) {
@@ -358,17 +383,24 @@ fn miot_oms_error(e: u8) -> Option<&'static str> {
     }
 }
 
+#[inline]
+fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
+    haystack
+        .get(..prefix.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+}
+
 fn is_xiaomi_v2_lock(model: &str) -> bool {
-    let m = model.trim().to_ascii_lowercase();
-    m.starts_with("xiaomi.lock.") && !m.starts_with("xiaomi.lock.4cs")
+    let m = model.trim();
+    starts_with_ignore_ascii_case(m, "xiaomi.lock.") && !starts_with_ignore_ascii_case(m, "xiaomi.lock.4cs")
 }
 
 fn is_loock_lock(model: &str) -> bool {
-    model.trim().to_ascii_lowercase().starts_with("loock.lock.")
+    starts_with_ignore_ascii_case(model.trim(), "loock.lock.")
 }
 
 fn emit_miot_lock_fields(
-    out: &mut Vec<DecodedEidItem>,
+    out: &mut SmallVec<[DecodedEidItem; 4]>,
     action: u8,
     method: u8,
     position: u8,
@@ -435,7 +467,7 @@ fn emit_miot_lock_fields(
     }
 }
 
-fn decode_miot_lock_event(edata: &[u8], out: &mut Vec<DecodedEidItem>, model: &str, svc3: bool) {
+fn decode_miot_lock_event(edata: &[u8], out: &mut SmallVec<[DecodedEidItem; 4]>, model: &str, svc3: bool) {
     if edata.len() < 9 {
         return;
     }
@@ -452,8 +484,8 @@ fn decode_miot_lock_event(edata: &[u8], out: &mut Vec<DecodedEidItem>, model: &s
         }
     }
 
-    let ml = model.trim().to_ascii_lowercase();
-    let schema_b = if ml.starts_with("xiaomi.lock.4cs") { 2u8 } else { 0u8 };
+    let m_trim = model.trim();
+    let schema_b = if starts_with_ignore_ascii_case(m_trim, "xiaomi.lock.4cs") { 2u8 } else { 0u8 };
     let cand_a = (
         u32::from_le_bytes([edata[2], edata[3], edata[4], edata[5]]),
         edata[6],
@@ -478,9 +510,9 @@ fn decode_miot_lock_event(edata: &[u8], out: &mut Vec<DecodedEidItem>, model: &s
         u16::from_le_bytes([edata[3], edata[4]]),
         schema_b,
     );
-    let ordered = if is_xiaomi_v2_lock(&ml) {
+    let ordered = if is_xiaomi_v2_lock(m_trim) {
         [cand_c, cand_a, cand_b]
-    } else if is_loock_lock(&ml) || ml.starts_with("xiaomi.lock.4cs") {
+    } else if is_loock_lock(m_trim) || starts_with_ignore_ascii_case(m_trim, "xiaomi.lock.4cs") {
         [cand_b, cand_a, cand_c]
     } else {
         [cand_a, cand_c, cand_b]
@@ -512,7 +544,7 @@ fn decode_miot_lock_event(edata: &[u8], out: &mut Vec<DecodedEidItem>, model: &s
     }
 }
 
-fn decode_miot_lock_exception(edata: &[u8], out: &mut Vec<DecodedEidItem>, model: &str, svc3: bool) {
+fn decode_miot_lock_exception(edata: &[u8], out: &mut SmallVec<[DecodedEidItem; 4]>, model: &str, svc3: bool) {
     if edata.len() < 5 {
         return;
     }
@@ -574,11 +606,11 @@ fn decode_miot_lock_exception(edata: &[u8], out: &mut Vec<DecodedEidItem>, model
         )
     };
 
-    let ename = err_name
-        .map(ToString::to_string)
-        .unwrap_or_else(|| format!("error_{err_id}"));
-    push_str(out, "lock_error", &ename, "sensor", "lock_info");
-    push_str(out, "action", &ename, "sensor", "action");
+    let ename: Cow<'static, str> = err_name
+        .map(Cow::Borrowed)
+        .unwrap_or_else(|| Cow::Owned(format!("error_{err_id}")));
+    push_str(out, "lock_error", ename.clone(), "sensor", "lock_info");
+    push_str(out, "action", ename, "sensor", "action");
     if tamper {
         push_str(out, "tamper", "ON", "binary_sensor", "tamper");
     } else if bat {
@@ -595,7 +627,12 @@ fn decode_miot_lock_exception(edata: &[u8], out: &mut Vec<DecodedEidItem>, model
     }
 }
 
-pub fn decode_mibeacon_eid_into(eid: u16, edata: &[u8], out: &mut Vec<DecodedEidItem>, model: &str) {
+pub fn decode_mibeacon_eid_into(
+    eid: u16,
+    edata: &[u8],
+    out: &mut SmallVec<[DecodedEidItem; 4]>,
+    model: &str,
+) {
     match eid {
         0x1004 if edata.len() >= 2 => {
             emit_temp(out, (i16::from_le_bytes([edata[0], edata[1]]) as f64) / 10.0, 1);
@@ -875,10 +912,10 @@ pub fn decode_mibeacon_eid_into(eid: u16, edata: &[u8], out: &mut Vec<DecodedEid
         }
         0x4A1C => push_str(out, "action", "device_reset", "sensor", "action"),
         0x5661 if !edata.is_empty() => {
-            let name = es5b_event_name(edata[0])
-                .map(ToString::to_string)
-                .unwrap_or_else(|| format!("custom_event_{}", edata[0]));
-            push_str(out, "action", &name, "sensor", "action");
+            let name: Cow<'static, str> = es5b_event_name(edata[0])
+                .map(Cow::Borrowed)
+                .unwrap_or_else(|| Cow::Owned(format!("custom_event_{}", edata[0])));
+            push_str(out, "action", name, "sensor", "action");
         }
         0x483C | 0x4A01 if !edata.is_empty() => {
             push_str(out, "occupancy", if edata[0] > 0 { "ON" } else { "OFF" }, "binary_sensor", "occ");
@@ -956,12 +993,12 @@ pub fn decode_mibeacon_eid_into(eid: u16, edata: &[u8], out: &mut Vec<DecodedEid
             };
             if let Some(bt) = btn_type {
                 if btn_idx <= 16 {
-                    let act = if btn_idx > 0 {
-                        format!("button_{btn_idx}_{bt}")
+                    let act: Cow<'static, str> = if btn_idx > 0 {
+                        Cow::Owned(format!("button_{btn_idx}_{bt}"))
                     } else {
-                        bt.to_string()
+                        Cow::Borrowed(bt)
                     };
-                    push_str(out, "action", &act, "sensor", "action");
+                    push_str(out, "action", act, "sensor", "action");
                 }
             }
         }
@@ -973,37 +1010,37 @@ pub fn decode_mibeacon_eid_into(eid: u16, edata: &[u8], out: &mut Vec<DecodedEid
                 _ => None,
             };
             if let Some(base) = act_base {
-                let sfx = if !edata.is_empty() && edata[0] > 1 {
-                    format!("{base}_{}", edata[0])
+                let sfx: Cow<'static, str> = if !edata.is_empty() && edata[0] > 1 {
+                    Cow::Owned(format!("{base}_{}", edata[0]))
                 } else {
-                    base.to_string()
+                    Cow::Borrowed(base)
                 };
-                push_str(out, "action", &sfx, "sensor", "action");
+                push_str(out, "action", sfx, "sensor", "action");
             }
         }
     }
 }
 
 pub fn decode_mibeacon_eid(eid: u16, edata: &[u8], model: &str) -> Vec<DecodedEidItem> {
-    let mut out = Vec::new();
+    let mut out = SmallVec::new();
     decode_mibeacon_eid_into(eid, edata, &mut out, model);
-    out
+    out.into_vec()
+}
+
+pub fn decode_mibeacon_payload_into(
+    plaintext: &[u8],
+    model: &str,
+    out: &mut SmallVec<[DecodedEidItem; 4]>,
+) {
+    for (eid, edata) in parse_mibeacon_objects_ref(plaintext, false) {
+        decode_mibeacon_eid_into(eid, edata, out, model);
+    }
 }
 
 pub fn decode_mibeacon_payload(plaintext: &[u8], model: &str) -> Vec<DecodedEidItem> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos + 3 <= plaintext.len() {
-        let eid = u16::from_le_bytes([plaintext[pos], plaintext[pos + 1]]);
-        let elen = plaintext[pos + 2] as usize;
-        pos += 3;
-        if pos + elen > plaintext.len() {
-            break;
-        }
-        decode_mibeacon_eid_into(eid, &plaintext[pos..pos + elen], &mut out, model);
-        pos += elen;
-    }
-    out
+    let mut out = SmallVec::new();
+    decode_mibeacon_payload_into(plaintext, model, &mut out);
+    out.into_vec()
 }
 
 // Full 32-bit counter extraction and replay window are re-exported directly from
