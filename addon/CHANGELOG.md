@@ -1,0 +1,25 @@
+# Changelog
+
+## 1.1.4
+
+- 底层共享内核升级至 `smarthome-core@a58049d`（加固 TLS、RPL 防重放、SAR 分片重组、HCI-tap 与零拷贝流解码）。
+- 新增 Rust 侧 ESPHome BLE 原始广播批量解码（`py_decode_esphome_raw_advs`）与 SIG Mesh `CTL=1` 控制网络 PDU 封装（`build_control_network_pdus`）。
+- 加固 `MeshRuntime` 并发锁、`bindkey` 明文防欺骗、代理池卸载取消等待器及 `MeshSeqJournal` 异步文件检查，并统一 HA 2026.9+ 传感器标准单位枚举。
+
+## 1.1.3
+
+- 升级至 `smarthome-core@c46cd54`，修复 4 项运行时与目录缓存审计问题。
+- 新增 `MeshRuntime` 设备/代理增量同步接口与诊断快照目录内存遥测指标。
+
+## 1.1.2
+
+- 升级至 `smarthome-core@e3aa8f3`，通过细粒度 Cargo Feature 裁剪显著减小通用包（`7.91 MB`）与单架构包（`1.87–2.09 MB`）体积。
+- 新增按架构编译 `abi3` Wheel 与精简打包模式，并修复 FFI、ESP32 `xiaomi_mesh_adv` 与协调器边界问题。
+
+## 1.1.1
+
+- 新增 Home Assistant 集成品牌图标与 HAOS Add-on 图标套件，提供 6 架构分包下载并同步 `smarthome-core@01d0566`（`UHCB-v2`）。
+
+## 1.1.0
+
+- 引入 `elvin-li/smarthome-core@f04b780` 共享纯 Rust 内核。

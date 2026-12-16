@@ -282,8 +282,38 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
+          python3 - <<'PY'
+          import os, pathlib, re, subprocess
+
+          tag = os.environ["TAG"]
+          ver = tag.lstrip("v")
+          notes_parts = []
+          changelog_path = pathlib.Path("CHANGELOG.md")
+          if changelog_path.is_file():
+              text = changelog_path.read_text(encoding="utf-8")
+              pattern = re.compile(rf"(?ms)^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)")
+              m = pattern.search(text)
+              if m and m.group(1).strip():
+                  notes_parts.append(f"## `{tag}` 更新说明\n\n{m.group(1).strip()}")
+          if not notes_parts:
+              prev = subprocess.run(
+                  ["git", "describe", "--tags", "--abbrev=0", "--match", "v*", f"{tag}^"],
+                  capture_output=True, text=True,
+              )
+              rev_range = f"{prev.stdout.strip()}..{tag}" if prev.returncode == 0 and prev.stdout.strip() else f"{tag}~10..{tag}"
+              log_res = subprocess.run(
+                  ["git", "log", "--no-merges", "--format=- %s (%h)", rev_range],
+                  capture_output=True, text=True,
+              )
+              if log_res.returncode == 0 and log_res.stdout.strip():
+                  notes_parts.append(f"## `{tag}` 更新说明\n\n{log_res.stdout.strip()}")
+          pkg_table = pathlib.Path("release-dist/package_table.md")
+          if pkg_table.is_file() and pkg_table.read_text(encoding="utf-8").strip():
+              notes_parts.append(pkg_table.read_text(encoding="utf-8").strip())
+          pathlib.Path("release-dist/release_notes.md").write_text("\n\n---\n\n".join(notes_parts) + "\n", encoding="utf-8")
+          PY
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" release-dist/*.zip release-dist/wheels/*.whl release-dist/SHA256SUMS.txt --clobber
           else
-            gh release create "${TAG}" release-dist/*.zip release-dist/wheels/*.whl release-dist/SHA256SUMS.txt --title "${TAG}" --notes-file release-dist/package_table.md --verify-tag
+            gh release create "${TAG}" release-dist/*.zip release-dist/wheels/*.whl release-dist/SHA256SUMS.txt --title "${TAG}" --notes-file release-dist/release_notes.md --verify-tag
           fi

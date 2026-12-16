@@ -1,0 +1,47 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+## [1.1.4] - 2026-12-16
+
+### Added & Improved
+- **底层共享内核升级至 `smarthome-core@a58049d`**：加固 TLS 传输、RPL 防重放、SAR 分片重组与 HCI-tap 解码，完善零拷贝流解码并消除 Clippy 告警。
+- **PyO3 原生桥接与 BLE 广播解码提速**：在 `xiaomi_mesh_native` 新增 `py_decode_esphome_raw_advs`，直接在 Rust 侧批量解码 ESPHome 原始 BLE 广播并接入 `_esphome_api.py` 与 `xiaomi_mesh/esphome_api.py`；新增 `MeshEngine.build_control_network_pdus` 封装 SIG Mesh `CTL=1` 控制网络 PDU，并补充 `286` 行端到端 Rust 核心回归测试（`tests/test_rust_core_e2e.py`）。
+
+### Fixed
+- **PyO3 运行时并发安全**：`MeshRuntime` 锁获取统一改为返回 `PyResult`（避免 Poison panic），补齐并规范化 `ingest_ble_adv_with_status`、`reserve_seq_block`、`proxy_rssi_map` 等接口边界。
+- **协调器与 MiBeacon 安全加固**：强化已配置 `bindkey` 设备的明文欺骗帧拦截，拆分 `_handle_pool_mibeacon` 回调，并修复 `config_flow.py` 对历史 `beaconkey` 与 `bindkey` 字段的兼容读取。
+- **事件循环与生命周期清理**：`MeshSeqJournal` 将 `path.exists()` 检查移入 executor 线程消除事件循环阻塞；`EspHomeProxyPool` 停止时主动取消所有挂起的 `_event_waiters` 与 `_adv_probe_hook` 等待器。
+- **Home Assistant 2026.9+ 单位枚举与版本对齐**：`sensor.py` 统一采用 `UnitOfMass`、`UnitOfConductivity`、`CONCENTRATION_MILLIGRAMS_PER_CUBIC_METER`、`UnitOfEnergy` 标准枚举；同步 `xiaomi_mesh/__init__.py` 与 HACS 测试版本至 `1.1.4`。
+
+## [1.1.3] - 2026-12-16
+
+### Added & Improved
+- **升级至 `smarthome-core@c46cd54`**：修复 4 项运行时与目录缓存审计问题，并暴露目录缓存与路由健康增量统计。
+- **增量同步接口**：`MeshRuntime` 新增 `unregister_mesh_device`、`unregister_mibeacon_key`、`set_proxy_state`、`remove_proxy`、`network_generation` 原生接口，协调器改为按变更增量同步，避免全量重建状态。
+- **目录内存遥测**：诊断快照新增 `catalog_entry_cached_bytes`、`catalog_block_cached_bytes` 与 `catalog_block_allocated_bytes` 指标，并新增 `194` 行 Rust 核心端到端测试。
+
+## [1.1.2] - 2026-12-15
+
+### Added & Improved
+- **模块化 Rust 瘦身（`smarthome-core@e3aa8f3`）**：按功能裁剪 Cargo Feature 并移除未使用的 `reqwest` 依赖，`esphome_xiaomi_mesh.zip` 通用包由 `11.95 MB` 降至 `7.91 MB`，单架构精简包降至 `1.87–2.09 MB`。
+- **全架构 PEP 427 `abi3` Wheel 与精简市场包模式**：新增 `scripts/build_native_wheel.py` 与 `scripts/build_release_zips.py` 精简打包模式（为 PyPI Wheel 发布做好基础支持）。
+
+### Fixed
+- 修复 PyO3 FFI、ESP32 `xiaomi_mesh_adv` 组件、云端认证及协调器中的多处运行时边界问题，并更新性能基准数据。
+
+## [1.1.1] - 2026-12-15
+
+### Added & Improved
+- **品牌图标套件**：新增 HA `brand/` 浅/深色高低分屏图标资产与 `addon/icon.png` / `addon/logo.png`。
+- **全架构分包与底层核心**：新增 6 个单架构精简 Zip 发布包；底层共享核心同步 `smarthome-core@01d0566`（`UHCB-v2`）。
+
+## [1.1.0] - 2026-12-15
+
+### Added
+- 引入 `elvin-li/smarthome-core@f04b780` 共享纯 Rust 内核与 `UHCB` 规格目录索引。
