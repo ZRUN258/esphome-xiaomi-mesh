@@ -70,7 +70,7 @@ from .mesh_self_heal import (
 from .mibeacon import (
     MiBeaconCounterTracker,
     ParsedBleAdv,
-    decode_mibeacon_eid,
+    decode_mibeacon_payload,
     decode_multi_brand_passive_adv,
     decrypt_mibeacon,
     extract_mibeacon_frame_counter,
@@ -1412,19 +1412,14 @@ class BridgeApp:
                         if dec is not None:
                             plaintext, full_cnt = dec
                             if self._mb_counter.commit(frame.mac, full_cnt, now, strict_v4=strict_v4):
-                                objs = parse_mibeacon_objects(plaintext)
-                                if objs:
-                                    items: list[tuple[str, object, str, dict]] = []
-                                    for obj in objs:
-                                        decoded = decode_mibeacon_eid(obj.eid, obj.edata, model=model)
-                                        if not decoded:
-                                            self._log_event(
-                                                "mibeacon",
-                                                f"{name} ({frame.mac}) raw eid=0x{obj.eid:04X} data={obj.edata.hex()} via {proxy_key}",
-                                            )
-                                            continue
-                                        items.extend(decoded)
-                                    if items:
+                                items = decode_mibeacon_payload(plaintext, model=model)
+                                if not items and plaintext:
+                                    for obj in parse_mibeacon_objects(plaintext):
+                                        self._log_event(
+                                            "mibeacon",
+                                            f"{name} ({frame.mac}) raw eid=0x{obj.eid:04X} data={obj.edata.hex()} via {proxy_key}",
+                                        )
+                                if items:
                                         known_room = str(known.get("room") or "") if known is not None else self._maybe_auto_discover_ble(
                                             mac=frame.mac,
                                             did=did,

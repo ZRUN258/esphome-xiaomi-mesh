@@ -3,7 +3,7 @@
 mod cloud;
 mod runtime;
 
-use mesh_core::esphome::has_relevant_ble_ad;
+use mesh_core::esphome::{for_each_esphome_raw_adv, has_relevant_ble_ad};
 use mesh_core::mibeacon::{
     build_mibeacon_v2_nonce, build_mibeacon_v4_nonce, decrypt_mibeacon_frame,
     expand_legacy_beaconkey, is_placeholder_beaconkey, parse_mibeacon, parse_mibeacon_objects,
@@ -22,7 +22,9 @@ use mesh_proto::crypto::{
     match_proxy_service_data, mesh_k1, mesh_k2, mesh_k3, mesh_k4, mesh_s1, rgb_to_hsl16,
     sar_encode, verify_secure_network_beacon,
 };
-use mesh_proto::mibeacon::{decode_mibeacon_eid, decode_mibeacon_payload, parse_raw_ble_adv, EidVal};
+use mesh_proto::mibeacon::{
+    decode_mibeacon_eid, decode_mibeacon_payload, parse_raw_ble_adv, EidVal, ParsedBleAdv,
+};
 use mesh_proto::net_pdu::{decrypt_network_pdu, encrypt_network_pdu};
 use mesh_proto::proximity::{
     canonicalize_room_name, infer_nearest_room, infer_proxy_room_from_peers, normalize_proxy_key,
@@ -869,12 +871,7 @@ fn py_has_relevant_ble_ad(raw: &[u8]) -> bool {
     has_relevant_ble_ad(raw)
 }
 
-#[pyfunction]
-#[pyo3(name = "parse_raw_ble_adv", signature = (raw_ad, require_relevant=false))]
-fn py_parse_raw_ble_adv(py: Python<'_>, raw_ad: &[u8], require_relevant: bool) -> PyResult<Option<PyObject>> {
-    let Some(p) = parse_raw_ble_adv(raw_ad, require_relevant) else {
-        return Ok(None);
-    };
+fn parsed_ble_adv_to_py_dict(py: Python<'_>, p: ParsedBleAdv) -> PyResult<Bound<'_, PyDict>> {
     let d = PyDict::new_bound(py);
     let mm: Vec<Bound<'_, PyBytes>> = p.mesh_message.iter().map(|v| PyBytes::new_bound(py, v)).collect();
     let mb: Vec<Bound<'_, PyBytes>> = p.mesh_beacon.iter().map(|v| PyBytes::new_bound(py, v)).collect();
@@ -893,7 +890,66 @@ fn py_parse_raw_ble_adv(py: Python<'_>, raw_ad: &[u8], require_relevant: bool) -
     d.set_item(intern!(py, "manufacturer_data"), mfr)?;
     d.set_item(intern!(py, "local_name"), p.local_name)?;
     d.set_item(intern!(py, "relevant"), p.relevant)?;
-    Ok(Some(d.into()))
+    Ok(d)
+}
+
+#[pyfunction]
+#[pyo3(name = "parse_raw_ble_adv", signature = (raw_ad, require_relevant=false))]
+fn py_parse_raw_ble_adv(py: Python<'_>, raw_ad: &[u8], require_relevant: bool) -> PyResult<Option<PyObject>> {
+    let Some(p) = parse_raw_ble_adv(raw_ad, require_relevant) else {
+        return Ok(None);
+    };
+    Ok(Some(parsed_ble_adv_to_py_dict(py, p)?.into()))
+}
+
+#[pyfunction]
+#[pyo3(name = "decode_esphome_raw_advs", signature = (payload, relevant_only=true, collect_adv=true))]
+fn py_decode_esphome_raw_advs(
+    py: Python<'_>,
+    payload: &[u8],
+    relevant_only: bool,
+    collect_adv: bool,
+) -> PyResult<(usize, PyObject)> {
+    let mut total_count = 0usize;
+    if !collect_adv {
+        for_each_esphome_raw_adv(payload, false, |_adv| {
+            total_count += 1;
+        });
+        return Ok((total_count, PyList::empty_bound(py).into()));
+    }
+    let out = PyList::empty_bound(py);
+    let k_address = intern!(py, "address");
+    let k_rssi = intern!(py, "rssi");
+    let k_address_type = intern!(py, "address_type");
+    let mut err: Option<PyErr> = None;
+    for_each_esphome_raw_adv(payload, false, |adv| {
+        if err.is_some() {
+            return;
+        }
+        total_count += 1;
+        if adv.data.is_empty() && relevant_only {
+            return;
+        }
+        if let Some(parsed) = parse_raw_ble_adv(adv.data, relevant_only) {
+            match parsed_ble_adv_to_py_dict(py, parsed) {
+                Ok(d) => {
+                    if let Err(e) = d
+                        .set_item(k_address, adv.address)
+                        .and_then(|_| d.set_item(k_rssi, adv.rssi))
+                        .and_then(|_| d.set_item(k_address_type, adv.address_type))
+                        .and_then(|_| out.append(d))
+                    {
+                        err = Some(e);
+                    }
+                }
+                Err(e) => err = Some(e),
+            }
+        }
+    });
+    if let Some(e) = err {
+        return Err(e);
+    }
+    Ok((total_count, out.into()))
 }
 
 #[pyfunction]
@@ -1063,6 +1119,7 @@ fn xiaomi_mesh_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_decode_mibeacon_payload, m)?)?;
     m.add_function(wrap_pyfunction!(py_has_relevant_ble_ad, m)?)?;
     m.add_function(wrap_pyfunction!(py_parse_raw_ble_adv, m)?)?;
+    m.add_function(wrap_pyfunction!(py_decode_esphome_raw_advs, m)?)?;
     m.add_function(wrap_pyfunction!(py_normalize_proxy_key, m)?)?;
     m.add_function(wrap_pyfunction!(py_normalize_room_key, m)?)?;
     m.add_function(wrap_pyfunction!(py_canonicalize_room_name, m)?)?;

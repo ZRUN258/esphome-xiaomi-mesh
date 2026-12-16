@@ -1421,6 +1421,14 @@ class EspHomeProxyPool:
         self._running = False
         self._wake_gatt_manager()
         self._proxy_generations.clear()
+        for _w_kind, _w_src, fut in list(self._event_waiters):
+            if not fut.done():
+                fut.cancel()
+        self._event_waiters.clear()
+        for _probe_pdu, (_pkey, fut) in list(self._adv_probe_hook.items()):
+            if not fut.done():
+                fut.cancel()
+        self._adv_probe_hook.clear()
         old_sessions = self.active_sessions
         self._clear_session(notify=False)
         for sess in old_sessions:

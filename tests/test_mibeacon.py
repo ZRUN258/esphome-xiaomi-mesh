@@ -617,8 +617,8 @@ class TestMiBeaconAndRawAdv(unittest.TestCase):
             {k: v for k, v, _, _ in decode_mibeacon_eid(0x3003, bytes([1, 0, 0, 0, 0, 96]))},
             {"toothbrush": "OFF", "toothbrush_score": 96},
         )
-        self.assertEqual(decode_mibeacon_eid(0x100F, b"\x00")[0][:2], ("door", "ON"))
-        self.assertEqual(decode_mibeacon_eid(0x100F, b"\x01")[0][:2], ("door", "OFF"))
+        self.assertEqual(decode_mibeacon_eid(0x100F, b"\x00")[0][:2], ("opening", "ON"))
+        self.assertEqual(decode_mibeacon_eid(0x100F, b"\x01")[0][:2], ("opening", "OFF"))
 
         # 6. BTHome v1 (0x181C) and BTHome v2 embedded MAC + weight (0x06)
         bth1_raw = bytes([0x02, 0x01, 90, 0x23, 0x02]) + struct.pack("<h", 2345)
@@ -742,7 +742,7 @@ class TestMiBeaconAndRawAdv(unittest.TestCase):
         )
         self.assertEqual(_kv(0x4851, b"\x01\x02\x03"), {})  # invalid 3-byte width rejected
         self.assertEqual(_kv(0x4A1C, b""), {"action": "device_reset"})
-        self.assertEqual(_kv(0x5661, b""), {})  # empty ES5B custom event rejected
+        self.assertEqual(_kv(0x5661, b""), {"action": "device_reset"})
         self.assertEqual(_kv(0x5661, b"\x01"), {"action": "off_light_leave"})
         self.assertEqual(_kv(0x5661, b"\x06"), {"action": "radar_noise_critical"})
         self.assertEqual(_kv(0x5661, b"\x63"), {"action": "custom_event_99"})

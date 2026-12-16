@@ -97,7 +97,12 @@ def _read_seq_journal_sync(path: Path) -> dict[str, Any] | None:
     return out
 
 
-def _write_seq_journal_sync(path: Path, raw: bytes, fsync: bool = True) -> None:
+def _write_seq_journal_sync(
+    path: Path,
+    raw: bytes,
+    fsync: bool = True,
+    skip_if_exists: bool = False,
+) -> None:
     """Atomically persist SEQ journal bytes with explicit OSError propagation on failure."""
     try:
         st = os.lstat(path)
@@ -105,6 +110,8 @@ def _write_seq_journal_sync(path: Path, raw: bytes, fsync: bool = True) -> None:
         st = None
     if st is not None and stat.S_ISLNK(st.st_mode):
         raise OSError(f"Refusing to write symlink SEQ journal: {path.name}")
+    if skip_if_exists and path.exists():
+        return
 
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}-", suffix=".tmp", dir=str(path.parent))
@@ -186,15 +193,15 @@ class MeshSeqJournal:
         payload = {"version": 1, "scope": scope, "seq": s_val, "iv_index": iv_val}
         raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
         key = (scope, s_val, iv_val)
-        if (
+        skip_if_exists = (
             not self.corrupt
             and self._last_confirmed == key
             and (not fsync or self._last_fsynced)
             and self._last_raw == raw
-            and self.path.exists()
-        ):
-            return True
-        await self.hass.async_add_executor_job(_write_seq_journal_sync, self.path, raw, fsync)
+        )
+        await self.hass.async_add_executor_job(
+            _write_seq_journal_sync, self.path, raw, fsync, skip_if_exists
+        )
         self.corrupt = False
         self._last_confirmed = key
         self._last_fsynced = bool(fsync)

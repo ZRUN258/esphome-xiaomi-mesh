@@ -747,7 +747,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
         known_bindkeys = {
             k: bk
             for d in cur.get(CONF_MIBEACON_DEVICES, [])
-            if isinstance(d, dict) and (bk := str(d.get("bindkey") or ""))
+            if isinstance(d, dict) and (bk := str(d.get("beaconkey") or d.get("bindkey") or ""))
             for k in (str(d.get("mac") or ""), str(d.get("did") or ""))
             if k
         }

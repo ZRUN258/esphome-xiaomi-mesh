@@ -13,15 +13,15 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
-catalog-engine = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "c46cd54beb3689b4987f6e2ab79dfd4eaa9c10a7", default-features = false, features = ["reader", "spec-extract"] }
+catalog-engine = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "a58049d5811f8c47ac6a8569f4aefc4a6ff93c62", default-features = false, features = ["reader", "spec-extract"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 hex = "0.4"
-mesh-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "c46cd54beb3689b4987f6e2ab79dfd4eaa9c10a7", default-features = false, features = ["crypto-rc4", "crypto-aes", "crypto-hash", "crypto-rng", "engine", "mibeacon", "esphome", "seq-window"] }
-mesh-proto = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "c46cd54beb3689b4987f6e2ab79dfd4eaa9c10a7", default-features = false, features = ["mesh-net", "mesh-access", "mibeacon", "proximity", "runtime"] }
+mesh-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "a58049d5811f8c47ac6a8569f4aefc4a6ff93c62", default-features = false, features = ["crypto-rc4", "crypto-aes", "crypto-hash", "crypto-rng", "engine", "mibeacon", "esphome", "seq-window"] }
+mesh-proto = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "a58049d5811f8c47ac6a8569f4aefc4a6ff93c62", default-features = false, features = ["mesh-net", "mesh-access", "mibeacon", "proximity", "runtime"] }
 pyo3 = { version = "0.22", features = ["extension-module", "abi3-py312"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-xiaomi-cloud-auth = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "c46cd54beb3689b4987f6e2ab79dfd4eaa9c10a7", default-features = false, features = ["http-sync"] }
+xiaomi-cloud-auth = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "a58049d5811f8c47ac6a8569f4aefc4a6ff93c62", default-features = false, features = ["http-sync"] }
 
 [profile.release]
 opt-level = "s"

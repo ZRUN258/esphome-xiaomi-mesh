@@ -19,6 +19,7 @@ import sys
 import time
 from collections.abc import Awaitable, Callable, Iterable, Iterator
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TypeVar
 
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
@@ -26,9 +27,14 @@ from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 try:
-    from .mibeacon import ParsedBleAdv, parse_raw_ble_adv_fast
+    from ._native_loader import load_native
+    from .mibeacon import ParsedBleAdv, mac_int_to_str, parse_raw_ble_adv_fast
 except ImportError:
-    from ..mesh._mibeacon import ParsedBleAdv, parse_raw_ble_adv_fast
+    from ..core._native_loader import load_native
+    from ..mesh._mibeacon import ParsedBleAdv, mac_int_to_str, parse_raw_ble_adv_fast
+
+_DECODE_ESPHOME_RAW_ADVS = load_native().decode_esphome_raw_advs
+_EMPTY_DICT: MappingProxyType[int, bytes] = MappingProxyType({})
 
 _LOGGER = logging.getLogger(__name__)
 _T = TypeVar("_T")
@@ -602,64 +608,6 @@ def _parse_gatt_service(raw: bytes | memoryview) -> GattService:
         elif fnum == 4 and wtype == 0:
             short_uuid = int(val)  # type: ignore[arg-type]
     return GattService(uuid=_decode_esphome_uuid(uuids or (), short_uuid), handle=handle, characteristics=chars)
-
-
-def _parse_raw_adv_msg(raw: bytes | memoryview, *, collect_adv: bool = True) -> tuple[bool, ParsedBleAdv | None]:
-    """Parse one `BluetoothLERawAdvertisement` message with inlined varint decode & fast-reject."""
-    addr = 0
-    rssi = -75
-    addr_type = 0
-    data_mv: memoryview | None = None
-    mv = raw if isinstance(raw, memoryview) else memoryview(raw)
-    pos = 0
-    n = len(mv)
-    while pos < n:
-        b = mv[pos]
-        if b < 0x80:
-            tag = b
-            pos += 1
-        else:
-            tag, pos = pb_decode_varint(mv, pos)
-        fnum = tag >> 3
-        wtype = tag & 0x07
-        if wtype == 0:
-            if pos < n and mv[pos] < 0x80:
-                val = mv[pos]
-                pos += 1
-            else:
-                val, pos = pb_decode_varint(mv, pos)
-            if fnum == 1:
-                addr = val
-            elif fnum == 2:
-                rssi = (val >> 1) ^ -(val & 1)
-            elif fnum == 3:
-                addr_type = val
-        elif wtype == 2:
-            if pos < n and mv[pos] < 0x80:
-                length = mv[pos]
-                pos += 1
-            else:
-                length, pos = pb_decode_varint(mv, pos)
-            if pos + length > n:
-                break
-            if fnum == 4:
-                data_mv = mv[pos : pos + length]
-            pos += length
-        elif wtype == 1:
-            if pos + 8 > n:
-                break
-            pos += 8
-        elif wtype == 5:
-            if pos + 4 > n:
-                break
-            pos += 4
-        else:
-            break
-    if addr == 0:
-        return False, None
-    if data_mv is None or not collect_adv:
-        return True, None
-    return True, parse_raw_ble_adv_fast(addr, rssi, data_mv, address_type=addr_type)
 
 
 def _parse_uuid16_str(raw_uuid: str) -> int | None:
@@ -1499,50 +1447,31 @@ class EspHomeProxyClient:
     def _dispatch_packet(self, msg_type: int, payload: bytes | memoryview) -> None:
         if msg_type == MSG_BLE_RAW_ADV_RESP:
             cb = self._on_raw_adv
-            collect_adv = cb is not None
-            mv = payload if isinstance(payload, memoryview) else memoryview(payload)
-            pos = 0
-            n = len(mv)
-            while pos < n:
-                b0 = mv[pos]
-                if b0 < 0x80:
-                    tag = b0
-                    pos += 1
-                else:
-                    tag, pos = pb_decode_varint(mv, pos)
-                fnum = tag >> 3
-                wtype = tag & 0x07
-                if wtype == 2:
-                    if pos < n and mv[pos] < 0x80:
-                        length = mv[pos]
-                        pos += 1
-                    else:
-                        length, pos = pb_decode_varint(mv, pos)
-                    if pos + length > n:
-                        break
-                    if fnum == 1:
-                        has_addr, adv = _parse_raw_adv_msg(mv[pos : pos + length], collect_adv=collect_adv)
-                        if has_addr:
-                            self.adv_count += 1
-                            if adv is not None and cb is not None:
-                                with contextlib.suppress(Exception):
-                                    cb(self.name, adv)
-                    pos += length
-                elif wtype == 0:
-                    while pos < n and (mv[pos] & 0x80):
-                        pos += 1
-                    if pos < n:
-                        pos += 1
-                elif wtype == 1:
-                    if pos + 8 > n:
-                        break
-                    pos += 8
-                elif wtype == 5:
-                    if pos + 4 > n:
-                        break
-                    pos += 4
-                else:
-                    break
+            raw_bytes = payload if isinstance(payload, bytes) else bytes(payload)
+            total_count, items = _DECODE_ESPHOME_RAW_ADVS(
+                raw_bytes,
+                relevant_only=True,
+                collect_adv=(cb is not None),
+            )
+            if total_count:
+                self.adv_count += total_count
+            if cb is not None and items:
+                for item in items:
+                    addr_int = int(item["address"])
+                    adv = ParsedBleAdv(
+                        mac=mac_int_to_str(addr_int),
+                        rssi=int(item["rssi"]),
+                        address_type=int(item["address_type"]),
+                        address=addr_int,
+                        local_name=str(item.get("local_name") or ""),
+                        service_data_16=item.get("service_data_16") or _EMPTY_DICT,
+                        mesh_pdus=item.get("mesh_message") or (),
+                        mesh_beacons=item.get("mesh_beacon") or (),
+                        service_uuids_16=tuple(item.get("uuids_16") or ()),
+                        manufacturer_data=item.get("manufacturer_data") or _EMPTY_DICT,
+                    )
+                    with contextlib.suppress(Exception):
+                        cb(self.name, adv)
             return
 
         if msg_type == MSG_BLE_ADV_RESP:

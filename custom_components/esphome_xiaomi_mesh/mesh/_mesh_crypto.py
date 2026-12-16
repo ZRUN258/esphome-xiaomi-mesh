@@ -1726,6 +1726,36 @@ class MeshEngine:
             return []
         return sar_encode(PROXY_MSG_CONFIG, net_pdu, mtu=mtu)
 
+    def build_control_network_pdus(
+        self,
+        dst: int,
+        transport_pdu: bytes,
+        *,
+        ttl: int = 7,
+    ) -> list[bytes]:
+        """Encrypt a SIG Mesh Lower Transport Control PDU (`CTL=1`) into a Network PDU."""
+        if not self.keys_ready or not transport_pdu or not (1 <= dst <= 0x7FFF):
+            return []
+        net_pdu = encrypt_network_pdu(
+            nid=self.nid,
+            enc_key=self.enc_key,
+            priv_key=self.priv_key,
+            iv_index=self.tx_iv_index,
+            ctl=True,
+            ttl=ttl,
+            seq=self.next_seq(),
+            src=self.unicast_address,
+            dst=dst,
+            transport_pdu=bytes(transport_pdu),
+            is_proxy_config=False,
+            enc_ccm=self._enc_ccm8,
+            priv_enc=self._priv_enc,
+            scratch_in=self._priv_in,
+            scratch_out=self._priv_out,
+        )
+        self.tx_pdus += 1
+        return [net_pdu] if net_pdu else []
+
     def build_segment_ack_pdu(
         self,
         dst: int,
@@ -1740,25 +1770,8 @@ class MeshEngine:
             return b""
         obo_seq_zero = ((1 if obo else 0) << 15) | ((seq_zero & 0x1FFF) << 2)
         lt_pdu = b"\x00" + _ST_U16_BE.pack(obo_seq_zero) + _ST_U32_BE.pack(block_ack & 0xFFFFFFFF)
-        net_pdu = encrypt_network_pdu(
-            nid=self.nid,
-            enc_key=self.enc_key,
-            priv_key=self.priv_key,
-            iv_index=self.tx_iv_index,
-            ctl=True,
-            ttl=ttl,
-            seq=self.next_seq(),
-            src=self.unicast_address,
-            dst=dst,
-            transport_pdu=lt_pdu,
-            is_proxy_config=False,
-            enc_ccm=self._enc_ccm8,
-            priv_enc=self._priv_enc,
-            scratch_in=self._priv_in,
-            scratch_out=self._priv_out,
-        )
-        self.tx_pdus += 1
-        return net_pdu
+        pdus = self.build_control_network_pdus(dst, lt_pdu, ttl=ttl)
+        return pdus[0] if pdus else b""
 
     def has_pending_segment_acks(self) -> bool:
         """O(1) check whether any inbound segment ACK or partial-ACK timer is ready."""
@@ -3270,7 +3283,7 @@ class AsyncCommandVerifier:
             siid = p.get("siid")
             piid = p.get("piid")
             if isinstance(siid, int) and isinstance(piid, int):
-                self.observe_property(did, siid, piid, p.get("value"))
+                self.observe_property(did, siid, piid, p.get("value", p.get("val")))
 
     def activate(
         self,

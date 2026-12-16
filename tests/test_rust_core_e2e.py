@@ -696,6 +696,292 @@ class TestRustCoreEndToEnd(unittest.IsolatedAsyncioTestCase):
         finally:
             _restore_modules(saved)
 
+    async def test_wave3_bridge_coordinator_and_regression_fixes(self) -> None:
+        """Wave 3 regressions: 0x2A ACK, last_event str, SAR/ind/RPL, remove sync, beaconkey, _seq_store, batch."""
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        native = load_native()
+        nk = bytes.fromhex(_GOLDEN["mesh"]["net_key"])
+        ak = bytes.fromhex(_GOLDEN["mesh"]["app_key"])
+        mac = "AA:BB:CC:DD:EE:FF"
+        key16 = bytes(range(16))
+
+        # 1. ingest_ble_adv_batch: exact tuples, non-exact fallback (bytearray / __index__), generator, bad len
+        class _CustomIndex:
+            def __index__(self) -> int:
+                return -55
+
+        rt_bat = native.MeshRuntime()
+        rt_bat.register_mibeacon_key(mac, key16, model="miaomiaoce.sensor_ht.t2")
+        f1 = _build_mibeacon_v4(1, key16, temp_raw=231)
+        f2 = _build_mibeacon_v4(2, key16, temp_raw=232)
+        f3 = _build_mibeacon_v4(3, key16, temp_raw=233)
+        muts_mix = rt_bat.ingest_ble_adv_batch([
+            ("p0", mac, -55, 0xFE95, f1, 1000),
+            ("p0", mac, _CustomIndex(), 0xFE95, bytearray(f2), 2000),
+            ("p0", mac, -55, 0xFE95, f3, 3000),
+        ])
+        self.assertGreaterEqual(len(muts_mix), 4)
+        muts_gen = rt_bat.ingest_ble_adv_batch(
+            (x for x in [("p0", mac, -55, 0xFE95, _build_mibeacon_v4(4, key16, temp_raw=234), 4000)])
+        )
+        self.assertEqual(len(muts_gen), 1)
+        with self.assertRaises(ValueError):
+            rt_bat.ingest_ble_adv_batch([("p0", mac, -55, 0xFE95, f1)])  # 5-tuple rejected
+
+        # 2. ingest_ble_adv_with_status + SAR intermediate status 5 + mesh_seg_ack + RPL replay protection
+        rt_sar = native.MeshRuntime()
+        rt_sar.configure(nk, ak, iv_index=int(_GOLDEN["mesh"]["iv_index"]), unicast_address=0x7E88, seq=10)
+        sar = _GOLDEN["mesh"]["sar_pair"]
+        st0, muts0 = rt_sar.ingest_ble_adv_with_status("p0", "11:22:33:44:55:66", -50, 0x002A, bytes.fromhex(sar["pdu0"]), 100)
+        self.assertIn(st0, (4, 5))
+        if st0 == 4:
+            self.assertEqual(muts0[0]["kind"], "mesh_seg_ack")
+            self.assertIsInstance(muts0[0]["value"], bytes)
+        st1, muts1 = rt_sar.ingest_ble_adv_with_status("p0", "11:22:33:44:55:66", -50, 0x002A, bytes.fromhex(sar["pdu1"]), 110)
+        self.assertEqual(st1, 4)
+        self.assertTrue(any(m["kind"] == "prop" for m in muts1))
+        # Replay of segment 1 is blocked by SIG Mesh RPL
+        st_rep, muts_rep = rt_sar.ingest_ble_adv_with_status("p0", "11:22:33:44:55:66", -50, 0x002A, bytes.fromhex(sar["pdu1"]), 120)
+        self.assertEqual((st_rep, muts_rep), (1, ()))
+
+        # 3. decode_esphome_raw_advs filters irrelevant ads while preserving total_count
+        def _varint(v: int) -> bytes:
+            out = bytearray()
+            while True:
+                b = v & 0x7F
+                v >>= 7
+                if v:
+                    out.append(b | 0x80)
+                else:
+                    out.append(b)
+                    break
+            return bytes(out)
+
+        def _raw_adv_pb(mac_hex: str, rssi: int, ad_bytes: bytes) -> bytes:
+            rssi_zz = ((rssi << 1) ^ (rssi >> 31)) & 0xFFFFFFFF
+            item = (
+                _varint(1 << 3) + _varint(int(mac_hex.replace(":", ""), 16))
+                + _varint(2 << 3) + _varint(rssi_zz)
+                + _varint((4 << 3) | 2) + _varint(len(ad_bytes)) + ad_bytes
+            )
+            return _varint((1 << 3) | 2) + _varint(len(item)) + item
+
+        irrel_ad = bytes([4, 0xFF, 0x4C, 0x00, 0x02])  # Apple mfr ad -> filtered out
+        mb_ad = bytes([len(f1) + 3, 0x16, 0x95, 0xFE]) + f1
+        msg93 = _raw_adv_pb("11:22:33:44:55:66", -70, irrel_ad) + _raw_adv_pb(mac, -52, mb_ad)
+        total_cnt, parsed_items = native.decode_esphome_raw_advs(msg93)
+        self.assertEqual(total_cnt, 2)
+        self.assertEqual(len(parsed_items), 1)
+        self.assertEqual(parsed_items[0]["rssi"], -52)
+        self.assertIn(0xFE95, parsed_items[0]["service_data_16"])
+
+        # 4. Coordinator: "value" ACK on 0x2A fast path, dev.last_event str, mesh_seg_ack/ind_ack, remove sync, stop
+        saved, _store_backend = _install_ha_stubs()
+        try:
+            cc = importlib.import_module("custom_components.esphome_xiaomi_mesh")
+            cf_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.config_flow")
+            const = importlib.import_module("custom_components.esphome_xiaomi_mesh.const")
+            seq_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.core._seq_store")
+            ha_ce = sys.modules["homeassistant.config_entries"]
+
+            hass = _FakeHass(asyncio.get_running_loop())
+            entry = ha_ce.ConfigEntry(
+                "entry_wave3",
+                {
+                    const.CONF_NET_KEY: nk.hex(),
+                    const.CONF_APP_KEY: ak.hex(),
+                    const.CONF_IV_INDEX: int(_GOLDEN["mesh"]["iv_index"]),
+                    const.CONF_UNICAST_ADDRESS: 0x7E88,
+                    const.CONF_DEVICES: [
+                        {
+                            "did": "sw_w3",
+                            "name": "Wave3 Switch",
+                            "mac": "AA:BB:CC:11:22:99",
+                            "pri_address": 0x0022,
+                            "ele_num": 1,
+                            "model": "090615.switch.09dh2",
+                            "category": "switch",
+                        }
+                    ],
+                    const.CONF_MIBEACON_DEVICES: [
+                        {"mac": mac, "did": "ble_mb_w3", "name": "Wave3 HT", "model": "miaomiaoce.sensor_ht.t2", "beaconkey": key16.hex()}
+                    ],
+                },
+            )
+            entry.version = 1
+            hass.register_entry(entry)
+            self.assertTrue(await cc.async_setup_entry(hass, entry))
+            coord = entry.runtime_data
+            dev = coord.mesh.devices_by_did["sw_w3"]
+
+            # 4a. "value" ACK on 0x2A fast path & observe_properties backwards compat for "val"
+            pend = coord._cmd_verifier.prepare("sw_w3", 2, 1, category="switch", target=True, max_retries=1)
+            coord._last_tx_meta["sw_w3"] = (100.0, "ha_esphome_adv_0x2a", "esp_w3_send_mesh_pdu")
+            ok_ack = coord._apply_runtime_mesh_mutations(
+                [{"kind": "prop", "did": "sw_w3", "siid": 2, "piid": 1, "value": True}],
+                100.12,
+                {},
+            )
+            self.assertTrue(ok_ack)
+            self.assertTrue(pend.matched)
+            self.assertNotIn("sw_w3", coord._last_tx_meta)
+            self.assertIsNotNone(coord.avg_ack_ms)
+
+            pend2 = coord._cmd_verifier.prepare("sw_w3", 2, 1, category="switch", target=False, max_retries=1)
+            coord._cmd_verifier.observe_properties("sw_w3", [{"siid": 2, "piid": 1, "val": False}])
+            self.assertTrue(pend2.matched)
+
+            # 4b. dev.last_event must be truncated str, event listener gets full dict with spec metadata
+            ev_calls: list[tuple[str, int, int, dict[str, Any]]] = []
+            coord._event_listeners["sw_w3"] = [lambda d, s, e, p: ev_calls.append((d, s, e, p))]
+            dev.spec = SimpleNamespace(
+                get_event=lambda s, e: SimpleNamespace(
+                    slug="click", name="Click", service_type="switch"
+                )
+                if (s, e) == (5, 1)
+                else None
+            )
+            long_hex = "ab" * 200
+            ok_ev = coord._apply_runtime_mesh_mutations(
+                [{"kind": "event", "did": "sw_w3", "siid": 5, "eiid": 1, "value": long_hex}],
+                101.0,
+                {},
+            )
+            self.assertTrue(ok_ev)
+            self.assertIsInstance(dev.last_event, str)
+            self.assertLessEqual(len(dev.last_event), 255)
+            self.assertTrue(dev.last_event.startswith("Click ("))
+            self.assertEqual(len(ev_calls), 1)
+            self.assertEqual(ev_calls[0][3]["event_slug"], "click")
+            self.assertEqual(ev_calls[0][3]["event_name"], "Click")
+            self.assertEqual(ev_calls[0][3]["service_type"], "switch")
+
+            # 4c. mesh_seg_ack & mesh_ind_ack enqueue encrypted network PDUs
+            coord._running = False  # Keep _pending_seg_acks queued for inspection
+            ok_acks = coord._apply_runtime_mesh_mutations(
+                [
+                    {"kind": "mesh_seg_ack", "did": "sw_w3", "key": "0x0022", "value": b"\x00\x00\x04\x00\x00\x00\x01"},
+                    {"kind": "mesh_ind_ack", "did": "sw_w3", "key": "0x0022", "value": b"\xc4\x8f\x03\x05\x01"},
+                ],
+                102.0,
+                {},
+            )
+            self.assertTrue(ok_acks)
+            self.assertEqual(len(coord.mesh._pending_seg_acks), 2)
+            coord.mesh._pending_seg_acks.clear()
+
+            # 4d. rt_status == 5 intermediate SAR does NOT double-buffer into coord.mesh._segs
+            real_rt = coord.runtime
+            coord._running = True
+            coord.mesh._segs.clear()
+            coord.runtime = SimpleNamespace(ingest_ble_adv_with_status=lambda *_a, **_kw: (5, ()))  # type: ignore[assignment]
+            try:
+                sar_ad = bytes([len(bytes.fromhex(sar["pdu0"])) + 1, 0x2A]) + bytes.fromhex(sar["pdu0"])
+                coord._ingest_ha_service_info(
+                    SimpleNamespace(
+                        address="AA:BB:CC:11:22:99",
+                        rssi=-55,
+                        service_data={},
+                        service_uuids=[],
+                        manufacturer_data={},
+                        raw=sar_ad,
+                        source="scanner_01",
+                        connectable=False,
+                        name="",
+                    ),
+                    include_raw=True,
+                )
+                self.assertEqual(len(coord.mesh._segs), 0)
+
+                # 4e. _handle_mibeacon skips 2nd AES-CCM decrypt on rt_status == 3 once unhandled EID cached, passes source
+                seen_sources: list[str] = []
+
+                def _fake_mb_ingest(src: str, *_args: Any) -> tuple[int, tuple]:
+                    seen_sources.append(src)
+                    return (3, ())
+
+                coord.runtime = SimpleNamespace(ingest_ble_adv_with_status=_fake_mb_ingest)  # type: ignore[assignment]
+                coord._mibeacon_unhandled_eids[mac] = {"0x4C99": "0102"}
+                with patch("custom_components.esphome_xiaomi_mesh.core.coordinator.decrypt_mibeacon") as dec_mock:
+                    coord._handle_mibeacon(mac, -52, f1, 200.0, source="esp_scanner_kitchen")
+                    dec_mock.assert_not_called()
+                self.assertEqual(seen_sources, ["esp_scanner_kitchen"])
+            finally:
+                coord.runtime = real_rt
+
+            # 4f. beaconkey option flow preservation (before removing MiBeacon device from entry)
+            opt_flow = cf_mod.EspHomeXiaomiMeshOptionsFlow()
+            opt_flow.hass = hass
+            opt_flow.handler = entry.entry_id
+            captured_kb: dict[str, str] = {}
+
+            async def _fake_qr_step(*_a: Any, **kw: Any):
+                captured_kb.update(kw.get("known_bindkeys") or {})
+                return None, "flow_1", "cn", None, {}, "", {}
+
+            with patch.object(cf_mod, "_handle_qr_step", side_effect=_fake_qr_step):
+                await opt_flow.async_step_cloud_qr_sync(None)
+            self.assertEqual(captured_kb.get(mac), key16.hex())
+            self.assertEqual(captured_kb.get("ble_mb_w3"), key16.hex())
+
+            # 4g. async_remove_device_identifiers syncs Rust runtime & cleans per-device maps
+            coord._adv_mac_unsubs["AA:BB:CC:11:22:99"] = lambda: None
+            coord._adv_mac_unsubs[mac] = lambda: None
+            coord._entry_pri_map["sw_w3"] = 0x0022
+            coord._last_tx_meta["sw_w3"] = (1.0, "ha_adv_0x2a", "esp")
+            await coord.async_remove_device_identifiers({"sw_w3", f"ble_{mac.replace(':', '').lower()}"})
+            snap_after_rm = coord.runtime.diagnostics_snapshot()
+            self.assertEqual(snap_after_rm["registered_mesh_devices"], 0)
+            self.assertEqual(snap_after_rm["registered_mibeacon_devices"], 0)
+            self.assertNotIn("sw_w3", coord._entry_pri_map)
+            self.assertNotIn("sw_w3", coord._last_tx_meta)
+            self.assertNotIn("AA:BB:CC:11:22:99", coord._adv_mac_unsubs)
+            self.assertNotIn(mac, coord._adv_mac_unsubs)
+
+            # 4h. _seq_store zero event-loop Path.exists() call
+            import threading
+
+            loop = asyncio.get_running_loop()
+            with tempfile.TemporaryDirectory() as td:
+                hass_tmp = SimpleNamespace(
+                    config=SimpleNamespace(path=lambda *parts: str(Path(td).joinpath(*parts))),
+                    async_add_executor_job=lambda fn, *a: loop.run_in_executor(None, fn, *a),
+                )
+                journal = seq_mod.MeshSeqJournal(hass_tmp, "test_seq_key")
+                await journal.async_save(seq=12, iv_index=1, scope="scope1", fsync=False)
+                ev_loop_tid = threading.get_ident()
+                orig_exists = Path.exists
+                exists_tids: list[int] = []
+
+                def _spy_exists(p_self: Path) -> bool:
+                    exists_tids.append(threading.get_ident())
+                    return orig_exists(p_self)
+
+                with patch.object(Path, "exists", _spy_exists):
+                    await journal.async_save(seq=12, iv_index=1, scope="scope1", fsync=False)
+                self.assertNotIn(ev_loop_tid, exists_tids)
+
+            # 4i. Concurrent async_stop cancels waiters, probe hooks, and clears _ha_adv_health
+            fut1: asyncio.Future[dict] = loop.create_future()
+            fut2: asyncio.Future[dict] = loop.create_future()
+            fut3: asyncio.Future[tuple[str, int, str]] = loop.create_future()
+            coord._event_waiters.append(("miot_status", 0, fut1))
+            coord.pool._event_waiters.add(("miot_status", 0, fut2))
+            coord.pool._adv_probe_hook[b"\x01\x02"] = ("p0", fut3)
+            coord._ha_adv_health["stale_svc"] = {"ok": 1.0, "err": 0.0}
+            await asyncio.gather(coord.async_stop(), coord.async_stop())
+            self.assertTrue(fut1.cancelled())
+            self.assertTrue(fut2.cancelled())
+            self.assertTrue(fut3.cancelled())
+            self.assertEqual(coord._event_waiters, [])
+            self.assertEqual(len(coord.pool._event_waiters), 0)
+            self.assertEqual(len(coord.pool._adv_probe_hook), 0)
+            self.assertEqual(coord._ha_adv_health, {})
+        finally:
+            _restore_modules(saved)
+
 
 if __name__ == "__main__":
     unittest.main()

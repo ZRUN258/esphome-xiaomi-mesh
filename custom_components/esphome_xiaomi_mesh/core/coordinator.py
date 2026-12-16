@@ -321,6 +321,7 @@ class XiaomiMeshCoordinator:
         self._tx_lock = asyncio.Lock()
         self._gatt_conn_lock = asyncio.Lock()
         self._prov_lock = asyncio.Lock()
+        self._stop_lock = asyncio.Lock()
         self._write_locks: dict[str, asyncio.Lock] = {}
         self._coalesced_writes: dict[tuple[str, int, int], list[Any]] = {}
         self._provisioning = False
@@ -1841,105 +1842,132 @@ class XiaomiMeshCoordinator:
             await asyncio.wait_for(client.disconnect(), timeout=_DISCONNECT_TIMEOUT_S)
 
     async def async_stop(self) -> None:
-        if (
-            not self._running
-            and self._unsub_bt is None
-            and not self._adv_mac_unsubs
-            and self._client is None
-            and not self.pool.running
-            and not self._bg_tasks
-            and not self._restore_tasks
-        ):
-            return
-        self._running = False
-        self._wake_gatt_loop()
-        if self._unsub_bt is not None:
-            with contextlib.suppress(Exception):
-                self._unsub_bt()
-            self._unsub_bt = None
-        for unsub in list(self._adv_mac_unsubs.values()):
-            with contextlib.suppress(Exception):
-                unsub()
-        self._adv_mac_unsubs.clear()
-
-        async def _cancel_runtime_tasks(include_cmd_verifier: bool) -> None:
-            to_cancel: list[asyncio.Task] = []
-            if include_cmd_verifier:
-                to_cancel.extend(t for t in self._cmd_verifier.tasks if not t.done())
-                self._cmd_verifier.clear()
-            for task_attr in (
-                "_trim_task",
-                "_spec_task",
-                "_mdns_task",
-                "_sync_task",
-                "_gatt_task",
-                "_room_assign_task",
-                "_self_heal_task",
-                "_self_heal_watchdog_task",
+        stop_lock = getattr(self, "_stop_lock", None)
+        if stop_lock is None:
+            stop_lock = asyncio.Lock()
+            self._stop_lock = stop_lock
+        async with stop_lock:
+            event_waiters = getattr(self, "_event_waiters", None)
+            if (
+                not self._running
+                and self._unsub_bt is None
+                and not self._adv_mac_unsubs
+                and self._client is None
+                and not self.pool.running
+                and not self._bg_tasks
+                and not self._restore_tasks
+                and not event_waiters
             ):
-                task = getattr(self, task_attr, None)
-                if task is not None:
-                    setattr(self, task_attr, None)
-                    if not task.done():
-                        task.cancel()
-                    to_cancel.append(task)
-            for rtask in list(self._restore_tasks):
-                if not rtask.done():
-                    rtask.cancel()
-                to_cancel.append(rtask)
-            self._restore_tasks.clear()
-            for bg in list(self._bg_tasks):
-                if not bg.done():
-                    bg.cancel()
-                to_cancel.append(bg)
-            self._bg_tasks.clear()
-            if to_cancel:
-                await asyncio.gather(*to_cancel, return_exceptions=True)
-
-        await _cancel_runtime_tasks(True)
-        await self.pool.stop()
-        await _cancel_runtime_tasks(False)
-
-        for issue_id in list(self._active_repair_issues):
-            if ir is not None:
+                return
+            self._running = False
+            self._wake_gatt_loop()
+            if self._unsub_bt is not None:
                 with contextlib.suppress(Exception):
-                    ir.async_delete_issue(self.hass, DOMAIN, issue_id)
-            self._active_repair_issues.discard(issue_id)
+                    self._unsub_bt()
+                self._unsub_bt = None
+            for unsub in list(self._adv_mac_unsubs.values()):
+                with contextlib.suppress(Exception):
+                    unsub()
+            self._adv_mac_unsubs.clear()
+            if event_waiters:
+                for _w_kind, _w_src, fut in list(event_waiters):
+                    if not fut.done():
+                        fut.cancel()
+                event_waiters.clear()
 
-        if self._client is not None:
-            client = self._client
-            disc_mac = self.active_proxy_mac if self.active_proxy_source == "ha_bluetooth" else ""
-            self._client = None
-            self.active_proxy_mac = ""
-            self.active_proxy_source = ""
-            self._mark_rust_proxy_disconnected(disc_mac)
-            with contextlib.suppress(BaseException):
-                await finish_cleanup(self._safe_disconnect_client(client), grace=_DISCONNECT_TIMEOUT_S)
+            async def _cancel_runtime_tasks(include_cmd_verifier: bool) -> None:
+                to_cancel: list[asyncio.Task] = []
+                if include_cmd_verifier:
+                    to_cancel.extend(t for t in self._cmd_verifier.tasks if not t.done())
+                    self._cmd_verifier.clear()
+                for task_attr in (
+                    "_trim_task",
+                    "_spec_task",
+                    "_mdns_task",
+                    "_sync_task",
+                    "_gatt_task",
+                    "_room_assign_task",
+                    "_self_heal_task",
+                    "_self_heal_watchdog_task",
+                ):
+                    task = getattr(self, task_attr, None)
+                    if task is not None:
+                        setattr(self, task_attr, None)
+                        if not task.done():
+                            task.cancel()
+                        to_cancel.append(task)
+                for rtask in list(self._restore_tasks):
+                    if not rtask.done():
+                        rtask.cancel()
+                    to_cancel.append(rtask)
+                self._restore_tasks.clear()
+                for bg in list(self._bg_tasks):
+                    if not bg.done():
+                        bg.cancel()
+                    to_cancel.append(bg)
+                self._bg_tasks.clear()
+                if to_cancel:
+                    await asyncio.gather(*to_cancel, return_exceptions=True)
 
-        self._write_locks.clear()
-        self._coalesced_writes.clear()
-        self._last_watched_info.clear()
-        self._gatt_wake = None
+            await _cancel_runtime_tasks(True)
+            await self.pool.stop()
+            pool_waiters = getattr(self.pool, "_event_waiters", None)
+            if pool_waiters:
+                for _w_kind, _w_src, fut in list(pool_waiters):
+                    if not fut.done():
+                        fut.cancel()
+                pool_waiters.clear()
+            pool_hooks = getattr(self.pool, "_adv_probe_hook", None)
+            if pool_hooks:
+                for _probe_pdu, (_pkey, fut) in list(pool_hooks.items()):
+                    if not fut.done():
+                        fut.cancel()
+                pool_hooks.clear()
+            await _cancel_runtime_tasks(False)
 
-        self._cancel_pending_store_save()
-        in_flight_save = getattr(self, "_runtime_save_task", None)
-        if in_flight_save is not None:
-            self._runtime_save_task = None
-            if not in_flight_save.done():
-                in_flight_save.cancel()
+            for issue_id in list(self._active_repair_issues):
+                if ir is not None:
+                    with contextlib.suppress(Exception):
+                        ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+                self._active_repair_issues.discard(issue_id)
+
+            if self._client is not None:
+                client = self._client
+                disc_mac = self.active_proxy_mac if self.active_proxy_source == "ha_bluetooth" else ""
+                self._client = None
+                self.active_proxy_mac = ""
+                self.active_proxy_source = ""
+                self._mark_rust_proxy_disconnected(disc_mac)
                 with contextlib.suppress(BaseException):
-                    await in_flight_save
+                    await finish_cleanup(self._safe_disconnect_client(client), grace=_DISCONNECT_TIMEOUT_S)
 
-        if (
-            self.mesh.keys_ready
-            or self._runtime_dirty
-            or self._pending_store_flush
-            or self.mibeacon_seen_keys
-            or self._mibeacon_dynamic_migrated
-        ):
-            with contextlib.suppress(Exception):
-                await self.async_save_runtime_state(fsync=True)
-        self._cancel_pending_store_save()
+            self._write_locks.clear()
+            self._coalesced_writes.clear()
+            self._last_watched_info.clear()
+            ha_adv_health = getattr(self, "_ha_adv_health", None)
+            if ha_adv_health is not None:
+                ha_adv_health.clear()
+            self._gatt_wake = None
+
+            self._cancel_pending_store_save()
+            in_flight_save = getattr(self, "_runtime_save_task", None)
+            if in_flight_save is not None:
+                self._runtime_save_task = None
+                if not in_flight_save.done():
+                    in_flight_save.cancel()
+                    with contextlib.suppress(BaseException):
+                        await in_flight_save
+
+            if (
+                self.mesh.keys_ready
+                or self._runtime_dirty
+                or self._pending_store_flush
+                or self.mibeacon_seen_keys
+                or self._mibeacon_dynamic_migrated
+            ):
+                with contextlib.suppress(Exception):
+                    await self.async_save_runtime_state(fsync=True)
+            self._cancel_pending_store_save()
 
     def _record_cand_failure(self, mac: str) -> None:
         now = time.monotonic()
@@ -2620,6 +2648,7 @@ class XiaomiMeshCoordinator:
 
         # 3. Check 0xFE95 Xiaomi MiBeacon & multi-brand passive BLE service/manufacturer data (both may coexist)
         local_name = str(getattr(service_info, "name", "") or "").strip()
+        ha_source = str(getattr(service_info, "source", "") or "ha_bluetooth")
         mb_bytes = _get_svc_bytes(svc_data, _UUID_FE95, "fe95")
         if mb_bytes:
             self._handle_mibeacon(
@@ -2628,6 +2657,7 @@ class XiaomiMeshCoordinator:
                 mb_bytes,
                 now,
                 local_name=local_name,
+                source=ha_source,
             )
         svc_16 = {
             uid16: raw_val
@@ -2687,12 +2717,11 @@ class XiaomiMeshCoordinator:
                         self._schedule_runtime_save(force=True)
                 if mesh_pdus:
                     changed_dids: dict[str, bool] = {}
-                    ha_source = str(getattr(service_info, "source", "") or "ha_bluetooth")
                     for net_pdu in mesh_pdus:
                         rt_muts: Any = ()
                         rt_status = 0
                         with contextlib.suppress(Exception):
-                            rt_muts = self.runtime.ingest_ble_adv(
+                            rt_status, rt_muts = self.runtime.ingest_ble_adv_with_status(
                                 ha_source,
                                 mac,
                                 int(rssi),
@@ -2700,7 +2729,6 @@ class XiaomiMeshCoordinator:
                                 bytes(net_pdu),
                                 int(now * 1000.0),
                             )
-                            rt_status = self.runtime.last_ingest_status()
                         if rt_muts and self._apply_runtime_mesh_mutations(rt_muts, now, changed_dids):
                             self.mesh.rx_adv_pdus += 1
                             self.mesh.rx_adv_decrypted += 1
@@ -2714,6 +2742,10 @@ class XiaomiMeshCoordinator:
                         if rt_status == 2 and not self._cmd_verifier.pending:
                             self.mesh.rx_adv_pdus += 1
                             self.mesh.rx_adv_decrypted += 1
+                            should_watch = True
+                            continue
+                        if rt_status == 5:
+                            self.mesh.rx_adv_pdus += 1
                             should_watch = True
                             continue
                         decoded_evts = self.mesh.ingest_adv_mesh_pdu(net_pdu)
@@ -2754,18 +2786,53 @@ class XiaomiMeshCoordinator:
             "ctl_temp_status",
             "light_hsl_status",
         )
+        ack_muts: list[tuple[int, str, bytes]] = []
         resolved: list[tuple[MeshDevice, Mapping[str, Any]]] = []
         for m in rt_muts:
             kind = m.get("kind")
+            did = str(m.get("did") or "")
+            if kind in ("mesh_seg_ack", "mesh_ind_ack"):
+                if did in self.suppressed_dids:
+                    return False
+                dev = self.mesh.devices_by_did.get(did)
+                if dev is not None and dev.factory_reset_pending:
+                    return False
+                src_addr = dev.pri_address if dev is not None else 0
+                if not src_addr:
+                    with contextlib.suppress(ValueError, TypeError):
+                        src_addr = int(str(m.get("key") or "0"), 0)
+                raw_val = m.get("value")
+                if isinstance(raw_val, (bytes, bytearray, memoryview)):
+                    ack_bytes = bytes(raw_val)
+                elif isinstance(raw_val, str) and raw_val:
+                    try:
+                        ack_bytes = bytes.fromhex(raw_val)
+                    except ValueError:
+                        return False
+                else:
+                    return False
+                ack_muts.append((src_addr, str(kind), ack_bytes))
+                continue
             if kind not in ("prop", "sig", "event") and not (
                 kind in sig_light_kinds and isinstance(m.get("value"), Mapping)
             ):
                 return False
-            did = str(m.get("did") or "")
             dev = self.mesh.devices_by_did.get(did)
             if dev is None or dev.factory_reset_pending or did in self.suppressed_dids:
                 return False
             resolved.append((dev, m))
+
+        for src_addr, ack_kind, ack_bytes in ack_muts:
+            if not (1 <= src_addr <= 0x7FFF) or not ack_bytes:
+                continue
+            if ack_kind == "mesh_seg_ack":
+                ack_pdus = self.mesh.build_control_network_pdus(src_addr, ack_bytes)
+            else:
+                ack_pdus = self.mesh.build_network_pdus_for_access(src_addr, ack_bytes)
+            if ack_pdus:
+                self.mesh._pending_seg_acks.extend(ack_pdus)
+        if ack_muts:
+            self._schedule_pending_segment_acks()
 
         for dev, m in resolved:
             kind = str(m["kind"])
@@ -2808,7 +2875,7 @@ class XiaomiMeshCoordinator:
                 piid = int(m["piid"])
                 val = m["value"]
                 dev.last_values[(siid, piid)] = val
-                props = [{"siid": siid, "piid": piid, "val": val}]
+                props = [{"siid": siid, "piid": piid, "value": val}]
                 tx_meta = self._last_tx_meta.get(dev.did)
                 if tx_meta is not None:
                     prev_matched = {
@@ -2834,13 +2901,31 @@ class XiaomiMeshCoordinator:
                     self._sync_group_state_from_member(dev.did, now)
                 changed_dids[dev.did] = changed_dids.get(dev.did, False)
             else:
+                had_last_event = bool(dev.last_event)
                 siid = int(m.get("siid") or 0)
                 eiid = int(m.get("eiid") or 0)
-                data_hex = str(m["value"] or "")
-                ev_out = {"siid": siid, "eiid": eiid, "data_hex": data_hex}
-                dev.last_event = ev_out
+                data_hex = str(m.get("value") or "")
+                spec_ev = dev.spec.get_event(siid, eiid) if dev.spec is not None else None
+                if spec_ev is not None:
+                    summary = spec_ev.name + (f" ({data_hex})" if data_hex else "")
+                else:
+                    summary = f"{siid}:{eiid}" + (f"({data_hex})" if data_hex else "")
+                dev.last_event = summary[:255]
+                ev_out: dict[str, Any] = {
+                    "did": dev.did,
+                    "src": dev.pri_address,
+                    "siid": siid,
+                    "eiid": eiid,
+                    "data_hex": data_hex,
+                }
+                if spec_ev is not None:
+                    ev_out["event_slug"] = spec_ev.slug
+                    ev_out["event_name"] = spec_ev.name
+                    ev_out["service_type"] = spec_ev.service_type
                 self._notify_event_listeners(dev, ev_out)
-                changed_dids[dev.did] = changed_dids.get(dev.did, False)
+                changed_dids[dev.did] = changed_dids.get(dev.did, False) or (
+                    not had_last_event and bool(dev.last_event)
+                )
         return True
 
     def _cleanup_stale_device_registry(self, orphan_dids: tuple[str, ...]) -> None:
@@ -2966,22 +3051,11 @@ class XiaomiMeshCoordinator:
         *,
         update_nearby: bool = True,
         local_name: str = "",
+        source: str = "",
     ) -> None:
         frame = parse_mibeacon(raw, rssi=rssi, fallback_mac=mac)
         if frame is None:
             return
-        rt_muts: Any = ()
-        rt_status = 0
-        with contextlib.suppress(Exception):
-            rt_muts = self.runtime.ingest_ble_adv(
-                self.active_proxy_source or "ha_bluetooth",
-                mac,
-                int(rssi),
-                0xFE95,
-                bytes(raw),
-                int(now * 1000.0),
-            )
-            rt_status = self.runtime.last_ingest_status()
         if frame.is_mesh and frame.is_registered:
             self.mesh.note_registered_seen(frame.mac, now=now)
         if frame.is_mesh and frame.is_unprov:
@@ -3090,6 +3164,18 @@ class XiaomiMeshCoordinator:
         # Devices with a configured bindkey emit encrypted frames; reject matching plaintext spoofs
         if not frame.is_encrypted and bkey:
             return
+        rt_muts: Any = ()
+        rt_status = 0
+        proxy_src = source or self.active_proxy_source or "ha_bluetooth"
+        with contextlib.suppress(Exception):
+            rt_status, rt_muts = self.runtime.ingest_ble_adv_with_status(
+                proxy_src,
+                frame.mac,
+                int(rssi),
+                0xFE95,
+                bytes(raw),
+                int(now * 1000.0),
+            )
         if rt_muts:
             pre_cnt_rt = extract_mibeacon_frame_counter(frame)
             if pre_cnt_rt is not None:
@@ -3098,7 +3184,11 @@ class XiaomiMeshCoordinator:
             if items_rt:
                 self._record_passive_items(frame.mac, items_rt)
             return
-        if rt_status in (1, 2):
+        if rt_status in (1, 2) or (rt_status == 3 and frame.mac in self._mibeacon_unhandled_eids):
+            if rt_status in (2, 3):
+                pre_cnt_rt = extract_mibeacon_frame_counter(frame)
+                if pre_cnt_rt is not None:
+                    put_lru(self._mibeacon_last_cnt, frame.mac, pre_cnt_rt, 512)
             return
 
         strict_v4 = frame.is_encrypted and frame.version >= 4
@@ -3362,7 +3452,7 @@ class XiaomiMeshCoordinator:
             self._notify_listeners(did=did, discover=need_disc)
 
     @callback
-    def _handle_pool_mibeacon(self, _proxy_key: str, adv: Any) -> None:
+    def _handle_pool_mibeacon(self, proxy_key: str, adv: Any) -> None:
         if not self._running:
             return
         self._sync_repair_issues()
@@ -3375,6 +3465,7 @@ class XiaomiMeshCoordinator:
                 now,
                 update_nearby=False,
                 local_name=getattr(adv, "local_name", "") or "",
+                source=proxy_key,
             )
         if isinstance(adv, ParsedBleAdv):
             if adv.is_sig_unprovisioned and adv.mac:
@@ -3978,6 +4069,10 @@ class XiaomiMeshCoordinator:
         now: float | None = None,
     ) -> tuple[str, str]:
         """Elect deterministic `(primary, secondary)` HA `esphome.*_send_mesh_pdu` services."""
+        if self._ha_adv_health and len(self._ha_adv_health) > len(adv_svcs):
+            active_svcs = set(adv_svcs)
+            for stale_svc in [k for k in self._ha_adv_health if k not in active_svcs]:
+                self._ha_adv_health.pop(stale_svc, None)
         if not adv_svcs:
             self._ha_adv_primary = ""
             self._ha_adv_secondary = ""
@@ -4870,15 +4965,20 @@ class XiaomiMeshCoordinator:
         """Remove Mesh (`did`) or MiBeacon (`ble_<mac>`) devices from runtime, Store, and ConfigEntry."""
         mesh_dids = {ident for ident in identifiers if ident and not ident.startswith("ble_")}
         mibeacon_ids = {ident.lower() for ident in identifiers if ident.startswith("ble_")}
+        candidate_macs: set[str] = set()
 
         for did in mesh_dids:
             dev_obj = self.mesh.devices_by_did.get(did)
             dev_mac = dev_obj.mac if dev_obj is not None else ""
+            if dev_mac:
+                candidate_macs.add(dev_mac)
             self._cancel_device_verifies(did)
             self.self_healer.forget_device(did=did, mac=dev_mac)
             self._unreachable_dids.discard(did)
             self.mesh.remove_device(did)
             self.suppressed_dids.add(did)
+            self._entry_pri_map.pop(did, None)
+            self._last_tx_meta.pop(did, None)
             lk = self._write_locks.get(did)
             if lk is not None and not lk.locked():
                 self._write_locks.pop(did, None)
@@ -4894,9 +4994,12 @@ class XiaomiMeshCoordinator:
             if len(hex12) == 12:
                 norm_ident = normalize_mac(hex12)
                 if norm_ident:
+                    candidate_macs.add(norm_ident)
                     self.suppressed_mibeacon_macs.add(norm_ident)
                     self._auto_mibeacon_macs.discard(norm_ident)
+            self._last_tx_meta.pop(ident_low, None)
         for mac in removed_macs:
+            candidate_macs.add(mac)
             self.suppressed_mibeacon_macs.add(mac)
             self._auto_mibeacon_macs.discard(mac)
             self._mibeacon_keys.pop(mac, None)
@@ -4908,6 +5011,16 @@ class XiaomiMeshCoordinator:
             self._mibeacon_last_cnt.pop(mac, None)
             self._mac_listeners.pop(mac, None)
             self._mibeacon_action_listeners.pop(mac, None)
+
+        for mac in candidate_macs:
+            if mac not in self._mibeacon_keys and mac not in self.mesh.devices_by_mac:
+                unsub = self._adv_mac_unsubs.pop(mac, None)
+                if unsub is not None:
+                    with contextlib.suppress(Exception):
+                        unsub()
+                self._last_watched_info.pop(mac, None)
+
+        self._sync_rust_runtime()
 
         new_data = strip_device_identifiers_from_config(dict(self.entry.data), mesh_dids, mibeacon_ids)
         new_options = strip_device_identifiers_from_config(dict(self.entry.options), mesh_dids, mibeacon_ids)

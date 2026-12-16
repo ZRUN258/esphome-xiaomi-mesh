@@ -7,7 +7,7 @@ use mesh_proto::runtime_core::{
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{PyAny, PyBytes, PyDict, PyInt, PyList, PyString, PyTuple};
 use std::sync::{Mutex, MutexGuard};
 
 fn batch_err_to_py(err: impl std::fmt::Display) -> PyErr {
@@ -224,7 +224,13 @@ fn mutations_to_py(py: Python<'_>, muts: Vec<NativeMutation>) -> PyResult<PyObje
         };
         d.set_item(k_key, py_key)?;
 
-        d.set_item(k_value, mutation_val_to_py(py, m.value)?)?;
+        let py_val = match (&*m.kind, m.value) {
+            ("mesh_seg_ack" | "mesh_ind_ack", MutationValue::Bytes(bs)) => {
+                PyBytes::new_bound(py, &bs).into()
+            }
+            (_, val) => mutation_val_to_py(py, val)?,
+        };
+        d.set_item(k_value, py_val)?;
 
         let comp_ptr = m.component.as_ptr();
         let py_comp = match &last_component {
@@ -269,50 +275,65 @@ fn mutations_to_py(py: Python<'_>, muts: Vec<NativeMutation>) -> PyResult<PyObje
 }
 
 #[inline]
-fn process_adv_entry(
+fn try_ingest_exact_tuple(
     core: &mut MeshRuntimeCore,
     entry: &Bound<'_, PyAny>,
-    last_mac_obj: &mut Option<(*mut pyo3::ffi::PyObject, u64)>,
     out: &mut Vec<NativeMutation>,
-) -> PyResult<()> {
-    if let Ok(tuple) = entry.downcast::<PyTuple>() {
-        if tuple.len() != 6 {
-            return Err(PyValueError::new_err(
-                "expected 6-tuple (proxy_id, mac, rssi, svc_uuid, payload, now_ms)",
-            ));
-        }
-        let p_item = tuple.get_borrowed_item(0)?;
-        let p_id = if let Ok(s) = p_item.downcast::<PyString>() {
-            s.to_str()?
-        } else {
-            p_item.extract::<&str>()?
-        };
-        let mac_item = tuple.get_borrowed_item(1)?;
-        let mac_ptr = mac_item.as_ptr();
-        let mac_u64 = match *last_mac_obj {
-            Some((ptr, cached)) if ptr == mac_ptr => cached,
-            _ => {
-                let v = if let Ok(s) = mac_item.downcast::<PyString>() {
-                    mac_str_to_u64(s.to_str()?)
-                } else {
-                    mac_item.extract::<u64>()?
-                };
-                *last_mac_obj = Some((mac_ptr, v));
-                v
-            }
-        };
-        let rssi = tuple.get_borrowed_item(2)?.extract::<i16>()?;
-        let svc_uuid = tuple.get_borrowed_item(3)?.extract::<u16>()?;
-        let raw_item = tuple.get_borrowed_item(4)?;
-        let payload: &[u8] = if let Ok(b) = raw_item.downcast::<PyBytes>() {
-            b.as_bytes()
-        } else {
-            raw_item.extract::<&[u8]>()?
-        };
-        let now_ms = tuple.get_borrowed_item(5)?.extract::<u64>()?;
-        core.ingest_ble_adv_into(p_id, mac_u64, rssi, svc_uuid, payload, now_ms, out);
-        return Ok(());
+) -> PyResult<bool> {
+    let Ok(tuple) = entry.downcast_exact::<PyTuple>() else {
+        return Ok(false);
+    };
+    if tuple.len() != 6 {
+        return Err(PyValueError::new_err(
+            "expected 6-tuple (proxy_id, mac, rssi, svc_uuid, payload, now_ms)",
+        ));
     }
+    let p_item = tuple.get_borrowed_item(0)?;
+    let Ok(p_str) = p_item.downcast_exact::<PyString>() else {
+        return Ok(false);
+    };
+    let p_id = p_str.to_str()?;
+
+    let mac_item = tuple.get_borrowed_item(1)?;
+    let mac_u64 = if let Ok(s) = mac_item.downcast_exact::<PyString>() {
+        mac_str_to_u64(s.to_str()?)
+    } else if let Ok(i) = mac_item.downcast_exact::<PyInt>() {
+        i.extract::<u64>()?
+    } else {
+        return Ok(false);
+    };
+
+    let rssi_item = tuple.get_borrowed_item(2)?;
+    let Ok(rssi_int) = rssi_item.downcast_exact::<PyInt>() else {
+        return Ok(false);
+    };
+    let rssi = rssi_int.extract::<i16>()?;
+
+    let uuid_item = tuple.get_borrowed_item(3)?;
+    let Ok(uuid_int) = uuid_item.downcast_exact::<PyInt>() else {
+        return Ok(false);
+    };
+    let svc_uuid = uuid_int.extract::<u16>()?;
+
+    let raw_item = tuple.get_borrowed_item(4)?;
+    let Ok(raw_bytes) = raw_item.downcast_exact::<PyBytes>() else {
+        return Ok(false);
+    };
+    let payload = raw_bytes.as_bytes();
+
+    let now_item = tuple.get_borrowed_item(5)?;
+    let Ok(now_int) = now_item.downcast_exact::<PyInt>() else {
+        return Ok(false);
+    };
+    let now_ms = now_int.extract::<u64>()?;
+
+    core.ingest_ble_adv_into(p_id, mac_u64, rssi, svc_uuid, payload, now_ms, out);
+    Ok(true)
+}
+
+type ParsedAdvTuple = (String, u64, i16, u16, Vec<u8>, u64);
+
+fn extract_adv_entry(entry: &Bound<'_, PyAny>) -> PyResult<ParsedAdvTuple> {
     let (p_id, mac_any, rssi, svc_uuid, payload_any, now_ms): (
         String,
         Bound<'_, PyAny>,
@@ -326,9 +347,12 @@ fn process_adv_entry(
     } else {
         mac_any.extract::<u64>()?
     };
-    let payload = payload_any.extract::<&[u8]>()?;
-    core.ingest_ble_adv_into(&p_id, mac_u64, rssi, svc_uuid, payload, now_ms, out);
-    Ok(())
+    let payload = if let Ok(slice) = payload_any.extract::<&[u8]>() {
+        slice.to_vec()
+    } else {
+        payload_any.extract::<Vec<u8>>()?
+    };
+    Ok((p_id, mac_u64, rssi, svc_uuid, payload, now_ms))
 }
 
 #[pyclass(module = "xiaomi_mesh_native")]
@@ -338,8 +362,80 @@ pub struct MeshRuntime {
 
 impl MeshRuntime {
     #[inline]
-    fn lock_core(&self) -> MutexGuard<'_, MeshRuntimeCore> {
-        self.core.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock_core(&self) -> PyResult<MutexGuard<'_, MeshRuntimeCore>> {
+        self.core
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("MeshRuntime mutex poisoned"))
+    }
+
+    fn ingest_parsed_advs(
+        &self,
+        py: Python<'_>,
+        parsed: &[ParsedAdvTuple],
+        total_bytes: usize,
+        out: &mut Vec<NativeMutation>,
+    ) -> PyResult<()> {
+        if parsed.is_empty() {
+            return Ok(());
+        }
+        if total_bytes < 512 {
+            let mut core = self.lock_core()?;
+            for (p_id, mac_u64, rssi, svc_uuid, payload, now_ms) in parsed {
+                core.ingest_ble_adv_into(p_id, *mac_u64, *rssi, *svc_uuid, payload, *now_ms, out);
+            }
+        } else {
+            py.allow_threads(|| -> PyResult<()> {
+                let mut core = self.lock_core()?;
+                for (p_id, mac_u64, rssi, svc_uuid, payload, now_ms) in parsed {
+                    core.ingest_ble_adv_into(
+                        p_id, *mac_u64, *rssi, *svc_uuid, payload, *now_ms, out,
+                    );
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ingest_ble_adv_with_status_inner(
+        &self,
+        py: Python<'_>,
+        proxy_id: &str,
+        mac: &str,
+        rssi: i16,
+        service_uuid: u16,
+        raw_payload: &[u8],
+        now_ms: u64,
+    ) -> PyResult<(u8, Vec<NativeMutation>)> {
+        let mac_u64 = mac_str_to_u64(mac);
+        if raw_payload.len() < 512 {
+            let mut core = self.lock_core()?;
+            let muts = core.ingest_ble_adv_inner(
+                proxy_id,
+                mac_u64,
+                rssi,
+                service_uuid,
+                raw_payload,
+                now_ms,
+            );
+            Ok((core.last_ingest_status(), muts))
+        } else {
+            let p_id = proxy_id.to_string();
+            let payload = raw_payload.to_vec();
+            py.allow_threads(|| -> PyResult<_> {
+                let mut core = self.lock_core()?;
+                let muts = core.ingest_ble_adv_inner(
+                    &p_id,
+                    mac_u64,
+                    rssi,
+                    service_uuid,
+                    &payload,
+                    now_ms,
+                );
+                Ok((core.last_ingest_status(), muts))
+            })
+        }
     }
 }
 
@@ -363,7 +459,7 @@ impl MeshRuntime {
         seq: u32,
         committed_watermark: Option<u32>,
     ) -> PyResult<()> {
-        self.lock_core()
+        self.lock_core()?
             .configure(
                 net_key,
                 app_key,
@@ -376,12 +472,12 @@ impl MeshRuntime {
     }
 
     #[pyo3(signature = (block_size=DEFAULT_SEQ_BLOCK_STEP))]
-    pub fn reserve_seq_block(&self, block_size: u32) -> (u32, u32) {
-        self.lock_core().reserve_seq_block(block_size)
+    pub fn reserve_seq_block(&self, block_size: u32) -> PyResult<(u32, u32)> {
+        Ok(self.lock_core()?.reserve_seq_block(block_size))
     }
 
     pub fn commit_seq_watermark(&self, persisted_ceiling: u32) -> PyResult<u32> {
-        self.lock_core()
+        self.lock_core()?
             .commit_seq_watermark(persisted_ceiling)
             .map_err(|e| PyValueError::new_err(e.to_string()))
     }
@@ -397,31 +493,38 @@ impl MeshRuntime {
         category: &str,
         dev_key: Option<&[u8]>,
         rules: Option<Vec<(u8, u8, String, String)>>,
-    ) {
+    ) -> PyResult<()> {
         let _ = (model, category);
-        self.lock_core()
+        self.lock_core()?
             .register_mesh_device(did, pri_address, mac, dev_key, rules);
+        Ok(())
     }
 
-    pub fn unregister_mesh_device(&self, did: &str) -> bool {
-        self.lock_core().unregister_mesh_device(did)
+    pub fn unregister_mesh_device(&self, did: &str) -> PyResult<bool> {
+        Ok(self.lock_core()?.unregister_mesh_device(did))
     }
 
     #[pyo3(signature = (mac, bindkey, model=""))]
     pub fn register_mibeacon_key(&self, mac: &str, bindkey: &[u8], model: &str) -> PyResult<()> {
-        self.lock_core()
+        self.lock_core()?
             .register_mibeacon_key(mac, bindkey, model)
             .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
-    pub fn unregister_mibeacon_key(&self, mac: &str) -> bool {
-        self.lock_core().unregister_mibeacon_key(mac)
+    pub fn unregister_mibeacon_key(&self, mac: &str) -> PyResult<bool> {
+        Ok(self.lock_core()?.unregister_mibeacon_key(mac))
     }
 
     #[pyo3(signature = (proxy_id, gatt_online, adv_tx_capable=false))]
-    pub fn set_proxy_gatt_state(&self, proxy_id: &str, gatt_online: bool, adv_tx_capable: bool) {
-        self.lock_core()
+    pub fn set_proxy_gatt_state(
+        &self,
+        proxy_id: &str,
+        gatt_online: bool,
+        adv_tx_capable: bool,
+    ) -> PyResult<()> {
+        self.lock_core()?
             .set_proxy_gatt_state(proxy_id, gatt_online, adv_tx_capable);
+        Ok(())
     }
 
     #[pyo3(signature = (proxy_id, online, gatt_online, adv_tx_capable = None))]
@@ -431,21 +534,22 @@ impl MeshRuntime {
         online: bool,
         gatt_online: bool,
         adv_tx_capable: Option<bool>,
-    ) {
-        self.lock_core()
+    ) -> PyResult<()> {
+        self.lock_core()?
             .set_proxy_state(proxy_id, online, gatt_online, adv_tx_capable);
+        Ok(())
     }
 
-    pub fn remove_proxy(&self, proxy_id: &str) -> bool {
-        self.lock_core().remove_proxy(proxy_id)
+    pub fn remove_proxy(&self, proxy_id: &str) -> PyResult<bool> {
+        Ok(self.lock_core()?.remove_proxy(proxy_id))
     }
 
-    pub fn network_generation(&self) -> u64 {
-        self.lock_core().network_generation()
+    pub fn network_generation(&self) -> PyResult<u64> {
+        Ok(self.lock_core()?.network_generation())
     }
 
-    pub fn last_ingest_status(&self) -> u8 {
-        self.lock_core().last_ingest_status()
+    pub fn last_ingest_status(&self) -> PyResult<u8> {
+        Ok(self.lock_core()?.last_ingest_status())
     }
 
     #[pyo3(signature = (proxy_id, mac, rssi, service_uuid, raw_payload, now_ms=0))]
@@ -460,31 +564,40 @@ impl MeshRuntime {
         raw_payload: &[u8],
         now_ms: u64,
     ) -> PyResult<PyObject> {
-        let mac_u64 = mac_str_to_u64(mac);
-        let muts = if raw_payload.len() < 4096 {
-            self.lock_core().ingest_ble_adv_inner(
-                proxy_id,
-                mac_u64,
-                rssi,
-                service_uuid,
-                raw_payload,
-                now_ms,
-            )
-        } else {
-            let p_id = proxy_id.to_string();
-            let payload = raw_payload.to_vec();
-            py.allow_threads(|| {
-                self.lock_core().ingest_ble_adv_inner(
-                    &p_id,
-                    mac_u64,
-                    rssi,
-                    service_uuid,
-                    &payload,
-                    now_ms,
-                )
-            })
-        };
+        let (_status, muts) = self.ingest_ble_adv_with_status_inner(
+            py,
+            proxy_id,
+            mac,
+            rssi,
+            service_uuid,
+            raw_payload,
+            now_ms,
+        )?;
         mutations_to_py(py, muts)
+    }
+
+    #[pyo3(signature = (proxy_id, mac, rssi, service_uuid, raw_payload, now_ms=0))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_ble_adv_with_status(
+        &self,
+        py: Python<'_>,
+        proxy_id: &str,
+        mac: &str,
+        rssi: i16,
+        service_uuid: u16,
+        raw_payload: &[u8],
+        now_ms: u64,
+    ) -> PyResult<(u8, PyObject)> {
+        let (status, muts) = self.ingest_ble_adv_with_status_inner(
+            py,
+            proxy_id,
+            mac,
+            rssi,
+            service_uuid,
+            raw_payload,
+            now_ms,
+        )?;
+        Ok((status, mutations_to_py(py, muts)?))
     }
 
     pub fn ingest_ble_adv_batch(
@@ -492,93 +605,79 @@ impl MeshRuntime {
         py: Python<'_>,
         items: &Bound<'_, PyAny>,
     ) -> PyResult<PyObject> {
-        // Zero-copy fast path for list/tuple of 6-tuples (avoids 40k String/Vec heap allocs)
-        if let Ok(list) = items.downcast::<PyList>() {
-            let mut out = Vec::with_capacity(list.len().min(65536));
-            let mut last_mac_obj = None;
-            let mut core = self.lock_core();
-            for entry in list.iter() {
-                process_adv_entry(&mut core, &entry, &mut last_mac_obj, &mut out)?;
+        // Zero-copy fast path for exact list/tuple of exact 6-tuples with exact CPython primitives.
+        // Never calls arbitrary Python extract() while holding Mutex; falls back to pre-extracting
+        // before locking if any element is not an exact CPython primitive.
+        if let Ok(list) = items.downcast_exact::<PyList>() {
+            let n = list.len();
+            let mut out = Vec::with_capacity(n.min(65536));
+            let mut fallback_from: Option<usize> = None;
+            {
+                let mut core = self.lock_core()?;
+                for (idx, entry) in list.iter().enumerate() {
+                    if !try_ingest_exact_tuple(&mut core, &entry, &mut out)? {
+                        fallback_from = Some(idx);
+                        break;
+                    }
+                }
             }
-            drop(core);
+            if let Some(start_idx) = fallback_from {
+                let mut parsed = Vec::with_capacity(n.saturating_sub(start_idx));
+                let mut total_bytes = 0usize;
+                for idx in start_idx..n {
+                    let item = list.get_item(idx)?;
+                    let row = extract_adv_entry(&item)?;
+                    total_bytes += row.4.len();
+                    parsed.push(row);
+                }
+                self.ingest_parsed_advs(py, &parsed, total_bytes, &mut out)?;
+            }
             return mutations_to_py(py, out);
         }
 
-        if let Ok(tup) = items.downcast::<PyTuple>() {
-            let mut out = Vec::with_capacity(tup.len().min(65536));
-            let mut last_mac_obj = None;
-            let mut core = self.lock_core();
-            for entry in tup.iter() {
-                process_adv_entry(&mut core, &entry, &mut last_mac_obj, &mut out)?;
+        if let Ok(tup) = items.downcast_exact::<PyTuple>() {
+            let n = tup.len();
+            let mut out = Vec::with_capacity(n.min(65536));
+            let mut fallback_from: Option<usize> = None;
+            {
+                let mut core = self.lock_core()?;
+                for (idx, entry) in tup.iter().enumerate() {
+                    if !try_ingest_exact_tuple(&mut core, &entry, &mut out)? {
+                        fallback_from = Some(idx);
+                        break;
+                    }
+                }
             }
-            drop(core);
+            if let Some(start_idx) = fallback_from {
+                let mut parsed = Vec::with_capacity(n.saturating_sub(start_idx));
+                let mut total_bytes = 0usize;
+                for idx in start_idx..n {
+                    let item = tup.get_borrowed_item(idx)?;
+                    let row = extract_adv_entry(&item)?;
+                    total_bytes += row.4.len();
+                    parsed.push(row);
+                }
+                self.ingest_parsed_advs(py, &parsed, total_bytes, &mut out)?;
+            }
             return mutations_to_py(py, out);
         }
 
         // General iterable fallback: drain before acquiring core lock
         let iter = items.iter()?;
-        let mut parsed: Vec<(String, u64, i16, u16, Vec<u8>, u64)> = Vec::new();
+        let mut parsed: Vec<ParsedAdvTuple> = Vec::new();
         if let Ok(len_hint) = items.len() {
             parsed.reserve(len_hint);
         }
         let mut total_bytes = 0usize;
         for entry in iter {
             let entry = entry?;
-            let (p_id, mac_any, rssi, svc_uuid, payload_any, now_ms): (
-                String,
-                Bound<'_, PyAny>,
-                i16,
-                u16,
-                Bound<'_, PyAny>,
-                u64,
-            ) = entry.extract()?;
-            let mac_u64 = if let Ok(s) = mac_any.downcast::<PyString>() {
-                mac_str_to_u64(s.to_str()?)
-            } else {
-                mac_any.extract::<u64>()?
-            };
-            let payload = if let Ok(slice) = payload_any.extract::<&[u8]>() {
-                slice.to_vec()
-            } else {
-                payload_any.extract::<Vec<u8>>()?
-            };
-            total_bytes += payload.len();
-            parsed.push((p_id, mac_u64, rssi, svc_uuid, payload, now_ms));
+            let row = extract_adv_entry(&entry)?;
+            total_bytes += row.4.len();
+            parsed.push(row);
         }
-        let muts = if total_bytes < 4096 {
-            let mut core = self.lock_core();
-            let mut out = Vec::new();
-            for (p_id, mac_u64, rssi, svc_uuid, payload, now_ms) in &parsed {
-                core.ingest_ble_adv_into(
-                    p_id,
-                    *mac_u64,
-                    *rssi,
-                    *svc_uuid,
-                    payload,
-                    *now_ms,
-                    &mut out,
-                );
-            }
-            out
-        } else {
-            py.allow_threads(|| {
-                let mut core = self.lock_core();
-                let mut out = Vec::new();
-                for (p_id, mac_u64, rssi, svc_uuid, payload, now_ms) in &parsed {
-                    core.ingest_ble_adv_into(
-                        p_id,
-                        *mac_u64,
-                        *rssi,
-                        *svc_uuid,
-                        payload,
-                        *now_ms,
-                        &mut out,
-                    );
-                }
-                out
-            })
-        };
-        mutations_to_py(py, muts)
+        let mut out = Vec::new();
+        self.ingest_parsed_advs(py, &parsed, total_bytes, &mut out)?;
+        mutations_to_py(py, out)
     }
 
     #[pyo3(signature = (proxy_id, payload, now_ms=0))]
@@ -589,16 +688,17 @@ impl MeshRuntime {
         payload: &[u8],
         now_ms: u64,
     ) -> PyResult<PyObject> {
-        let muts = if payload.len() < 4096 {
-            self.lock_core()
+        let muts = if payload.len() < 512 {
+            self.lock_core()?
                 .ingest_esphome_raw_adv_batch(proxy_id, payload, now_ms)
         } else {
             let p_id = proxy_id.to_string();
             let buf = payload.to_vec();
-            py.allow_threads(|| {
-                self.lock_core()
-                    .ingest_esphome_raw_adv_batch(&p_id, &buf, now_ms)
-            })
+            py.allow_threads(|| -> PyResult<_> {
+                Ok(self
+                    .lock_core()?
+                    .ingest_esphome_raw_adv_batch(&p_id, &buf, now_ms))
+            })?
         };
         mutations_to_py(py, muts)
     }
@@ -674,7 +774,7 @@ impl MeshRuntime {
             }
         };
 
-        let mut core = self.lock_core();
+        let mut core = self.lock_core()?;
         if force_flush {
             if !core.coalesce.is_empty() {
                 core.coalesce
@@ -720,7 +820,7 @@ impl MeshRuntime {
         interval_ms: u16,
     ) -> PyResult<PyObject> {
         let batches = self
-            .lock_core()
+            .lock_core()?
             .flush_coalesced(now_ms, repeat, interval_ms)
             .map_err(batch_err_to_py)?;
         let out = PyList::empty_bound(py);
@@ -736,17 +836,18 @@ impl MeshRuntime {
         mac_or_did: &str,
         current_proxy: Option<&str>,
         hysteresis_db: i16,
-    ) -> Option<String> {
-        self.lock_core()
-            .resolve_nearest_proxy(mac_or_did, current_proxy, hysteresis_db)
+    ) -> PyResult<Option<String>> {
+        Ok(self
+            .lock_core()?
+            .resolve_nearest_proxy(mac_or_did, current_proxy, hysteresis_db))
     }
 
-    pub fn proxy_rssi_map(&self, mac_or_did: &str) -> BTreeMapWrapper {
-        BTreeMapWrapper(self.lock_core().proxy_rssi_map(mac_or_did))
+    pub fn proxy_rssi_map(&self, mac_or_did: &str) -> PyResult<BTreeMapWrapper> {
+        Ok(BTreeMapWrapper(self.lock_core()?.proxy_rssi_map(mac_or_did)))
     }
 
     pub fn diagnostics_snapshot(&self, py: Python<'_>) -> PyResult<PyObject> {
-        let diag = self.lock_core().diagnostics();
+        let diag = self.lock_core()?.diagnostics();
         let cat_counts = catalog_store::counts();
         let cat_stats = catalog_store::stats();
         let d = PyDict::new_bound(py);
