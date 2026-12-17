@@ -982,6 +982,125 @@ class TestRustCoreEndToEnd(unittest.IsolatedAsyncioTestCase):
         finally:
             _restore_modules(saved)
 
+    async def test_sig_light_transition_and_rt_status2_recovery(self) -> None:
+        """Issue #9: 0x2A ingest preserves transition targets and recovers diverged 8204 states."""
+        from types import SimpleNamespace
+
+        load_native()
+        nk = bytes.fromhex(_GOLDEN["mesh"]["net_key"])
+        ak = bytes.fromhex(_GOLDEN["mesh"]["app_key"])
+        saved, _store_backend = _install_ha_stubs()
+        try:
+            cc = importlib.import_module("custom_components.esphome_xiaomi_mesh")
+            const = importlib.import_module("custom_components.esphome_xiaomi_mesh.const")
+            mc = importlib.import_module("custom_components.esphome_xiaomi_mesh.mesh._mesh_crypto")
+            ha_ce = sys.modules["homeassistant.config_entries"]
+
+            hass = _FakeHass(asyncio.get_running_loop())
+            entry = ha_ce.ConfigEntry(
+                "entry_issue9_sig",
+                {
+                    const.CONF_NET_KEY: nk.hex(),
+                    const.CONF_APP_KEY: ak.hex(),
+                    const.CONF_IV_INDEX: 0,
+                    const.CONF_UNICAST_ADDRESS: 0x7E88,
+                    const.CONF_DEVICES: [
+                        {
+                            "did": "wy0c15_1",
+                            "name": "Pendant Light",
+                            "mac": "AA:BB:CC:22:33:55",
+                            "pri_address": 0x0026,
+                            "ele_num": 2,
+                            "category": "cct_light",
+                            "proto": "sig",
+                        }
+                    ],
+                },
+            )
+            entry.version = 1
+            hass.register_entry(entry)
+            self.assertTrue(await cc.async_setup_entry(hass, entry))
+            try:
+                coord = entry.runtime_data
+                dev = coord.mesh.devices_by_did["wy0c15_1"]
+
+                elem0 = mc.MeshEngine()
+                elem1 = mc.MeshEngine()
+                elem0.configure(net_key_hex=nk.hex(), app_key_hex=ak.hex(), iv_index=0, unicast_address=0x0026)
+                elem1.configure(net_key_hex=nk.hex(), app_key_hex=ak.hex(), iv_index=0, unicast_address=0x0027)
+
+                def _feed_adv(net_pdu: bytes) -> None:
+                    raw_ad = bytes([len(net_pdu) + 1, 0x2A]) + net_pdu
+                    coord._ingest_ha_service_info(
+                        SimpleNamespace(
+                            address="AA:BB:CC:22:33:55",
+                            rssi=-50,
+                            service_data={},
+                            service_uuids=[],
+                            manufacturer_data={},
+                            raw=raw_ad,
+                            source="esp_proxy",
+                            connectable=False,
+                            name="",
+                        ),
+                        include_raw=True,
+                    )
+
+                # 1. 0x8260 CTL Status from elem0 (present=32768/4021K, target=65535/3000K, rem=5) -> stores target 100% & 3000K
+                ctl_pdu = elem0.build_network_pdus_for_access(
+                    0xC000, mc.OP_CTL_STATUS + struct.pack("<HHHHB", 32768, 4021, 65535, 3000, 5)
+                )[0]
+                _feed_adv(ctl_pdu)
+                self.assertEqual(dev.last_values.get((2, 2)), 100)
+                self.assertEqual(dev.last_values.get((2, 3)), 3000)
+
+                # 2. 0x8266 CTL Temp Status from elem1 (present=3000K, target=5000K, rem=5) -> stores target 5000K
+                ct_pdu = elem1.build_network_pdus_for_access(
+                    0xC000, mc.OP_CTL_TEMP_STATUS + struct.pack("<HhHhB", 3000, 0, 5000, 0, 5)
+                )[0]
+                _feed_adv(ct_pdu)
+                self.assertEqual(dev.last_values.get((2, 3)), 5000)
+
+                # 3. 0x824E 0xFFFF -> 100%, followed by spurious 0x0064 -> stays 100%
+                l_hi = elem0.build_network_pdus_for_access(0xC000, mc.OP_LIGHTNESS_STATUS + struct.pack("<H", 65535))[0]
+                l_tiny = elem0.build_network_pdus_for_access(0xC000, mc.OP_LIGHTNESS_STATUS + struct.pack("<H", 100))[0]
+                _feed_adv(l_hi)
+                _feed_adv(l_tiny)
+                self.assertEqual(dev.last_values.get((2, 2)), 100)
+
+                # 4. 0x8204 transition-on (present=0, target=1, rem=5) while Rust & Python start False (rt_status == 2)
+                on_false = elem0.build_network_pdus_for_access(0xC000, mc.OP_GEN_ONOFF_STATUS + b"\x00")[0]
+                _feed_adv(on_false)
+                self.assertIs(dev.last_values.get((2, 1)), False)
+                on_fade = elem0.build_network_pdus_for_access(0xC000, mc.OP_GEN_ONOFF_STATUS + b"\x00\x01\x05")[0]
+                _feed_adv(on_fade)
+                self.assertIs(dev.last_values.get((2, 1)), True)
+
+                # 5. Steady-state 8204 01 dedups redundant notify; diverged Python state recovers cleanly
+                notifs: list[str] = []
+                coord.async_add_listener(lambda: notifs.append("wy0c15_1"), did="wy0c15_1")
+
+                on_pdu1 = elem0.build_network_pdus_for_access(0xC000, mc.OP_GEN_ONOFF_STATUS + b"\x01")[0]
+                _feed_adv(on_pdu1)
+                self.assertIs(dev.last_values.get((2, 1)), True)
+
+                notifs.clear()
+                on_pdu2 = elem0.build_network_pdus_for_access(0xC000, mc.OP_GEN_ONOFF_STATUS + b"\x01")[0]
+                _feed_adv(on_pdu2)
+                self.assertEqual(notifs, [])
+
+                # Simulate Python rollback/optimistic mismatch while Rust keeps last_props[(2, 1)] == True
+                dev.last_values[(2, 1)] = False
+                notifs.clear()
+                on_pdu3 = elem0.build_network_pdus_for_access(0xC000, mc.OP_GEN_ONOFF_STATUS + b"\x01")[0]
+                _feed_adv(on_pdu3)
+                self.assertIs(dev.last_values.get((2, 1)), True)
+                self.assertEqual(notifs, ["wy0c15_1"])
+            finally:
+                await cc.async_unload_entry(hass, entry)
+        finally:
+            _restore_modules(saved)
+
 
 if __name__ == "__main__":
     unittest.main()

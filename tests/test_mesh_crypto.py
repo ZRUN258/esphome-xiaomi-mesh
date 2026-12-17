@@ -1262,6 +1262,70 @@ class TestAsyncCommandVerifier(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(verifier.stats["recovered"], 1)
         verifier.clear()
 
+    def test_sig_lightness_ignores_spurious_tiny_values_after_u16(self) -> None:
+        """Issue #9: spurious 0x824E values 1..100 must not overwrite higher brightness."""
+        from xiaomi_mesh.mesh_crypto import OP_LIGHTNESS_STATUS
+
+        nk = "00112233445566778899aabbccddeeff"
+        ak = "ffeeddccbbaa99887766554433221100"
+        ctrl = MeshEngine()
+        elem = MeshEngine()
+        ctrl.configure(net_key_hex=nk, app_key_hex=ak, iv_index=0, unicast_address=0x7E88)
+        elem.configure(net_key_hex=nk, app_key_hex=ak, iv_index=0, unicast_address=0x001D)
+
+        dev = MeshDevice(
+            did="wy0a01_spot",
+            name="Sofa Spot",
+            pri_address=0x001D,
+            ele_num=1,
+            category="cct_light",
+            proto="sig",
+            model="trzn.light.wy0a01",
+            saved=True,
+        )
+        dev.learned_rules[(2, 2)] = MeshSpecRule(
+            siid=2, piid=2, fmt="uint8", index=0, notify="824E", name="brightness"
+        )
+        ctrl.register_device(dev)
+
+        def _recv_824e(raw_u16: int, dst: int = 0xFFFF) -> list[dict]:
+            pdu = elem.build_network_pdus_for_access(dst, OP_LIGHTNESS_STATUS + struct.pack("<H", raw_u16))[0]
+            evt = ctrl.ingest_adv_mesh_pdu(pdu)[0]
+            _, props, _ = ctrl.resolve_decoded_event(evt, 100.0)
+            return props
+
+        # Fresh device with no prior brightness initializes from 0x0064 (100 -> 1%)
+        props_init = _recv_824e(100)
+        self.assertEqual(dev.last_values[(2, 2)], 1)
+        self.assertEqual(props_init[0]["value"], 1)
+
+        # Standard 16-bit reply 0xFFFF (65535 -> 100%), then spurious 0x0064 (both group & unicast)
+        _recv_824e(65535)
+        self.assertEqual(dev.last_values[(2, 2)], 100)
+        self.assertEqual(_recv_824e(100, dst=0xFFFF), [])
+        self.assertEqual(_recv_824e(100, dst=0x7E88), [])
+        self.assertEqual(dev.last_values[(2, 2)], 100)
+
+        # 50% (0x8000 = 32768), then spurious 0x0001 (1)
+        _recv_824e(32768)
+        self.assertEqual(dev.last_values[(2, 2)], 50)
+        self.assertEqual(_recv_824e(1, dst=0xFFFF), [])
+        self.assertEqual(_recv_824e(1, dst=0x7E88), [])
+        self.assertEqual(dev.last_values[(2, 2)], 50)
+
+        # Cold-start state restored to 50%: unsolicited broadcast 0x0001 is ignored
+        ctrl._sig_lightness_u16_seen.clear()
+        self.assertEqual(_recv_824e(1, dst=0xFFFF), [])
+        self.assertEqual(dev.last_values[(2, 2)], 50)
+
+        # Legitimate 1% (0x028F = 655 > 100) and off (0x0000 = 0) apply normally
+        props_1pct = _recv_824e(655)
+        self.assertEqual(dev.last_values[(2, 2)], 1)
+        self.assertEqual(props_1pct[0]["value"], 1)
+        props_off = _recv_824e(0)
+        self.assertEqual(dev.last_values[(2, 2)], 0)
+        self.assertEqual(props_off[0]["value"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1103,6 +1103,7 @@ class MeshEngine:
         "_replay",
         "_sar",
         "_segs",
+        "_sig_lightness_u16_seen",
         "_tid",
         "_tx_segs",
         "_unprov_seen_ts",
@@ -1194,6 +1195,7 @@ class MeshEngine:
         self._node_id_probe_ts: collections.OrderedDict[str, float] = collections.OrderedDict()
         self._node_id_miss_cache: collections.OrderedDict[bytes, None] = collections.OrderedDict()
         self._raw_adv_dedup: collections.OrderedDict[bytes, tuple[int, int]] = collections.OrderedDict()
+        self._sig_lightness_u16_seen: set[tuple[str, int, int]] = set()
         self._registered_seen_ts: collections.OrderedDict[str, float] = collections.OrderedDict()
         self._unprov_seen_ts: collections.OrderedDict[str, float] = collections.OrderedDict()
         self._replay: collections.OrderedDict[int, tuple[int, int]] = collections.OrderedDict()  # src -> (iv_index, max_seq_auth)
@@ -2797,6 +2799,7 @@ class MeshEngine:
             is_lightness: bool = False,
             write_value: bool = True,
             preserve_nonzero_index: bool = False,
+            has_target: bool = False,
         ) -> None:
             nonlocal meta_changed
             notify_u = notify.upper()
@@ -2832,11 +2835,28 @@ class MeshEngine:
                     if cur_rule is not None and cur_rule.notify == notify_u and cur_rule.index > 0:
                         eff_idx = cur_rule.index
                 _ensure_learned_rule((s_id, p_id), s_id, p_id, fmt, eff_idx, notify_u, name)
-            eff_val = (
-                _lightness_to_spec(int(raw_val or 0), rule.fmt if rule is not None else fmt)  # type: ignore[arg-type]
-                if is_lightness
-                else raw_val
-            )
+            eff_fmt = rule.fmt if rule is not None else fmt
+            if is_lightness:
+                raw_int = int(raw_val or 0)  # type: ignore[arg-type]
+                if eff_fmt in ("uint8", ""):
+                    lkey = (dev.did, s_id, p_id)
+                    if raw_int > 100:
+                        self._sig_lightness_u16_seen.add(lkey)
+                    elif kind == "lightness_status" and not has_target and 1 <= raw_int <= 100:
+                        prev_val = dev.last_values.get((s_id, p_id))
+                        has_higher_prev = (
+                            isinstance(prev_val, (int, float))
+                            and not isinstance(prev_val, bool)
+                            and prev_val > 1
+                        )
+                        if has_higher_prev and (
+                            lkey in self._sig_lightness_u16_seen
+                            or evt.get("dst") != self.unicast_address
+                        ):
+                            return
+                eff_val = _lightness_to_spec(raw_int, eff_fmt)
+            else:
+                eff_val = raw_val
             if write_value or (s_id, p_id) not in dev.last_values:
                 dev.last_values[(s_id, p_id)] = eff_val
             props.append({"did": dev.did, "siid": s_id, "piid": p_id, "value": dev.last_values[(s_id, p_id)], "src": src})
@@ -2952,7 +2972,7 @@ class MeshEngine:
                 meta_changed = True
             has_target = (int(evt.get("remaining_time") or 0) & 0x3F) > 0 and "target_lightness" in evt
             eff_l = evt["target_lightness"] if has_target else evt.get("present_lightness")
-            _apply_sig_prop("824E", 2, "uint8", "brightness", eff_l, is_lightness=True)
+            _apply_sig_prop("824E", 2, "uint8", "brightness", eff_l, is_lightness=True, has_target=has_target)
         elif kind == "ctl_temp_status":
             if not dev.saved and dev.category in ("switch", "light"):
                 dev.category = "cct_light"
@@ -2967,7 +2987,15 @@ class MeshEngine:
             has_rem = (int(evt.get("remaining_time") or 0) & 0x3F) > 0
             eff_l = evt["target_lightness"] if (has_rem and "target_lightness" in evt) else evt.get("present_lightness")
             eff_ct = int((evt["target_temperature"] if (has_rem and "target_temperature" in evt) else evt.get("present_temperature")) or 0)
-            _apply_sig_prop("824E", 2, "uint8", "brightness", eff_l, is_lightness=True)
+            _apply_sig_prop(
+                "824E",
+                2,
+                "uint8",
+                "brightness",
+                eff_l,
+                is_lightness=True,
+                has_target=has_rem and "target_lightness" in evt,
+            )
             _apply_sig_prop(
                 "8266",
                 3,

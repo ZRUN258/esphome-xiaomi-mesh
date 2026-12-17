@@ -2717,6 +2717,14 @@ class XiaomiMeshCoordinator:
                         self._schedule_runtime_save(force=True)
                 if mesh_pdus:
                     changed_dids: dict[str, bool] = {}
+                    _sig_full_decode_kinds = (
+                        "sig",
+                        "lightness_status",
+                        "ctl_status",
+                        "ctl_temp_status",
+                        "light_hsl_status",
+                        "gen_level_status",
+                    )
                     for net_pdu in mesh_pdus:
                         rt_muts: Any = ()
                         rt_status = 0
@@ -2729,7 +2737,14 @@ class XiaomiMeshCoordinator:
                                 bytes(net_pdu),
                                 int(now * 1000.0),
                             )
-                        if rt_muts and self._apply_runtime_mesh_mutations(rt_muts, now, changed_dids):
+                        # Rust `MeshRuntime` strips SIG transition targets/remaining_time and `src`/`dst`,
+                        # so re-decode unsegmented SIG status frames via `ingest_adv_mesh_pdu`.
+                        defer_sig_to_mesh = bool(
+                            rt_muts
+                            and not any(m.get("kind") in ("mesh_seg_ack", "mesh_ind_ack") for m in rt_muts)
+                            and any(m.get("kind") in _sig_full_decode_kinds for m in rt_muts)
+                        )
+                        if rt_muts and not defer_sig_to_mesh and self._apply_runtime_mesh_mutations(rt_muts, now, changed_dids):
                             self.mesh.rx_adv_pdus += 1
                             self.mesh.rx_adv_decrypted += 1
                             should_watch = True
@@ -2739,11 +2754,6 @@ class XiaomiMeshCoordinator:
                             if (net_pdu[0] & 0x7F) != (self.mesh.nid & 0x7F):
                                 self.mesh.rx_adv_foreign_nid += 1
                             continue
-                        if rt_status == 2 and not self._cmd_verifier.pending:
-                            self.mesh.rx_adv_pdus += 1
-                            self.mesh.rx_adv_decrypted += 1
-                            should_watch = True
-                            continue
                         if rt_status == 5:
                             self.mesh.rx_adv_pdus += 1
                             should_watch = True
@@ -2751,6 +2761,11 @@ class XiaomiMeshCoordinator:
                         decoded_evts = self.mesh.ingest_adv_mesh_pdu(net_pdu)
                         if decoded_evts:
                             should_watch = True
+                        elif defer_sig_to_mesh and self.mesh.last_adv_dedup_hit is None:
+                            if self._apply_runtime_mesh_mutations(rt_muts, now, changed_dids):
+                                self.mesh.rx_adv_decrypted += 1
+                                should_watch = True
+                            continue
                         for evt in decoded_evts:
                             src = evt.get("src")
                             ttl = int(evt.get("ttl", 0))
@@ -2762,8 +2777,17 @@ class XiaomiMeshCoordinator:
                                     evt["adv_rssi"] = rssi
                                     evt.setdefault("bearer", "ha_adv_0x2a")
                                     evt.setdefault("proxy", ha_source)
+                            prev_vals: dict[tuple[int, int], Any] | None = None
+                            if rt_status == 2 and not self._cmd_verifier.pending and isinstance(src, int):
+                                pe = self.mesh.addr_to_dev.get(src)
+                                if pe is not None:
+                                    prev_vals = dict(pe[0].last_values)
                             ok_evt, did_evt, disc_evt = self._apply_resolved_event_did_info(evt, now)
                             if ok_evt and did_evt:
+                                if prev_vals is not None and not disc_evt:
+                                    cur_dev = self.mesh.devices_by_did.get(did_evt)
+                                    if cur_dev is not None and cur_dev.last_values == prev_vals:
+                                        continue
                                 changed_dids[did_evt] = changed_dids.get(did_evt, False) or disc_evt
                     for changed_did, need_disc in changed_dids.items():
                         self._notify_listeners(did=changed_did, discover=need_disc)
