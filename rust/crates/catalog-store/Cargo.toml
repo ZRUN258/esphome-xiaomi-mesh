@@ -12,7 +12,7 @@ serde_json.workspace = true
 
 [build-dependencies]
 anyhow = "1"
-catalog-engine = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "a58049d5811f8c47ac6a8569f4aefc4a6ff93c62", default-features = false, features = ["builder", "spec-extract"] }
+catalog-engine = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "a3050f35b5e39bc8053a0b194f1159c482675e47", default-features = false, features = ["builder", "spec-extract"] }
 flate2.workspace = true
 serde.workspace = true
 serde_json.workspace = true

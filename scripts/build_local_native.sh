@@ -11,7 +11,7 @@ NATIVE_DIR="${ROOT_DIR}/custom_components/esphome_xiaomi_mesh/_native"
 if [[ -z "${PYO3_PYTHON:-}" ]]; then
   for cand in \
     "/Volumes/PhotoVault/ai-offload/unihome/.venv/bin/python" \
-    "/Users/a0000/venvs/shared/bin/python" \
+    "${HOME}/venvs/shared/bin/python" \
     "$(command -v python3.12 2>/dev/null || true)" \
     "$(command -v python3 2>/dev/null || true)"
   do

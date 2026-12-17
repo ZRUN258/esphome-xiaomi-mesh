@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.5] - 2026-12-17
+
+### Added & Improved
+- **底层共享内核升级至 `smarthome-core@a3050f3`**：同步 `catalog-engine`、`mesh-core`、`mesh-proto` 与 `xiaomi-cloud-auth` 的并发与 UTF-8 安全加固、Cargo Feature 剪枝、`Rc4Keystream::apply_advance`，以及 Round 3/4 审计修复。
+- **自动化发布说明与版本对齐**：引入 `CHANGELOG.md` 并在 GitHub Release 自动附带更新日志（`4eb3591`）；统一集成 `manifest.json`、HAOS 加载项与 Rust Workspace 版本至 `1.1.5`。
+
+### Fixed
+- **SIG Mesh 调光过渡与异常亮度过滤（#10）**：在 `0x2A` 状态回流时保留过渡目标状态，并过滤异常极小的 `0x824E` 亮度上报值（`9f7f618`）。
+- **MiBeacon / Mesh 安全加固**：在底层 `mesh-core` 与 `mesh-proto` `runtime_core` 中拒绝无对象载荷的加密帧与未展开或原始切片形式的占位 `bindkey` / `beaconkey`，加固 RPL/SAR 防重放与 `IV=0` 校验。
+
 ## [1.1.4] - 2026-12-16
 
 ### Added & Improved

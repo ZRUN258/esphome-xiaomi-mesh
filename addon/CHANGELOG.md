@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.5
+
+- 底层共享内核升级至 `smarthome-core@a3050f3`（并发/UTF-8 加固、`Rc4Keystream::apply_advance`、RPL/SAR/`IV=0` 校验、无对象载荷加密帧及原始占位 `beaconkey` 拦截与 Round 3/4 审计修复）。
+- 修复 SIG Mesh `0x2A` 过渡目标状态保留与异常极小 `0x824E` 值过滤（#10），并对齐版本至 `1.1.5`。
+
 ## 1.1.4
 
 - 底层共享内核升级至 `smarthome-core@a58049d`（加固 TLS、RPL 防重放、SAR 分片重组、HCI-tap 与零拷贝流解码）。
