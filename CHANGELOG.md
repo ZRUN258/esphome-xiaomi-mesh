@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.6] - 2026-12-18
+
+### Fixed
+- **SIG Mesh `0..100` 亮度刻度兼容（#9 / #11）**：针对 `lemesh.light.wy0c09`、`lemesh.light.wy0c15`、`lemesh.light.wy0d02`、`trzn.light.wy0a01` 及同构分组，`0x824C`/`0x824D`/`0x824E`/`0x825F`/`0x8260` 亮度直接按 `0..100` 编解码（`0x8277`/`0x8278` HSL 仍保持 16 位 `0..65535`），避免发送 `16384` 等 16 位值在约 6 秒后被灯具固件规整回 `1%`；同时收紧运行时 `0..100` 自动识别（15 秒回显窗口 + `u16_seen` 保护 + 异常 16 位回升自动回退）并在 `MeshDevice` 与协调器存储中持久化 `sig_lightness_scale`。
+- **Mesh 收发与过滤 Debug 日志**：开启 `debug` 日志后输出 `Mesh TX` / `Mesh RX`、异常小 `0x824E`/`0x8260` 过滤与 `0..100` 自动识别/回退日志。
+
+### Changed
+- **BLE Mesh 目录同步（`miot-catalog@996ec56`）**：更新 `rust/assets/miot_mesh_catalog.json.gz` 中 7 个型号的 URN v2 升级记录（`kjy.light.wy0a03`、`linp.switch.qh1db1`/`db2`/`db4`、`manew.light.wy0a01`、`vidon.avamp.wd2`、`wlg.light.wy0a04`）。
+
 ## [1.1.5] - 2026-12-17
 
 ### Added & Improved

@@ -757,7 +757,7 @@
       ],
       [
         "manew.light.wy0a01",
-        "urn:miot-spec-v2:device:light:0000A001:manew-wy0a01:1:0000C802"
+        "urn:miot-spec-v2:device:light:0000A001:manew-wy0a01:2:0000C802"
       ],
       [
         "melion.switch.sw1a01",
@@ -913,7 +913,7 @@
       ],
       [
         "wlg.light.wy0a04",
-        "urn:miot-spec-v2:device:light:0000A001:wlg-wy0a04:1:0000C802"
+        "urn:miot-spec-v2:device:light:0000A001:wlg-wy0a04:2:0000C802"
       ],
       [
         "xhl.light.wy0a01",

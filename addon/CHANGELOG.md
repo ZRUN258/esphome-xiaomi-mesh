@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.6
+
+- 修复 SIG Mesh `0..100` 百分比刻度灯具（`lemesh.light.wy0c09`/`wy0c15`/`wy0d02`、`trzn.light.wy0a01`）调光后约 6 秒跌回 `1%` 问题，收紧并持久化运行时 `0..100` 识别与异常回退（#9 / #11），补充 `Mesh TX` / `Mesh RX` 与过滤调试日志。
+- 同步 `miot-catalog@996ec56` 7 个 BLE Mesh 型号 URN v2 更新。
+
 ## 1.1.5
 
 - 底层共享内核升级至 `smarthome-core@a3050f3`（并发/UTF-8 加固、`Rc4Keystream::apply_advance`、RPL/SAR/`IV=0` 校验、无对象载荷加密帧及原始占位 `beaconkey` 拦截与 Round 3/4 审计修复）。
