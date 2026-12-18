@@ -1263,7 +1263,7 @@ class TestAsyncCommandVerifier(unittest.IsolatedAsyncioTestCase):
         verifier.clear()
 
     def test_sig_lightness_ignores_spurious_tiny_values_after_u16(self) -> None:
-        """Issue #9: spurious 0x824E values 1..100 must not overwrite higher brightness."""
+        """Issue #9: spurious 0x824E values 1..100 must not overwrite higher brightness on 16-bit SIG lights."""
         from xiaomi_mesh.mesh_crypto import OP_LIGHTNESS_STATUS
 
         nk = "00112233445566778899aabbccddeeff"
@@ -1274,13 +1274,13 @@ class TestAsyncCommandVerifier(unittest.IsolatedAsyncioTestCase):
         elem.configure(net_key_hex=nk, app_key_hex=ak, iv_index=0, unicast_address=0x001D)
 
         dev = MeshDevice(
-            did="wy0a01_spot",
-            name="Sofa Spot",
+            did="sig_u16_spot",
+            name="Standard SIG Spot",
             pri_address=0x001D,
             ele_num=1,
             category="cct_light",
             proto="sig",
-            model="trzn.light.wy0a01",
+            model="yeelink.light.light3",
             saved=True,
         )
         dev.learned_rules[(2, 2)] = MeshSpecRule(
@@ -1302,7 +1302,9 @@ class TestAsyncCommandVerifier(unittest.IsolatedAsyncioTestCase):
         # Standard 16-bit reply 0xFFFF (65535 -> 100%), then spurious 0x0064 (both group & unicast)
         _recv_824e(65535)
         self.assertEqual(dev.last_values[(2, 2)], 100)
-        self.assertEqual(_recv_824e(100, dst=0xFFFF), [])
+        with self.assertLogs("xiaomi_mesh.mesh_crypto", level="DEBUG") as cm:
+            self.assertEqual(_recv_824e(100, dst=0xFFFF), [])
+        self.assertTrue(any("Ignoring spurious tiny 0x824E/0x8260 lightness=100" in m for m in cm.output))
         self.assertEqual(_recv_824e(100, dst=0x7E88), [])
         self.assertEqual(dev.last_values[(2, 2)], 100)
 
@@ -1325,6 +1327,267 @@ class TestAsyncCommandVerifier(unittest.IsolatedAsyncioTestCase):
         props_off = _recv_824e(0)
         self.assertEqual(dev.last_values[(2, 2)], 0)
         self.assertEqual(props_off[0]["value"], 0)
+
+    def test_sig_lightness_pct_scale_models_and_auto_detect(self) -> None:
+        """Issue #9 follow-up: lemesh/trzn 0..100 SIG lights send & decode 0..100 directly."""
+        from xiaomi_mesh.mesh_crypto import (
+            OP_CTL_STATUS,
+            OP_LIGHT_HSL_SET_UNACK,
+            OP_LIGHT_HSL_STATUS,
+            OP_LIGHTNESS_SET,
+            OP_LIGHTNESS_SET_UNACK,
+            OP_LIGHTNESS_STATUS,
+            decrypt_access_payload,
+            decrypt_network_pdu,
+        )
+
+        nk = "00112233445566778899aabbccddeeff"
+        ak = "ffeeddccbbaa99887766554433221100"
+        ctrl = MeshEngine()
+        elem_lemesh = MeshEngine()
+        elem_custom = MeshEngine()
+        elem_other = MeshEngine()
+        ctrl.configure(net_key_hex=nk, app_key_hex=ak, iv_index=0, unicast_address=0x7E88)
+        elem_lemesh.configure(net_key_hex=nk, app_key_hex=ak, iv_index=0, unicast_address=0x0026)
+        elem_custom.configure(net_key_hex=nk, app_key_hex=ak, iv_index=0, unicast_address=0x0030)
+        elem_other.configure(net_key_hex=nk, app_key_hex=ak, iv_index=0, unicast_address=0x0031)
+
+        def _decrypt_app_access(pdu: bytes) -> tuple[int, int, bytes]:
+            d = decrypt_network_pdu(pdu, nid=ctrl.nid, enc_key=ctrl.enc_key, priv_key=ctrl.priv_key, iv_index=0)
+            assert d is not None
+            acc = decrypt_access_payload(
+                app_key=ctrl.app_key,
+                iv_index=0,
+                seq=d.seq,
+                src=d.src,
+                dst=d.dst,
+                enc_access=d.transport_pdu[1:],
+            )
+            assert acc is not None
+            return d.src, d.dst, acc
+
+        dev_wy0c15 = MeshDevice(
+            did="wy0c15_1",
+            name="Chandelier 1",
+            pri_address=0x0026,
+            ele_num=2,
+            category="cct_light",
+            proto="sig",
+            model="lemesh.light.wy0c15",
+            saved=True,
+        )
+        dev_wy0c15.learned_rules[(2, 2)] = MeshSpecRule(
+            siid=2, piid=2, fmt="uint8", index=0, notify="824E", name="brightness"
+        )
+        dev_wy0a01 = MeshDevice(
+            did="wy0a01_1",
+            name="Spot 1",
+            pri_address=0x001D,
+            ele_num=1,
+            category="cct_light",
+            proto="sig",
+            model="trzn.light.wy0a01",
+            saved=True,
+        )
+        dev_wy0a01.learned_rules[(2, 2)] = MeshSpecRule(
+            siid=2, piid=2, fmt="uint8", index=0, notify="824E", name="brightness"
+        )
+        grp_pct = MeshDevice(
+            did="grp_pct",
+            name="All Pct Lights",
+            pri_address=0xC001,
+            ele_num=1,
+            category="cct_light",
+            proto="sig",
+            member_dids=("wy0c15_1", "wy0a01_1"),
+            saved=True,
+        )
+        dev_custom = MeshDevice(
+            did="custom_1",
+            name="Unknown OEM Lamp",
+            pri_address=0x0030,
+            ele_num=1,
+            category="cct_light",
+            proto="sig",
+            model="vendor.light.custom01",
+            saved=True,
+        )
+        dev_custom.learned_rules[(2, 2)] = MeshSpecRule(
+            siid=2, piid=2, fmt="uint8", index=0, notify="824E", name="brightness"
+        )
+        dev_unverified = MeshDevice(
+            did="unverified_1",
+            name="Unverified RGB Lamp",
+            pri_address=0x0031,
+            ele_num=1,
+            category="rgb_light",
+            proto="sig",
+            model="lemesh.light.rgba04",
+            saved=True,
+        )
+        dev_unverified.learned_rules[(2, 2)] = MeshSpecRule(
+            siid=2, piid=2, fmt="uint8", index=0, notify="824E", name="brightness"
+        )
+        grp_incomplete = MeshDevice(
+            did="grp_incomplete",
+            name="Group With Missing Member",
+            pri_address=0xC002,
+            ele_num=1,
+            category="cct_light",
+            proto="sig",
+            member_dids=("wy0c15_1", "missing_member"),
+            saved=True,
+        )
+        for d in (dev_wy0c15, dev_wy0a01, grp_pct, grp_incomplete, dev_custom, dev_unverified):
+            ctrl.register_device(d)
+
+        # 1. TX for verified wy0* models sends raw 0..100; unverified lemesh.light.rgba04 stays 0..65535
+        for pct in (25, 50, 75, 100, 0):
+            pdus = ctrl.build_set_property_pdus("wy0c15_1", 2, 2, pct, ack=True)
+            self.assertEqual(len(pdus), 1)
+            _s, _d, acc = _decrypt_app_access(pdus[0])
+            self.assertTrue(acc.startswith(OP_LIGHTNESS_SET))
+            self.assertEqual(struct.unpack_from("<H", acc, 2)[0], pct)
+
+        pdus_trzn = ctrl.build_set_property_pdus("wy0a01_1", 2, 2, 50, ack=True)
+        self.assertEqual(struct.unpack_from("<H", _decrypt_app_access(pdus_trzn[0])[2], 2)[0], 50)
+        pdus_rgba = ctrl.build_set_property_pdus("unverified_1", 2, 2, 50, ack=True)
+        self.assertEqual(struct.unpack_from("<H", _decrypt_app_access(pdus_rgba[0])[2], 2)[0], 32768)
+
+        # 2. RX 0x824E and 0x8260 for lemesh.light.wy0c15 decodes 0..100 directly; 0x8278 HSL stays 16-bit
+        for raw_pct in (10, 25, 50, 75, 100, 1, 0):
+            pdu = elem_lemesh.build_network_pdus_for_access(0x7E88, OP_LIGHTNESS_STATUS + struct.pack("<H", raw_pct))[0]
+            evt = ctrl.ingest_adv_mesh_pdu(pdu)[0]
+            _, props, _ = ctrl.resolve_decoded_event(evt, 100.0)
+            self.assertEqual(props[0]["value"], raw_pct)
+            self.assertEqual(dev_wy0c15.last_values[(2, 2)], raw_pct)
+
+        ctl_pdu = elem_lemesh.build_network_pdus_for_access(
+            0xC000, OP_CTL_STATUS + struct.pack("<HHHHB", 25, 4000, 75, 3000, 5)
+        )[0]
+        ctl_evt = ctrl.ingest_adv_mesh_pdu(ctl_pdu)[0]
+        _, ctl_props, _ = ctrl.resolve_decoded_event(ctl_evt, 101.0)
+        by_piid = {p["piid"]: p["value"] for p in ctl_props}
+        self.assertEqual(by_piid[2], 75)
+        self.assertEqual(by_piid[3], 3000)
+
+        hsl_pdu = elem_lemesh.build_network_pdus_for_access(
+            0x7E88, OP_LIGHT_HSL_STATUS + struct.pack("<HHH", 32768, 0, 0)
+        )[0]
+        _, hsl_props, _ = ctrl.resolve_decoded_event(ctrl.ingest_adv_mesh_pdu(hsl_pdu)[0], 101.5)
+        hsl_bri = next(p["value"] for p in hsl_props if p["piid"] == 2)
+        self.assertEqual(hsl_bri, 50)
+        hsl_low_pdu = elem_lemesh.build_network_pdus_for_access(
+            0x7E88, OP_LIGHT_HSL_STATUS + struct.pack("<HHH", 50, 0, 0)
+        )[0]
+        _, hsl_low_props, _ = ctrl.resolve_decoded_event(ctrl.ingest_adv_mesh_pdu(hsl_low_pdu)[0], 101.6)
+        hsl_low_bri = next(p["value"] for p in hsl_low_props if p["piid"] == 2)
+        self.assertEqual(hsl_low_bri, 1)
+
+        # 3. Group command: homogeneous pct group sends 0..100 for 0x824D, keeps 0x8277 HSL at 16-bit;
+        # incomplete group (unloaded member) falls back to 16-bit.
+        grp_pdus = ctrl.build_group_command_pdus(0xC001, brightness_pct=50)
+        self.assertEqual(len(grp_pdus), 1)
+        _gs, _gd, grp_acc = _decrypt_app_access(grp_pdus[0])
+        self.assertTrue(grp_acc.startswith(OP_LIGHTNESS_SET_UNACK))
+        self.assertEqual(struct.unpack_from("<H", grp_acc, 2)[0], 50)
+
+        grp_hsl_pdus = ctrl.build_group_command_pdus(
+            0xC001, brightness_pct=50, rgb_u32=0xFF0000, sig_hsl=True
+        )
+        hsl_accs = [_decrypt_app_access(p)[2] for p in grp_hsl_pdus]
+        hsl_unack = next(a for a in hsl_accs if a.startswith(OP_LIGHT_HSL_SET_UNACK))
+        self.assertEqual(struct.unpack_from("<H", hsl_unack, 2)[0], 32768)
+
+        grp_inc_pdus = ctrl.build_group_command_pdus(0xC002, brightness_pct=50)
+        self.assertEqual(struct.unpack_from("<H", _decrypt_app_access(grp_inc_pdus[0])[2], 2)[0], 32768)
+
+        # 4. Tightened auto-detect: unicast 1..100 without echo does NOT flip unverified_1;
+        # already u16-seen lamp does NOT flip either; unknown OEM lamp with echo + clamp DOES flip & persist.
+        ctrl.build_set_property_pdus("unverified_1", 2, 2, 25, ack=True)
+        no_echo_1 = elem_other.build_network_pdus_for_access(0x7E88, OP_LIGHTNESS_STATUS + struct.pack("<H", 1))[0]
+        ctrl.resolve_decoded_event(ctrl.ingest_adv_mesh_pdu(no_echo_1)[0], 101.8)
+        self.assertNotIn(("unverified_1", 2, 2), ctrl._sig_lightness_pct_seen)
+        self.assertEqual(dev_unverified.sig_lightness_scale, "")
+
+        # Once unverified_1 is in _sig_lightness_u16_seen (e.g. unsolicited 32768), even echo + 1 won't flip it
+        ctrl.resolve_decoded_event(
+            ctrl.ingest_adv_mesh_pdu(
+                elem_other.build_network_pdus_for_access(0xFFFF, OP_LIGHTNESS_STATUS + struct.pack("<H", 32768))[0]
+            )[0],
+            101.85,
+        )
+        self.assertIn(("unverified_1", 2, 2), ctrl._sig_lightness_u16_seen)
+        ctrl.build_set_property_pdus("unverified_1", 2, 2, 25, ack=True)
+        ctrl.resolve_decoded_event(
+            ctrl.ingest_adv_mesh_pdu(
+                elem_other.build_network_pdus_for_access(0x7E88, OP_LIGHTNESS_STATUS + struct.pack("<H", 16384))[0]
+            )[0],
+            101.9,
+        )
+        ctrl.resolve_decoded_event(
+            ctrl.ingest_adv_mesh_pdu(
+                elem_other.build_network_pdus_for_access(0xFFFF, OP_LIGHTNESS_STATUS + struct.pack("<H", 1))[0]
+            )[0],
+            101.95,
+        )
+        self.assertNotIn(("unverified_1", 2, 2), ctrl._sig_lightness_pct_seen)
+        self.assertEqual(dev_unverified.sig_lightness_scale, "")
+
+        init_pdu = ctrl.build_set_property_pdus("custom_1", 2, 2, 25, ack=True)[0]
+        self.assertEqual(struct.unpack_from("<H", _decrypt_app_access(init_pdu)[2], 2)[0], 16384)
+        echo_pdu = elem_custom.build_network_pdus_for_access(0x7E88, OP_LIGHTNESS_STATUS + struct.pack("<H", 16384))[0]
+        ctrl.resolve_decoded_event(ctrl.ingest_adv_mesh_pdu(echo_pdu)[0], 102.0)
+        self.assertEqual(dev_custom.last_values[(2, 2)], 25)
+
+        clamp_pdu = elem_custom.build_network_pdus_for_access(0xFFFF, OP_LIGHTNESS_STATUS + struct.pack("<H", 1))[0]
+        _, clamp_props, _, meta_changed, _ = ctrl.resolve_decoded_event_with_meta(
+            ctrl.ingest_adv_mesh_pdu(clamp_pdu)[0], 108.0
+        )
+        self.assertTrue(meta_changed)
+        self.assertEqual(clamp_props[0]["value"], 1)
+        self.assertEqual(dev_custom.last_values[(2, 2)], 1)
+        self.assertIn(("custom_1", 2, 2), ctrl._sig_lightness_pct_seen)
+        self.assertEqual(dev_custom.sig_lightness_scale, "pct")
+
+        # Next TX to custom_1 now sends 0..100 (50) and RX decodes 50 directly
+        next_pdu = ctrl.build_set_property_pdus("custom_1", 2, 2, 50, ack=True)[0]
+        self.assertEqual(struct.unpack_from("<H", _decrypt_app_access(next_pdu)[2], 2)[0], 50)
+        rx_50 = elem_custom.build_network_pdus_for_access(0x7E88, OP_LIGHTNESS_STATUS + struct.pack("<H", 50))[0]
+        _, rx_props, _ = ctrl.resolve_decoded_event(ctrl.ingest_adv_mesh_pdu(rx_50)[0], 109.0)
+        self.assertEqual(rx_props[0]["value"], 50)
+
+        # Persisted sig_lightness_scale='pct' immediately works on a fresh MeshEngine
+        fresh = MeshEngine()
+        fresh.configure(net_key_hex=nk, app_key_hex=ak, iv_index=0, unicast_address=0x7E88)
+        restored = MeshDevice(
+            did="custom_1",
+            name="Restored Lamp",
+            pri_address=0x0030,
+            ele_num=1,
+            category="cct_light",
+            proto="sig",
+            model="vendor.light.custom01",
+            sig_lightness_scale="pct",
+            saved=True,
+        )
+        restored.learned_rules[(2, 2)] = MeshSpecRule(
+            siid=2, piid=2, fmt="uint8", index=0, notify="824E", name="brightness"
+        )
+        fresh.register_device(restored)
+        restored_pdu = fresh.build_set_property_pdus("custom_1", 2, 2, 75, ack=True)[0]
+        self.assertEqual(struct.unpack_from("<H", _decrypt_app_access(restored_pdu)[2], 2)[0], 75)
+
+        # Escape hatch: unsolicited >100 on an auto-detected (non-static) lamp reverts it back to 16-bit
+        u16_pdu = elem_custom.build_network_pdus_for_access(0xFFFF, OP_LIGHTNESS_STATUS + struct.pack("<H", 32768))[0]
+        _, rev_props, _, rev_meta_changed, _ = ctrl.resolve_decoded_event_with_meta(
+            ctrl.ingest_adv_mesh_pdu(u16_pdu)[0], 125.0
+        )
+        self.assertTrue(rev_meta_changed)
+        self.assertEqual(rev_props[0]["value"], 50)
+        self.assertEqual(dev_custom.sig_lightness_scale, "")
+        self.assertNotIn(("custom_1", 2, 2), ctrl._sig_lightness_pct_seen)
+        self.assertIn(("custom_1", 2, 2), ctrl._sig_lightness_u16_seen)
 
 
 if __name__ == "__main__":

@@ -990,6 +990,7 @@ class XiaomiMeshCoordinator:
                 if (
                     dev.pri_address > 0
                     or dev.learned_proto
+                    or dev.sig_lightness_scale
                     or rules_out
                     or dev.last_bearer
                     or dev.last_proxy
@@ -1008,6 +1009,7 @@ class XiaomiMeshCoordinator:
                         "ele_num": dev.ele_num,
                         "mac": dev.mac,
                         "learned_proto": dev.learned_proto,
+                        "sig_lightness_scale": dev.sig_lightness_scale,
                         "learned_rules": rules_out,
                         "last_rssi": dev.last_rssi,
                         "last_bearer": dev.last_bearer,
@@ -1027,6 +1029,7 @@ class XiaomiMeshCoordinator:
                         "category": dev.category,
                         "proto": dev.proto,
                         "learned_proto": dev.learned_proto,
+                        "sig_lightness_scale": dev.sig_lightness_scale,
                         "learned_rules": rules_out,
                         "last_rssi": dev.last_rssi,
                         "last_bearer": dev.last_bearer,
@@ -1185,6 +1188,9 @@ class XiaomiMeshCoordinator:
         lp = str(meta.get("learned_proto") or "").strip().lower()
         if lp in ("sig", "miot"):
             dev.learned_proto = lp
+        sls = str(meta.get("sig_lightness_scale") or "").strip().lower()
+        if sls == "pct":
+            dev.sig_lightness_scale = "pct"
         raw_rssi = meta.get("last_rssi")
         if (
             isinstance(raw_rssi, int)
@@ -1332,6 +1338,9 @@ class XiaomiMeshCoordinator:
                     lp = str(meta.get("learned_proto") or "").strip().lower()
                     if lp in ("sig", "miot"):
                         dev.learned_proto = lp
+                    sls = str(meta.get("sig_lightness_scale") or "").strip().lower()
+                    if sls == "pct":
+                        dev.sig_lightness_scale = "pct"
                     raw_rssi = meta.get("last_rssi")
                     if isinstance(raw_rssi, int) and not isinstance(raw_rssi, bool) and -127 <= raw_rssi <= 0:
                         dev.last_rssi = raw_rssi
@@ -3029,6 +3038,16 @@ class XiaomiMeshCoordinator:
                 self._record_ack_latency(dev.did, (now - tx_ts) * 1000.0, bearer=tx_bearer, proxy_key=tx_proxy)
         else:
             self._cmd_verifier.observe_properties(dev.did, props)
+        if props and _LOGGER.isEnabledFor(logging.DEBUG):
+            _LOGGER.debug(
+                "Mesh RX %s (%s) src=0x%04X bearer=%s proxy=%s props=%s",
+                dev.name or dev.did,
+                dev.did,
+                src if isinstance(src, int) else 0,
+                evt.get("bearer", ""),
+                evt.get("proxy", ""),
+                [(p.get("siid"), p.get("piid"), p.get("value")) for p in props],
+            )
         if maybe_update_restore_prefs(dev, self.self_healer):
             self._runtime_dirty = True
             self._schedule_runtime_save()
@@ -4649,6 +4668,18 @@ class XiaomiMeshCoordinator:
             target_did="" if is_grp else dev.did,
             allow_on_demand=True,
         )
+        if _LOGGER.isEnabledFor(logging.DEBUG):
+            _LOGGER.debug(
+                "Mesh TX %s (%s) %d:%d=%r -> ok=%s (%s, %d pdus)",
+                dev.name or did,
+                did,
+                siid,
+                piid,
+                value,
+                ok,
+                detail,
+                len(pdus),
+            )
         if not ok:
             self._cmd_verifier.discard(pending)
             return False, detail
