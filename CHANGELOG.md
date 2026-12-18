@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.7] - 2026-12-18
+
+### Changed
+- **同步 `smarthome-core@d706d0b`**：合入 MQTT QoS 2 所有权防分裂、IPv6 方括号主机规范化、BLE/IoHub 事件排序与队列边界等底层共享内核稳定性加固（零新增外部 crate）。
+
 ## [1.1.6] - 2026-12-18
 
 ### Fixed

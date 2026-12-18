@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.7
+
+- 底层共享内核升级至 `smarthome-core@d706d0b`（MQTT QoS 2 所有权防分裂、IPv6 方括号主机规范化、IoHub 事件排序与底层稳定性加固，零新增外部依赖）。
+
 ## 1.1.6
 
 - 修复 SIG Mesh `0..100` 百分比刻度灯具（`lemesh.light.wy0c09`/`wy0c15`/`wy0d02`、`trzn.light.wy0a01`）调光后约 6 秒跌回 `1%` 问题，收紧并持久化运行时 `0..100` 识别与异常回退（#9 / #11），补充 `Mesh TX` / `Mesh RX` 与过滤调试日志。
