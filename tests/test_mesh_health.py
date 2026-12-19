@@ -52,6 +52,7 @@ PowerSupplyBinding = _health.PowerSupplyBinding
 ProbeOutcome = _health.ProbeOutcome
 SupplyBindingMode = _health.SupplyBindingMode
 TrafficSource = _health.TrafficSource
+is_sleepy_mesh_device = sys.modules[f"{_PKG_NAME}.mesh._miot_spec"].is_sleepy_mesh_device
 classify_power_source = _health.classify_power_source
 
 
@@ -61,6 +62,41 @@ class TestMeshHealthMonitor(unittest.IsolatedAsyncioTestCase):
         self.assertIs(classify_power_source("miaomiaoce.sensor_ht.t2", "sensor"), PowerSource.BATTERY)
         self.assertIs(classify_power_source("lumi.remote.b186acn01", "remote"), PowerSource.EVENT_ONLY)
         self.assertIs(classify_power_source("vendor.mystery.z9", None), PowerSource.UNKNOWN)
+
+    def test_sleepy_mains_occupancy_and_wifi_overrides(self) -> None:
+        # Mains mmWave occupancy sensors must not be treated as sleepy even if category is sensor.
+        self.assertFalse(is_sleepy_mesh_device("090615.sensor_occupy.mw", "sensor"))
+        self.assertFalse(is_sleepy_mesh_device("linp.sensor_occupy.hb01", "sensor"))
+        self.assertIs(classify_power_source("090615.sensor_occupy.mw", "sensor"), PowerSource.MAINS)
+        self.assertIs(classify_power_source("linp.sensor_occupy.hb01", "sensor"), PowerSource.MAINS)
+
+        # Doorbell / cateye / sensor_ht stay sleepy / passive-only.
+        self.assertTrue(is_sleepy_mesh_device("madv.doorbell.v1", ""))
+        self.assertTrue(is_sleepy_mesh_device("madv.cateye.1", ""))
+        self.assertTrue(is_sleepy_mesh_device("cleargrass.sensor_ht.dk1", "sensor"))
+        self.assertIs(classify_power_source("madv.doorbell.v1", ""), PowerSource.EVENT_ONLY)
+        self.assertIs(classify_power_source("madv.cateye.1", ""), PowerSource.BATTERY)
+
+        # Keep test HA-free: inspect _WIFI_OVERRIDE_MODELS via ast without importing HA-bound cloud module.
+        import ast
+
+        mi_cloud_src = (_CC_DIR / "cloud" / "_mi_cloud.py").read_text(encoding="utf-8")
+        tree = ast.parse(mi_cloud_src)
+        wifi_overrides: set[str] = set()
+        for node in tree.body:
+            if (
+                isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == "_WIFI_OVERRIDE_MODELS" for t in node.targets)
+                and isinstance(node.value, ast.Call)
+                and node.value.args
+                and isinstance(node.value.args[0], ast.Set)
+            ):
+                wifi_overrides = {
+                    elt.value
+                    for elt in node.value.args[0].elts
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                }
+        self.assertTrue({"jdjz.light.grf2", "xiaomi.light.bar2", "xiaomi.light.lamp34"}.issubset(wifi_overrides))
 
     async def test_three_state_lifeguard_and_generation_safety(self) -> None:
         now = [0.0]

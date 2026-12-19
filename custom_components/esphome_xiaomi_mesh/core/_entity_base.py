@@ -354,10 +354,12 @@ class XiaomiMeshEntityMixin(_CoalescedEntityMixin):
     @property
     def available(self) -> bool:
         dev = self._dev
+        offline_auth = getattr(self._coordinator, "is_device_offline_authoritative", None)
         return (
             dev is not None
             and not dev.factory_reset_pending
             and self._coordinator.is_device_exposed(dev)
+            and not (callable(offline_auth) and bool(offline_auth(self._did)))
         )
 
     def _subscribe_mesh_updates(self) -> None:

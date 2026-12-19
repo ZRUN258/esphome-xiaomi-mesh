@@ -76,7 +76,11 @@ _HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _HEX24_OR_32_RE = re.compile(r"^[0-9a-fA-F]{24}$|^[0-9a-fA-F]{32}$")
 _MESH_URN_RE = re.compile(r":0000[cC]8[0-9a-fA-F]{2}$")
 _SPLIT_DID_RE = re.compile(r"^(.+)\.s(\d+)$")
-_WIFI_OVERRIDE_MODELS = frozenset({"xiaomi.light.bar2"})
+_WIFI_OVERRIDE_MODELS = frozenset({
+    "jdjz.light.grf2",
+    "xiaomi.light.bar2",
+    "xiaomi.light.lamp34",
+})
 _NON_MESH_MODEL_TOKENS = (
     ".wifispeaker.",
     ".camera.",

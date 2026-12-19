@@ -4536,14 +4536,43 @@ class XiaomiMeshCoordinator:
         for existing in [k for k in list(self._health_tracker._records) if k not in active]:
             self._health_tracker.unregister(existing)
 
+    def is_device_offline_authoritative(self, did: str) -> bool:
+        """Return True only when an active proxy/TX path confirmed a mains node unreachable."""
+        if not getattr(self, "_running", False):
+            return False
+        dev = self.mesh.devices_by_did.get(did)
+        if dev is None or dev.pri_address <= 0 or dev.is_group:
+            return False
+        if is_sleepy_mesh_device(dev.model, dev.category, dev.urn):
+            return False
+        pool = getattr(self, "pool", None)
+        has_path = bool(
+            (pool is not None and getattr(pool, "connected_proxy_keys", None))
+            or getattr(self, "has_adv_tx_ready", False)
+        )
+        if not has_path:
+            return False
+        return did in getattr(self, "_unreachable_dids", ())
+
     def _on_health_offline(self, did: str) -> None:
-        if self._running and did not in self._unreachable_dids:
-            self._unreachable_dids.add(did)
-            self._notify_hub_listeners()
+        dev = self.mesh.devices_by_did.get(did)
+        if (
+            not self._running
+            or dev is None
+            or dev.pri_address <= 0
+            or dev.is_group
+            or is_sleepy_mesh_device(dev.model, dev.category, dev.urn)
+            or did in self._unreachable_dids
+        ):
+            return
+        self._unreachable_dids.add(did)
+        self._notify_listeners(did=did, discover=False)
+        self._notify_hub_listeners()
 
     def _on_health_online(self, did: str) -> None:
         if self._running and did in self._unreachable_dids:
             self._unreachable_dids.discard(did)
+            self._notify_listeners(did=did, discover=False)
             self._notify_hub_listeners()
 
     def health_diagnostics(self) -> dict[str, Any]:
@@ -4984,15 +5013,21 @@ class XiaomiMeshCoordinator:
                 )
 
             def _on_unacked(entry: PendingCommandVerify) -> None:
-                if self._health_monitor_enabled:
-                    self._register_health_device(self.mesh.devices_by_did.get(entry.did))
-                    if self._health_tracker.submit_suspect_evidence(
-                        entry.did, reason="verify_unacked"
-                    ):
-                        self._probe_scheduler.wake()
-                else:
-                    self._unreachable_dids.add(entry.did)
                 d = self.mesh.devices_by_did.get(entry.did)
+                if (
+                    d is not None
+                    and d.pri_address > 0
+                    and not d.is_group
+                    and not is_sleepy_mesh_device(d.model, d.category, d.urn)
+                ):
+                    if self._health_monitor_enabled:
+                        self._register_health_device(d)
+                        if self._health_tracker.submit_suspect_evidence(
+                            entry.did, reason="verify_unacked"
+                        ):
+                            self._probe_scheduler.wake()
+                    else:
+                        self._unreachable_dids.add(entry.did)
                 _LOGGER.warning(
                     "Mesh command %s (%d:%d=%r) received no ACK or GET reply",
                     d.name if d is not None else entry.did,

@@ -14,7 +14,13 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
-from ._miot_spec import is_sleepy_mesh_device as is_sleepy_mesh_model
+from ._miot_spec import (
+    _MAINS_OCCUPANCY_MODELS,
+    _MAINS_OCCUPANCY_PREFIXES,
+)
+from ._miot_spec import (
+    is_sleepy_mesh_device as is_sleepy_mesh_model,
+)
 
 _LOG = logging.getLogger(__name__)
 
@@ -234,6 +240,8 @@ def classify_power_source(
         return PowerSource.EVENT_ONLY
     if any(tok in m for tok in _EVENT_ONLY_TOKENS) and cat not in _MAINS_CATEGORIES:
         return PowerSource.EVENT_ONLY
+    if m in _MAINS_OCCUPANCY_MODELS or m.startswith(_MAINS_OCCUPANCY_PREFIXES):
+        return PowerSource.MAINS
     if is_sleepy_mesh_model(model, category):
         return PowerSource.BATTERY
     if cat in _BATTERY_CATEGORY_TOKENS:
