@@ -575,9 +575,19 @@ _SLEEPY_KEYWORDS = (
     "gas",
     "lock",
     "door",
+    "doorbell",
+    "cateye",
     "weather",
     "temp",
     "hum",
+)
+_MAINS_OCCUPANCY_MODELS = frozenset({
+    "090615.sensor_occupy.mw",
+    "090615.sensor_occupy.xw",
+})
+_MAINS_OCCUPANCY_PREFIXES = (
+    "linp.sensor_occupy.",
+    "isa.sensor_occupy.",
 )
 _MAINS_KEYWORDS = (
     "light",
@@ -604,12 +614,14 @@ def is_sleepy_mesh_device(
     prop_types: Iterable[str] = (),
 ) -> bool:
     """Return True for battery/sleepy Mesh devices that ignore unsolicited active RX GETs."""
+    m = str(model or "").strip().lower()
+    if m in _MAINS_OCCUPANCY_MODELS or m.startswith(_MAINS_OCCUPANCY_PREFIXES):
+        return False
     cat = str(category or "").strip().lower()
     if cat in ("sensor", "binary_sensor", "button", "event", "lock", "remote"):
         return True
     if cat in ("light", "dimmer", "cct_light", "rgb_light", "curtain", "climate", "plug"):
         return False
-    m = str(model or "").strip().lower()
     u = str(urn or "").strip().lower()
     if ".remote." in m or ".sensor_" in m or ":remote:" in u:
         return True
