@@ -92,17 +92,26 @@ from ..mesh import (
     PASSIVE_BLE_UUID_META,
     PROXY_MSG_NETWORK,
     PROXY_MSG_PROV,
+    HealthMonitorConfig,
+    LifeguardObserver,
     MeshDevice,
     MeshEngine,
+    MeshHealthTracker,
+    MeshProbeScheduler,
     MeshSelfHealCoordinator,
     MeshSpecRule,
     MiotSpecRegistry,
     PbGattProvisioner,
     PeerRoomSample,
+    PowerSource,
+    ProbeCommand,
+    ProbeOutcome,
     ProvisioningError,
     ProxySarAssembler,
+    TrafficSource,
     build_restore_writes,
     canonicalize_room_name,
+    classify_power_source,
     configure_provisioned_node,
     decode_mibeacon_eid,
     decrypt_mibeacon,
@@ -404,6 +413,20 @@ class XiaomiMeshCoordinator:
         self._pending_store_flush: bool = False
         self._unreachable_dids: set[str] = set()
         self._restoring_dids: set[str] = set()
+        self._health_monitor_enabled: bool = True
+        self._health_tracker = MeshHealthTracker(HealthMonitorConfig())
+        self._lifeguard = LifeguardObserver()
+        self._active_health_controls: int = 0
+        self._probe_scheduler = MeshProbeScheduler(
+            self._health_tracker,
+            self._probe_health_device,
+            on_offline=self._on_health_offline,
+            on_online=self._on_health_online,
+            is_control_busy=lambda: self._active_health_controls > 0,
+            is_gateway_connected=lambda: bool(self.pool.connected_proxy_keys or self.has_adv_tx_ready),
+            is_tx_ready=lambda: bool(self.pool.has_active_gatt or self.has_adv_tx_ready or self._has_ha_bleak_gatt()),
+            observer=self._lifeguard,
+        )
         self.last_gatt_error: str = ""
         self._active_repair_issues: set[str] = set()
         self._device_split_names: dict[str, dict[str, str]] = {}
@@ -773,6 +796,7 @@ class XiaomiMeshCoordinator:
             "mesh_gateways": redact_gateway_list(self._mesh_gateways),
             "self_heal_history": list(self.self_healer.history),
             "unreachable_dids": sorted(self._unreachable_dids),
+            "health": self.health_diagnostics(),
             "ha_bluetooth": {
                 "scanner_count": self._bt_scanner_count(),
                 "candidate_count": len(self._proxy_candidates),
@@ -1792,6 +1816,9 @@ class XiaomiMeshCoordinator:
             self._schedule_room_assignment(delay_s=1.0)
             self._ensure_self_heal_watchdog()
             self._sync_repair_issues()
+            if self._health_monitor_enabled:
+                self._register_health_devices()
+                self._probe_scheduler.start()
         except BaseException:
             with contextlib.suppress(BaseException):
                 await self.async_stop()
@@ -1869,6 +1896,7 @@ class XiaomiMeshCoordinator:
             ):
                 return
             self._running = False
+            await self._probe_scheduler.stop()
             self._wake_gatt_loop()
             if self._unsub_bt is not None:
                 with contextlib.suppress(Exception):
@@ -2898,9 +2926,18 @@ class XiaomiMeshCoordinator:
                     changed_dids[did_evt] = changed_dids.get(did_evt, False) or disc_evt
                 continue
             dev.last_seen = now
+            self._lifeguard.record_rx(now)
+            self._register_health_device(dev)
+            woke_health = self._health_tracker.record_seen(
+                dev.did,
+                source=TrafficSource.PASSIVE_PROP_EVENT,
+                now=now,
+                siid=int(m["siid"]) if kind in ("prop", "sig") and "siid" in m else None,
+                piid=int(m["piid"]) if kind in ("prop", "sig") and "piid" in m else None,
+            )
             if dev.mac:
                 self._watch_raw_adv_mac(dev.mac)
-            if dev.did in self._unreachable_dids:
+            if dev.did in self._unreachable_dids or woke_health:
                 self._unreachable_dids.discard(dev.did)
                 self._notify_hub_listeners()
             if kind in ("prop", "sig"):
@@ -3018,7 +3055,18 @@ class XiaomiMeshCoordinator:
 
         if dev.did in self.suppressed_dids:
             return False, None, False
-        if dev.did in self._unreachable_dids:
+        self._lifeguard.record_rx(now)
+        self._register_health_device(dev)
+        _p0 = props[0] if props else None
+        woke_health = self._health_tracker.record_seen(
+            dev.did,
+            source=TrafficSource.PASSIVE_PROP_EVENT,
+            now=now,
+            proxy=str(evt.get("proxy") or ""),
+            siid=int(_p0["siid"]) if isinstance(_p0, dict) and "siid" in _p0 else None,
+            piid=int(_p0["piid"]) if isinstance(_p0, dict) and "piid" in _p0 else None,
+        )
+        if dev.did in self._unreachable_dids or woke_health:
             self._unreachable_dids.discard(dev.did)
             self._notify_hub_listeners()
         tx_meta = self._last_tx_meta.get(dev.did)
@@ -4432,6 +4480,126 @@ class XiaomiMeshCoordinator:
             retry_attempt=retry_attempt,
         )
 
+    def _register_health_device(self, dev: MeshDevice | None) -> None:
+        if dev is None or dev.pri_address <= 0 or dev.is_group:
+            return
+        if self._health_tracker.get(dev.did) is None:
+            ps = classify_power_source(getattr(dev, "model", None), getattr(dev, "category", None))
+            self._health_tracker.register(
+                dev.did,
+                ps,
+                initial_online=dev.did not in self._unreachable_dids,
+            )
+        ps_cur = self._health_tracker.get(dev.did)
+        if ps_cur is not None and ps_cur.power_source not in (
+            PowerSource.BATTERY,
+            PowerSource.SLEEPY,
+            PowerSource.EVENT_ONLY,
+        ):
+            for (si, pi) in sorted(getattr(dev, "learned_rules", None) or {}):
+                self._health_tracker.register_probe_candidate(dev.did, si, pi, verified=True)
+            if dev.category in ("light", "switch", "plug", "outlet", "relay", "curtain", "cover"):
+                self._health_tracker.register_probe_candidate(dev.did, 2, 1, verified=False)
+
+    def _register_health_devices(self) -> None:
+        active: set[str] = set()
+        for dev in self.mesh.devices_by_did.values():
+            if dev.pri_address <= 0 or dev.is_group:
+                continue
+            active.add(dev.did)
+            self._register_health_device(dev)
+        for existing in [k for k in list(self._health_tracker._records) if k not in active]:
+            self._health_tracker.unregister(existing)
+
+    def _on_health_offline(self, did: str) -> None:
+        if self._running and did not in self._unreachable_dids:
+            self._unreachable_dids.add(did)
+            self._notify_hub_listeners()
+
+    def _on_health_online(self, did: str) -> None:
+        if self._running and did in self._unreachable_dids:
+            self._unreachable_dids.discard(did)
+            self._notify_hub_listeners()
+
+    def health_diagnostics(self) -> dict[str, Any]:
+        """Return bounded diagnostics for the BLE Mesh health monitor and Lifeguard observer."""
+        connected = bool(self.pool.connected_proxy_keys or self.has_adv_tx_ready)
+        all_conflict = bool(
+            self.pool.connected_proxy_keys
+            and len(self.pool.subscription_conflicts) >= len(self.pool.connected_proxy_keys)
+        )
+        self._lifeguard.set_proxy_state(connected, conflict=all_conflict)
+        return self._health_tracker.diagnostics(observer=self._lifeguard)
+
+    async def _probe_health_device(
+        self,
+        did: str,
+        timeout_s: float,
+        *,
+        attempt: int = 0,
+        last_proxy: str = "",
+        last_bearer: str = "",
+        cmd: ProbeCommand | None = None,
+    ) -> tuple[ProbeOutcome, str, str, float | None]:
+        if not self._running or not self.mesh.keys_ready:
+            return ProbeOutcome.PROXY_DISCONNECTED, "", "", None
+        dev = self.mesh.devices_by_did.get(did)
+        if dev is None or dev.pri_address <= 0 or dev.is_group:
+            return ProbeOutcome.UNVERIFIED_COMMAND, "", "", None
+        ps = classify_power_source(getattr(dev, "model", None), getattr(dev, "category", None))
+        if ps in (PowerSource.BATTERY, PowerSource.SLEEPY, PowerSource.EVENT_ONLY):
+            return ProbeOutcome.UNVERIFIED_COMMAND, "", "", None
+        has_gatt = bool(self.pool.has_active_gatt or self._has_ha_bleak_gatt())
+        has_adv_tx = bool(self.has_adv_tx_ready)
+        if not (has_gatt or has_adv_tx):
+            return ProbeOutcome.PROXY_DISCONNECTED, "", "", None
+        all_conflict = bool(
+            self.pool.connected_proxy_keys
+            and len(self.pool.subscription_conflicts) >= len(self.pool.connected_proxy_keys)
+            and not has_gatt
+        )
+        if all_conflict:
+            return ProbeOutcome.SCANNER_UNHEALTHY, "", "", None
+        eff_cmd = cmd or self._health_tracker.select_probe_command(did)
+        if eff_cmd is None:
+            return ProbeOutcome.UNVERIFIED_COMMAND, "", "", None
+        prefer_bearer = ""
+        if attempt >= 1:
+            if last_bearer == "gatt_proxy" and has_adv_tx:
+                prefer_bearer = "adv_0x2a"
+            elif last_bearer == "adv_0x2a" and has_gatt:
+                prefer_bearer = "gatt"
+        pdus = self.mesh.build_get_property_pdus(did, eff_cmd.siid, eff_cmd.piid, dual_fallback=False)
+        if not pdus:
+            return ProbeOutcome.TX_FAILED, "", "", None
+        t0 = time.monotonic()
+        ok, bearer = await self._send_any_mesh_pdus_targeted(
+            pdus[:1],
+            prefer_mac=dev.mac,
+            target_did=dev.did,
+            allow_on_demand=False,
+            prefer_bearer=prefer_bearer,
+            retry_attempt=attempt,
+        )
+        if not ok:
+            return ProbeOutcome.TX_FAILED, "", str(bearer or ""), None
+        # Wait bounded timeout for a trusted RX to bump last_trusted_ts.
+        deadline = t0 + max(0.05, float(timeout_s))
+        while time.monotonic() < deadline and self._running:
+            rec = self._health_tracker.get(did)
+            if rec is not None and rec.last_trusted_ts > t0:
+                return ProbeOutcome.RESPONDED, rec.best_proxy or last_proxy, str(bearer or ""), (time.monotonic() - t0) * 1000.0
+            await asyncio.sleep(0.05)
+        if not self._lifeguard.is_rx_healthy(
+            time.monotonic(),
+            stale_timeout_s=self._health_tracker.config.scanner_stale_timeout_s,
+            has_active_devices=self._health_tracker.has_active_devices(),
+        ):
+            return ProbeOutcome.SCANNER_UNHEALTHY, "", str(bearer or ""), None
+        if not eff_cmd.verified:
+            return ProbeOutcome.UNVERIFIED_COMMAND, "", str(bearer or ""), None
+        return ProbeOutcome.NO_RESPONSE, "", str(bearer or ""), None
+
     async def _send_any_mesh_pdus_targeted(
         self,
         pdus: list[bytes],
@@ -4788,7 +4956,14 @@ class XiaomiMeshCoordinator:
                 )
 
             def _on_unacked(entry: PendingCommandVerify) -> None:
-                self._unreachable_dids.add(entry.did)
+                if self._health_monitor_enabled:
+                    self._register_health_device(self.mesh.devices_by_did.get(entry.did))
+                    if self._health_tracker.submit_suspect_evidence(
+                        entry.did, reason="verify_unacked"
+                    ):
+                        self._probe_scheduler.wake()
+                else:
+                    self._unreachable_dids.add(entry.did)
                 d = self.mesh.devices_by_did.get(entry.did)
                 _LOGGER.warning(
                     "Mesh command %s (%d:%d=%r) received no ACK or GET reply",
