@@ -1898,7 +1898,9 @@ class XiaomiMeshCoordinator:
             ):
                 return
             self._running = False
-            await self._probe_scheduler.stop()
+            probe_sched = getattr(self, "_probe_scheduler", None)
+            if probe_sched is not None:
+                await probe_sched.stop()
             self._wake_gatt_loop()
             if self._unsub_bt is not None:
                 with contextlib.suppress(Exception):
