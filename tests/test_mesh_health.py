@@ -104,3 +104,44 @@ def test_supply_binding_and_shadow_mode() -> None:
     assert tracker.on_switch_state_change("sw1", 2, False, now=0.0) == ["light_hw"]
     assert tracker.record_probe_result("light_hw", outcome=ProbeOutcome.NO_RESPONSE, now=0.0) is None
     assert tracker.diagnostics()["shadow_deltas"] == 1
+
+
+@pytest.mark.asyncio
+async def test_control_preemption_and_beacon_vs_trusted_recovery() -> None:
+    now = [0.0]
+    cfg = HealthMonitorConfig(
+        startup_grace_min_s=0.0,
+        startup_grace_jitter_s=0.0,
+        direct_jitter_max_s=0.0,
+        probe_max_retries=1,
+    )
+    tracker = MeshHealthTracker(cfg, clock=lambda: now[0], rng=lambda: 0.0)
+    tracker.register("spot1", PowerSource.MAINS, now=0.0, initial_online=False)
+    assert tracker.state_of("spot1") is HealthState.OFFLINE
+
+    # MAC-only passive beacon moves OFFLINE -> SUSPECT (never unconditionally ONLINE).
+    assert tracker.record_seen("spot1", source=TrafficSource.PASSIVE_BEACON, now=5.0) is False
+    assert tracker.state_of("spot1") is HealthState.SUSPECT
+
+    busy = [True]
+    probed: list[str] = []
+
+    async def _probe(did: str, _timeout: float) -> bool:
+        probed.append(did)
+        return True
+
+    sched = MeshProbeScheduler(
+        tracker,
+        _probe,
+        is_control_busy=lambda: busy[0],
+        clock=lambda: now[0],
+    )
+    now[0] = 6.0
+    assert await sched.run_once() is False
+    assert probed == []
+
+    busy[0] = False
+    assert await sched.run_once() is True
+    assert probed == ["spot1"]
+    assert tracker.state_of("spot1") is HealthState.ONLINE
+

@@ -417,6 +417,7 @@ class XiaomiMeshCoordinator:
         self._health_tracker = MeshHealthTracker(HealthMonitorConfig())
         self._lifeguard = LifeguardObserver()
         self._active_health_controls: int = 0
+        self._last_health_adv_ts: dict[str, float] = {}
         self._probe_scheduler = MeshProbeScheduler(
             self._health_tracker,
             self._probe_health_device,
@@ -1866,6 +1867,7 @@ class XiaomiMeshCoordinator:
             cfgs = [ProxyConfig(host=d.host, port=d.port, name=d.name) for d in discovered]
             self.pool.set_proxies(cfgs)
             await self.pool.start()
+            self._probe_scheduler.wake()
             self._notify_hub_listeners()
         except asyncio.CancelledError:
             return
@@ -2090,6 +2092,27 @@ class XiaomiMeshCoordinator:
         mac = str(getattr(service_info, "address", "") or "").upper()
         if not mac:
             return
+        if self._health_monitor_enabled:
+            dev_hit = self.mesh.devices_by_mac.get(mac) if hasattr(self.mesh, "devices_by_mac") else None
+            if dev_hit is None:
+                norm_m = normalize_mac(mac)
+                dev_hit = next(
+                    (d for d in self.mesh.devices_by_did.values() if d.mac and normalize_mac(d.mac) == norm_m),
+                    None,
+                )
+            if dev_hit is not None and not dev_hit.is_group:
+                now = time.monotonic()
+                self._lifeguard.record_rx(now)
+                prev_adv = self._last_health_adv_ts.get(dev_hit.did)
+                if prev_adv is None or (now - prev_adv) >= 5.0:
+                    self._last_health_adv_ts[dev_hit.did] = now
+                    self._register_health_device(dev_hit)
+                    self._health_tracker.record_seen(
+                        dev_hit.did, source=TrafficSource.PASSIVE_BEACON, now=now
+                    )
+                    rec_adv = self._health_tracker.get(dev_hit.did)
+                    if rec_adv is not None and rec_adv.state.value == "suspect":
+                        self._probe_scheduler.wake()
         if self._seen_watched_dispatch(mac, service_info):
             return
         self._ingest_ha_service_info(service_info, include_raw=True)
@@ -4927,6 +4950,9 @@ class XiaomiMeshCoordinator:
                         or entry.matched
                     ):
                         return False
+                    rec_cur = self._health_tracker.get(entry.did)
+                    if self._health_monitor_enabled and rec_cur is not None and rec_cur.probe_inflight:
+                        return False
                     d = self.mesh.devices_by_did.get(entry.did)
                     if d is None or d.pri_address <= 0 or d.is_group:
                         return False
@@ -5018,7 +5044,11 @@ class XiaomiMeshCoordinator:
         # Fast uncontended path: execute immediately with zero extra task overhead
         if not lock.locked():
             async with lock:
-                return await self._exec_set_property_detailed(did, siid, piid, value)
+                self._active_health_controls += 1
+                try:
+                    return await self._exec_set_property_detailed(did, siid, piid, value)
+                finally:
+                    self._active_health_controls -= 1
 
         # Contended path: coalesce rapid slider/control writes per (did, siid, piid) to latest value
         key = (did, siid, piid)
@@ -5041,7 +5071,11 @@ class XiaomiMeshCoordinator:
                     val_to_send, waiters = cur
                     if all(w.cancelled() for w in waiters):
                         return
-                    res = await self._exec_set_property_detailed(did, siid, piid, val_to_send)
+                    self._active_health_controls += 1
+                    try:
+                        res = await self._exec_set_property_detailed(did, siid, piid, val_to_send)
+                    finally:
+                        self._active_health_controls -= 1
                     for w in waiters:
                         if not w.done():
                             w.set_result(res)
