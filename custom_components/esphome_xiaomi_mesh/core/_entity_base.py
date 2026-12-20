@@ -36,6 +36,15 @@ def is_group_device(dev: MeshDevice) -> bool:
     return bool(dev.is_group or (0xC000 <= int(dev.pri_address or 0) <= 0xFEFF))
 
 
+def entity_unique_id(coordinator: Any, suffix: str) -> str:
+    """Return a config-entry-scoped entity unique_id (`<domain>_<entry_id>_<suffix>`)."""
+    entry = getattr(coordinator, "entry", None)
+    entry_id = str(getattr(entry, "entry_id", "") or getattr(coordinator, "entry_id", "") or "").strip()
+    if entry_id:
+        return f"{DOMAIN}_{entry_id}_{suffix}"
+    return f"{DOMAIN}_{suffix}"
+
+
 def hub_device_info(entry_id: str) -> DeviceInfo:
     """Build Home Assistant `DeviceInfo` for the integration hub diagnostics device."""
     return DeviceInfo(

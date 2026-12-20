@@ -8,8 +8,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from .const import DOMAIN
-from .core import XiaomiMeshConfigEntry, XiaomiMeshCoordinator, mesh_device_info
+from .core import XiaomiMeshConfigEntry, XiaomiMeshCoordinator, entity_unique_id, mesh_device_info
 from .core._entity_base import (
     XiaomiMeshEntityMixin,
     async_setup_mesh_platform,
@@ -48,7 +47,9 @@ class XiaomiMeshSpecSelect(XiaomiMeshEntityMixin, RestoreEntity, SelectEntity):
         self._did = dev.did
         self._prop = prop
         self._restored: str | None = None
-        self._attr_unique_id = f"{DOMAIN}_{dev.did}_spec_sel_{prop.siid}_{prop.piid}"
+        self._attr_unique_id = entity_unique_id(
+            coordinator, f"{dev.did}_spec_sel_{prop.siid}_{prop.piid}"
+        )
         self._attr_name = prop.name
         self._attr_options = prop.option_labels()
         self._attr_entity_category = entity_category_from_spec(prop)

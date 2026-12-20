@@ -520,6 +520,26 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         def async_remove(self, entity_id: str) -> None:
             self.entries = [e for e in self.entries if getattr(e, "entity_id", "") != entity_id]
 
+        def async_get_entity_id(self, domain: str, platform: str, unique_id: str) -> str | None:
+            for e in self.entries:
+                e_domain = getattr(e, "domain", "") or str(getattr(e, "entity_id", "")).split(".", 1)[0]
+                e_plat = getattr(e, "platform", platform)
+                if e_domain == domain and e_plat == platform and getattr(e, "unique_id", None) == unique_id:
+                    return str(e.entity_id)
+            return None
+
+        def async_update_entity(self, entity_id: str, **kwargs: Any) -> Any:
+            for e in self.entries:
+                if getattr(e, "entity_id", "") == entity_id:
+                    if "new_unique_id" in kwargs:
+                        e.unique_id = kwargs["new_unique_id"]
+                    if "name" in kwargs:
+                        e.name = kwargs["name"]
+                    if "icon" in kwargs:
+                        e.icon = kwargs["icon"]
+                    return e
+            return None
+
         def async_validate_entity_ids(self, val: Any) -> list[str]:
             items = val if isinstance(val, (list, tuple)) else [val]
             by_id = {e.id: e.entity_id for e in self.entries if getattr(e, "id", None)}
@@ -969,13 +989,22 @@ class _FakeHass:
         *,
         data: dict[str, Any] | None = None,
         options: dict[str, Any] | None = None,
-    ) -> None:
-        if data is not None:
+        unique_id: Any = ...,
+    ) -> bool:
+        changed = False
+        if data is not None and entry.data != data:
             entry.data = dict(data)
-        if options is not None:
+            changed = True
+        if options is not None and entry.options != options:
             entry.options = dict(options)
-        for fn in list(getattr(entry, "_update_listeners", ())):
-            self.loop.create_task(fn(self, entry))
+            changed = True
+        if unique_id is not ... and getattr(entry, "unique_id", None) != unique_id:
+            entry.unique_id = unique_id
+            changed = True
+        if changed:
+            for fn in list(getattr(entry, "_update_listeners", ())):
+                self.loop.create_task(fn(self, entry))
+        return changed
 
     async def async_add_executor_job(self, func: Any, *args: Any) -> Any:
         self.executor_jobs.append(func)
@@ -2046,12 +2075,13 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         await sn_mod.async_setup_entry(hass, entry, sensors.extend)
         await bs_mod.async_setup_entry(hass, entry, bsensors.extend)
         mac_flat = mb_mac.replace(":", "").lower()
+        eid_pfx = f"{const.DOMAIN}_{entry.entry_id}_mb_{mac_flat}"
         dyn_uids = {
-            f"{const.DOMAIN}_mb_{mac_flat}_co2",
-            f"{const.DOMAIN}_mb_{mac_flat}_distance",
-            f"{const.DOMAIN}_mb_{mac_flat}_tamper",
-            f"{const.DOMAIN}_mb_{mac_flat}_lock",
-            f"{const.DOMAIN}_mb_{mac_flat}_close_range",
+            f"{eid_pfx}_co2",
+            f"{eid_pfx}_distance",
+            f"{eid_pfx}_tamper",
+            f"{eid_pfx}_lock",
+            f"{eid_pfx}_close_range",
         }
         self.assertTrue(dyn_uids.isdisjoint({e._attr_unique_id for e in sensors + bsensors}))
 
@@ -2066,8 +2096,8 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
 
         sn_by_uid = {e._attr_unique_id: e for e in sensors}
         bs_by_uid = {e._attr_unique_id: e for e in bsensors}
-        co2_ent = sn_by_uid[f"{const.DOMAIN}_mb_{mac_flat}_co2"]
-        dist_ent = sn_by_uid[f"{const.DOMAIN}_mb_{mac_flat}_distance"]
+        co2_ent = sn_by_uid[f"{eid_pfx}_co2"]
+        dist_ent = sn_by_uid[f"{eid_pfx}_distance"]
         self.assertEqual(co2_ent.entity_description.device_class, ha_sn.SensorDeviceClass.CO2)
         self.assertEqual(co2_ent.entity_description.native_unit_of_measurement, ha_const.UnitOfRatio.PARTS_PER_MILLION)
         self.assertEqual(co2_ent.native_value, 720)
@@ -2075,9 +2105,9 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dist_ent.entity_description.native_unit_of_measurement, ha_const.UnitOfLength.METERS)
         self.assertEqual(dist_ent.native_value, 2.25)
 
-        tamper_ent = bs_by_uid[f"{const.DOMAIN}_mb_{mac_flat}_tamper"]
-        lock_ent = bs_by_uid[f"{const.DOMAIN}_mb_{mac_flat}_lock"]
-        cr_ent = bs_by_uid[f"{const.DOMAIN}_mb_{mac_flat}_close_range"]
+        tamper_ent = bs_by_uid[f"{eid_pfx}_tamper"]
+        lock_ent = bs_by_uid[f"{eid_pfx}_lock"]
+        cr_ent = bs_by_uid[f"{eid_pfx}_close_range"]
         self.assertEqual(tamper_ent.entity_description.device_class, ha_bs.BinarySensorDeviceClass.TAMPER)
         self.assertIs(tamper_ent.is_on, True)
         self.assertEqual(lock_ent.entity_description.device_class, ha_bs.BinarySensorDeviceClass.LOCK)
@@ -2717,7 +2747,10 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         ht_sensors = [e for e in sensors if getattr(e, "_mac", None) == mac]
         self.assertEqual(
             {e._attr_unique_id for e in ht_sensors},
-            {f"{const.DOMAIN}_{mac_flat}_temperature", f"{const.DOMAIN}_{mac_flat}_humidity"},
+            {
+                f"{const.DOMAIN}_{entry_fresh.entry_id}_{mac_flat}_temperature",
+                f"{const.DOMAIN}_{entry_fresh.entry_id}_{mac_flat}_humidity",
+            },
         )
         self.assertEqual(ht_sensors[0]._attr_device_info["model"], "miaomiaoce.sensor_ht.t2")
         self.assertEqual(bins, [])
@@ -2734,7 +2767,10 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         await bs_mod.async_setup_entry(hass_reloaded, entry_reloaded, bins_rel.extend)
         self.assertEqual(
             {e._attr_unique_id for e in sensors_rel if getattr(e, "_mac", None) == mac},
-            {f"{const.DOMAIN}_{mac_flat}_temperature", f"{const.DOMAIN}_{mac_flat}_humidity"},
+            {
+                f"{const.DOMAIN}_{entry_reloaded.entry_id}_{mac_flat}_temperature",
+                f"{const.DOMAIN}_{entry_reloaded.entry_id}_{mac_flat}_humidity",
+            },
         )
         self.assertEqual(bins_rel, [])
 
@@ -2789,14 +2825,24 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         remaining_eids = {e.entity_id for e in ent_reg.entries}
         self.assertEqual(remaining_eids, {"sensor.ht_temperature", "sensor.ht_humidity", "binary_sensor.ht_occ_custom"})
         self.assertEqual(entry_mig.runtime_data.mibeacon_seen_keys[mac2], {"temperature", "humidity", "occupancy"})
+        # Surviving legacy entities are migrated in place to entry-scoped unique_ids
+        migrated_uids = {e.entity_id: e.unique_id for e in ent_reg.entries}
+        self.assertEqual(
+            migrated_uids,
+            {
+                "sensor.ht_temperature": f"{const.DOMAIN}_{eid_legacy}_{mac2_flat}_temperature",
+                "sensor.ht_humidity": f"{const.DOMAIN}_{eid_legacy}_{mac2_flat}_humidity",
+                "binary_sensor.ht_occ_custom": f"{const.DOMAIN}_{eid_legacy}_{mac2_flat}_occupancy",
+            },
+        )
 
-        # Newly arriving battery packet after upgrade dynamically creates battery entity with legacy UID
+        # Newly arriving battery packet after upgrade dynamically creates battery entity with entry-scoped UID
         mig_sensors: list[Any] = []
         await sn_mod.async_setup_entry(hass_mig, entry_mig, mig_sensors.extend)
         mac2_le = bytes(int(x, 16) for x in mac2.split(":"))[::-1]
         raw_bat = struct.pack("<HHB", 0x5050, 0x055B, 2) + mac2_le + struct.pack("<HBB", 0x100A, 1, 88)
         entry_mig.runtime_data._handle_mibeacon(mac2, -51, raw_bat, time.monotonic())
-        self.assertIn(f"{const.DOMAIN}_{mac2_flat}_battery", {e._attr_unique_id for e in mig_sensors})
+        self.assertIn(f"{const.DOMAIN}_{eid_legacy}_{mac2_flat}_battery", {e._attr_unique_id for e in mig_sensors})
 
     async def test_v0101_mibeacon_ht_48xx_4c08_and_unhandled_eid_diagnostics(self) -> None:
         from cryptography.hazmat.primitives.ciphers.aead import AESCCM
@@ -3164,8 +3210,8 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
             include_raw=False,
         )
         by_uid = {s._attr_unique_id: s for s in sensors}
-        qp_id = f"mb_{qp_mac.replace(':', '').lower()}"
-        pvvx_id = f"mb_{pvvx_mac.replace(':', '').lower()}"
+        qp_id = f"{entry.entry_id}_mb_{qp_mac.replace(':', '').lower()}"
+        pvvx_id = f"{entry.entry_id}_mb_{pvvx_mac.replace(':', '').lower()}"
         self.assertEqual(by_uid[f"{const.DOMAIN}_{qp_id}_pressure"].native_value, 1012.5)
         self.assertEqual(by_uid[f"{const.DOMAIN}_{qp_id}_pm25"].native_value, 14)
         self.assertEqual(by_uid[f"{const.DOMAIN}_{qp_id}_pm10"].native_value, 21)
@@ -3608,10 +3654,10 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
             sw_entities: list[Any] = []
             await sw_mod.async_setup_entry(hass, entry, sw_entities.extend)
             names_by_uid = {e._attr_unique_id: e._attr_name for e in sw_entities}
-            self.assertEqual(names_by_uid[f"{const.DOMAIN}_sw_split_2gang_ch2"], "Main Light")
-            self.assertEqual(names_by_uid[f"{const.DOMAIN}_sw_split_2gang_ch3"], "Desk Spot")
-            self.assertEqual(names_by_uid[f"{const.DOMAIN}_sw_split_1based_ch2"], "Top Lamp")
-            self.assertEqual(names_by_uid[f"{const.DOMAIN}_sw_split_1based_ch3"], "Bottom Lamp")
+            self.assertEqual(names_by_uid[f"{const.DOMAIN}_{entry.entry_id}_sw_split_2gang_ch2"], "Main Light")
+            self.assertEqual(names_by_uid[f"{const.DOMAIN}_{entry.entry_id}_sw_split_2gang_ch3"], "Desk Spot")
+            self.assertEqual(names_by_uid[f"{const.DOMAIN}_{entry.entry_id}_sw_split_1based_ch2"], "Top Lamp")
+            self.assertEqual(names_by_uid[f"{const.DOMAIN}_{entry.entry_id}_sw_split_1based_ch3"], "Bottom Lamp")
 
             opt_flow = cf_mod.EspHomeXiaomiMeshOptionsFlow()
             opt_flow.hass = hass

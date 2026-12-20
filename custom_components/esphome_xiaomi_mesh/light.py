@@ -21,10 +21,10 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from .const import DOMAIN
 from .core import (
     XiaomiMeshConfigEntry,
     XiaomiMeshCoordinator,
+    entity_unique_id,
     is_group_device,
     mesh_device_info,
     prune_unexposed_keys,
@@ -159,10 +159,11 @@ class XiaomiMeshLight(XiaomiMeshEntityMixin, RestoreEntity, LightEntity):
         self._did = dev.did
         self._lspec = lspec if lspec is not None else _fallback_light_spec(dev.category)
         self._siid = self._lspec.siid
-        self._attr_unique_id = (
-            f"{DOMAIN}_{dev.did}_light"
+        self._attr_unique_id = entity_unique_id(
+            coordinator,
+            f"{dev.did}_light"
             if channel_idx == 0
-            else f"{DOMAIN}_{dev.did}_light_s{self._lspec.siid}"
+            else f"{dev.did}_light_s{self._lspec.siid}",
         )
         if channel_idx == 0 and not force_named:
             self._attr_name = None

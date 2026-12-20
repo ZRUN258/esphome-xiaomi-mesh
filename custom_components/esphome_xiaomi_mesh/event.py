@@ -8,10 +8,10 @@ from homeassistant.components.event import EventDeviceClass, EventEntity
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .const import DOMAIN
 from .core import (
     XiaomiMeshConfigEntry,
     XiaomiMeshCoordinator,
+    entity_unique_id,
     mesh_device_info,
     mibeacon_device_info,
     prune_unexposed_keys,
@@ -95,7 +95,7 @@ class XiaomiMeshEventEntity(XiaomiMeshEntityMixin, EventEntity):
             for ev in group.events
             if ev.slug.strip().lower() not in _IGNORED_EVENT_TYPES
         }
-        self._attr_unique_id = f"{DOMAIN}_{dev.did}_ev_{group.siid}"
+        self._attr_unique_id = entity_unique_id(coordinator, f"{dev.did}_ev_{group.siid}")
         self._attr_name = group.name
         self._attr_event_types = [
             et for et in group.event_types if et.strip().lower() not in _IGNORED_EVENT_TYPES
@@ -168,7 +168,7 @@ class XiaomiMiBeaconButtonEventEntity(XiaomiMiBeaconEntityMixin, EventEntity):
         self._mac = mac
         self._initial_action = initial_action
         mac_flat = mac.replace(":", "").lower()
-        self._attr_unique_id = f"{DOMAIN}_mb_{mac_flat}_button"
+        self._attr_unique_id = entity_unique_id(coordinator, f"mb_{mac_flat}_button")
         room = str((coordinator.mibeacon_keys.get(mac) or {}).get("room") or "")
         self._attr_device_info = mibeacon_device_info(mac, dev_name, model=model, suggested_area=room)
         ev_types = list(_BASE_MIBEACON_BUTTON_EVENTS)

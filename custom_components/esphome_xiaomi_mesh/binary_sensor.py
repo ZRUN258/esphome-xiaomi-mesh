@@ -11,10 +11,10 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from .const import DOMAIN
 from .core import (
     XiaomiMeshConfigEntry,
     XiaomiMeshCoordinator,
+    entity_unique_id,
     mesh_device_info,
     mibeacon_device_info,
     prune_unexposed_keys,
@@ -259,7 +259,7 @@ async def async_setup_entry(
                         mac,
                         dev_name,
                         desc,
-                        unique_id=f"{DOMAIN}_mb_{mac_flat}_{uid_suffix}",
+                        unique_id=entity_unique_id(coordinator, f"mb_{mac_flat}_{uid_suffix}"),
                         invert=invert,
                         model=dev_model,
                     )
@@ -279,7 +279,7 @@ class XiaomiMeshOccupancyBinarySensor(XiaomiMeshEntityMixin, RestoreEntity, Bina
     def __init__(self, coordinator: XiaomiMeshCoordinator, dev: MeshDevice) -> None:
         self._coordinator = coordinator
         self._did = dev.did
-        self._attr_unique_id = f"{DOMAIN}_{dev.did}_occupancy"
+        self._attr_unique_id = entity_unique_id(coordinator, f"{dev.did}_occupancy")
         self._attr_device_info = mesh_device_info(dev, default_model="BLE Mesh Sensor")
 
     @property
@@ -332,7 +332,9 @@ class XiaomiMiBeaconBinarySensor(XiaomiMiBeaconEntityMixin, RestoreEntity, Binar
         self.entity_description = description
         self._invert = invert
         self._restored: bool | None = None
-        self._attr_unique_id = unique_id or f"{DOMAIN}_{mac.replace(':', '').lower()}_{description.key}"
+        self._attr_unique_id = unique_id or entity_unique_id(
+            coordinator, f"{mac.replace(':', '').lower()}_{description.key}"
+        )
         room = str((coordinator.mibeacon_keys.get(mac) or {}).get("room") or "")
         self._attr_device_info = mibeacon_device_info(mac, dev_name, model=model, suggested_area=room)
 
@@ -369,7 +371,9 @@ class XiaomiMeshSpecBinarySensor(XiaomiMeshEntityMixin, RestoreEntity, BinarySen
         self._did = dev.did
         self._prop = prop
         self._restored: bool | None = None
-        self._attr_unique_id = f"{DOMAIN}_{dev.did}_spec_bs_{prop.siid}_{prop.piid}"
+        self._attr_unique_id = entity_unique_id(
+            coordinator, f"{dev.did}_spec_bs_{prop.siid}_{prop.piid}"
+        )
         self._attr_name = prop.name
         if prop.binary_device_class:
             dc = getattr(BinarySensorDeviceClass, prop.binary_device_class.upper(), None)

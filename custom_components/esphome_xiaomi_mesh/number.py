@@ -16,8 +16,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from .const import DOMAIN
-from .core import XiaomiMeshConfigEntry, XiaomiMeshCoordinator, mesh_device_info
+from .core import XiaomiMeshConfigEntry, XiaomiMeshCoordinator, entity_unique_id, mesh_device_info
 from .core._entity_base import (
     XiaomiMeshEntityMixin,
     async_setup_mesh_platform,
@@ -70,7 +69,9 @@ class XiaomiMeshSpecNumber(XiaomiMeshEntityMixin, RestoreEntity, NumberEntity):
         self._did = dev.did
         self._prop = prop
         self._restored: float | None = None
-        self._attr_unique_id = f"{DOMAIN}_{dev.did}_spec_num_{prop.siid}_{prop.piid}"
+        self._attr_unique_id = entity_unique_id(
+            coordinator, f"{dev.did}_spec_num_{prop.siid}_{prop.piid}"
+        )
         self._attr_name = prop.name
         dvr = prop.display_value_range()
         if dvr is not None:

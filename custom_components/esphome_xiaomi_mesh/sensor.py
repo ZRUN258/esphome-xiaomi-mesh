@@ -40,6 +40,7 @@ from .const import DOMAIN
 from .core import (
     XiaomiMeshConfigEntry,
     XiaomiMeshCoordinator,
+    entity_unique_id,
     hub_device_info,
     mesh_device_info,
     mibeacon_device_info,
@@ -488,7 +489,7 @@ async def async_setup_entry(
                         mac,
                         dev_name,
                         desc,
-                        unique_id=f"{DOMAIN}_mb_{mac_flat}_{uid_suffix}",
+                        unique_id=entity_unique_id(coordinator, f"mb_{mac_flat}_{uid_suffix}"),
                         model=dev_model,
                     )
                 )
@@ -509,7 +510,7 @@ class XiaomiMeshEventSensor(XiaomiMeshEntityMixin, RestoreEntity, SensorEntity):
         self._coordinator = coordinator
         self._did = dev.did
         self._restored: str | None = None
-        self._attr_unique_id = f"{DOMAIN}_{dev.did}_event"
+        self._attr_unique_id = entity_unique_id(coordinator, f"{dev.did}_event")
         self._attr_device_info = mesh_device_info(dev, default_model="BLE Mesh Sensor")
 
     def _raw_event(self) -> str | None:
@@ -571,7 +572,7 @@ class XiaomiMeshPropertySensor(XiaomiMeshEntityMixin, RestoreEntity, SensorEntit
         self._siid = siid
         self._piid = piid
         self._restored: object = None
-        self._attr_unique_id = f"{DOMAIN}_{dev.did}_p_{siid}_{piid}"
+        self._attr_unique_id = entity_unique_id(coordinator, f"{dev.did}_p_{siid}_{piid}")
         self._attr_name = label
         self._attr_device_info = mesh_device_info(dev, default_model="BLE Mesh Sensor")
 
@@ -624,7 +625,9 @@ class XiaomiMeshSpecSensor(XiaomiMeshEntityMixin, RestoreEntity, SensorEntity):
         self._prop = prop
         self._is_enum = bool(prop.value_list)
         self._restored: object = None
-        self._attr_unique_id = f"{DOMAIN}_{dev.did}_spec_s_{prop.siid}_{prop.piid}"
+        self._attr_unique_id = entity_unique_id(
+            coordinator, f"{dev.did}_spec_s_{prop.siid}_{prop.piid}"
+        )
         self._attr_name = prop.name
         self._attr_entity_category = entity_category_from_spec(prop)
         if prop.icon:
@@ -968,7 +971,9 @@ class XiaomiMiBeaconSensor(XiaomiMiBeaconEntityMixin, RestoreEntity, SensorEntit
         self._restored: object = None
         if description.key == "action":
             self._attr_force_update = True
-        self._attr_unique_id = unique_id or f"{DOMAIN}_{mac.replace(':', '').lower()}_{description.key}"
+        self._attr_unique_id = unique_id or entity_unique_id(
+            coordinator, f"{mac.replace(':', '').lower()}_{description.key}"
+        )
         room = str((coordinator.mibeacon_keys.get(mac) or {}).get("room") or "")
         self._attr_device_info = mibeacon_device_info(mac, dev_name, model=model, suggested_area=room)
 

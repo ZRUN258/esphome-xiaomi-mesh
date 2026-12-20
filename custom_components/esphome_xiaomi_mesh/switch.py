@@ -10,10 +10,10 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from .const import DOMAIN
 from .core import (
     XiaomiMeshConfigEntry,
     XiaomiMeshCoordinator,
+    entity_unique_id,
     is_group_device,
     mesh_device_info,
     prune_unexposed_keys,
@@ -94,7 +94,7 @@ class XiaomiMeshSwitch(XiaomiMeshEntityMixin, RestoreEntity, SwitchEntity):
         self._did = dev.did
         self._siid = siid if siid is not None else (2 + elem_idx)
         total = total_channels if total_channels is not None else max(1, dev.ele_num)
-        self._attr_unique_id = f"{DOMAIN}_{dev.did}_ch{self._siid}"
+        self._attr_unique_id = entity_unique_id(coordinator, f"{dev.did}_ch{self._siid}")
 
         split_names = getattr(dev, "split_names", None)
         if not isinstance(split_names, dict):
@@ -171,7 +171,9 @@ class XiaomiMeshSpecSwitch(XiaomiMeshEntityMixin, RestoreEntity, SwitchEntity):
         self._coordinator = coordinator
         self._did = dev.did
         self._prop = prop
-        self._attr_unique_id = f"{DOMAIN}_{dev.did}_spec_sw_{prop.siid}_{prop.piid}"
+        self._attr_unique_id = entity_unique_id(
+            coordinator, f"{dev.did}_spec_sw_{prop.siid}_{prop.piid}"
+        )
         self._attr_name = prop.name
         self._attr_device_class = SwitchDeviceClass.SWITCH
         self._attr_entity_category = entity_category_from_spec(prop)

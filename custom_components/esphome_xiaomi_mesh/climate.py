@@ -23,10 +23,10 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from .const import DOMAIN
 from .core import (
     XiaomiMeshConfigEntry,
     XiaomiMeshCoordinator,
+    entity_unique_id,
     is_group_device,
     mesh_device_info,
     prune_unexposed_keys,
@@ -133,10 +133,11 @@ class XiaomiMeshClimate(XiaomiMeshEntityMixin, RestoreEntity, ClimateEntity):
         self._restored_current_temp: float | None = None
         self._restored_fan_mode: str | None = None
 
-        self._attr_unique_id = (
-            f"{DOMAIN}_{dev.did}_climate"
+        self._attr_unique_id = entity_unique_id(
+            coordinator,
+            f"{dev.did}_climate"
             if channel_idx == 0
-            else f"{DOMAIN}_{dev.did}_climate_s{self._clspec.siid}"
+            else f"{dev.did}_climate_s{self._clspec.siid}",
         )
         if channel_idx == 0 and not force_named:
             self._attr_name = None

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from ._entity_base import (
+    entity_unique_id,
     hub_device_info,
     is_group_device,
     iter_spec_properties,
@@ -26,6 +27,7 @@ __all__ = [
     "SeqJournalCorruptError",
     "XiaomiMeshConfigEntry",
     "XiaomiMeshCoordinator",
+    "entity_unique_id",
     "hub_device_info",
     "is_group_device",
     "iter_spec_properties",

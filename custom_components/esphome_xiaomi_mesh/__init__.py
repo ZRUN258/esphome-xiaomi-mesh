@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 from typing import Any
 
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP, STATE_UNAVAILABLE, STATE_UNKNOWN
@@ -29,6 +30,7 @@ from .core import (
 )
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+_LOGGER = logging.getLogger(__name__)
 
 _LEGACY_UNCONDITIONAL_MIBEACON_KEYS: frozenset[str] = frozenset(
     {
@@ -109,6 +111,41 @@ async def _async_migrate_legacy_mibeacon_entities(
     coordinator._mibeacon_dynamic_migrated = True
     coordinator._runtime_dirty = True
     await coordinator.async_save_runtime_state()
+
+
+async def _async_migrate_scoped_entity_unique_ids(
+    hass: HomeAssistant,
+    entry: XiaomiMeshConfigEntry,
+) -> None:
+    """Migrate legacy unscoped entity unique_ids to `<domain>_<entry_id>_<suffix>` in place."""
+    try:
+        ent_reg = er.async_get(hass)
+    except Exception:
+        return
+    legacy_prefix = f"{DOMAIN}_"
+    scoped_prefix = f"{DOMAIN}_{entry.entry_id}_"
+    for ent_entry in list(er.async_entries_for_config_entry(ent_reg, entry.entry_id)):
+        uid = str(ent_entry.unique_id or "")
+        if not uid.startswith(legacy_prefix) or uid.startswith(scoped_prefix):
+            continue
+        suffix = uid[len(legacy_prefix) :]
+        if not suffix:
+            continue
+        new_uid = f"{scoped_prefix}{suffix}"
+        ent_domain = str(getattr(ent_entry, "domain", "") or "")
+        if not ent_domain and "." in str(getattr(ent_entry, "entity_id", "")):
+            ent_domain = str(ent_entry.entity_id).split(".", 1)[0]
+        if ent_domain:
+            existing_eid = ent_reg.async_get_entity_id(ent_domain, DOMAIN, new_uid)
+            if existing_eid is not None and existing_eid != ent_entry.entity_id:
+                _LOGGER.warning(
+                    "Skipping unique_id migration for %s: %s already belongs to %s",
+                    ent_entry.entity_id,
+                    new_uid,
+                    existing_eid,
+                )
+                continue
+        ent_reg.async_update_entity(ent_entry.entity_id, new_unique_id=new_uid)
 
 
 def _vol_invalid(msg: str) -> Exception:
@@ -281,6 +318,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: XiaomiMeshConfigEntry) -
     try:
         await coordinator.async_start()
         await _async_migrate_legacy_mibeacon_entities(hass, entry, coordinator)
+        await _async_migrate_scoped_entity_unique_ids(hass, entry)
         entry.runtime_data = coordinator
 
         async def _on_ha_stop(_event: Event) -> None:
