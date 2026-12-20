@@ -310,7 +310,7 @@ class TestKeyStore(unittest.TestCase):
             orig_nk = ks.config["mesh"]["net_key"]
             orig_ak = ks.config["mesh"]["app_key"]
             ks.rotate_controller_address(0x7E50)
-            ks.upsert_mesh_device({"did": "dev_0001", "name": "Node 1", "pri_address": 0x0001, "dev_key": "22" * 16})
+            ks.upsert_mesh_device({"did": "dev_0011", "name": "Node 11", "pri_address": 0x0011, "dev_key": "22" * 16})
             ks.upsert_mesh_device({"did": "dev_7e88", "name": "Node 7E88", "pri_address": 0x7E88})
 
             # force=False blocks overwrite when keys/dev_key exist
@@ -320,7 +320,7 @@ class TestKeyStore(unittest.TestCase):
             self.assertEqual(ks.config["mesh"]["app_key"], orig_ak)
             self.assertFalse(bak2_path.exists())
 
-            # force=True writes <path>.bak with 0600 permissions and allocates non-colliding unicast (0x7E00)
+            # force=True writes <path>.bak with 0600 permissions and allocates non-colliding unicast
             new_keys = ks.generate_offline_mesh(force=True)
             self.assertTrue(bak2_path.exists())
             self.assertEqual(stat.S_IMODE(os.stat(bak2_path).st_mode), 0o600)
@@ -328,8 +328,16 @@ class TestKeyStore(unittest.TestCase):
             self.assertEqual(bak_data["mesh"]["net_key"], orig_nk)
             self.assertEqual(bak_data["mesh"]["app_key"], orig_ak)
             self.assertNotEqual(new_keys["net_key"], orig_nk)
-            self.assertNotIn(new_keys["unicast_address"], {0x0001, 0x7E88})
-            self.assertEqual(new_keys["unicast_address"], 0x7E00)
+            self.assertNotIn(new_keys["unicast_address"], {0x0011, 0x7E88})
+            self.assertEqual(new_keys["unicast_address"], 0x0001)
+            self.assertEqual(ks.config["mesh"]["unicast_address"], 0x0001)
+
+            # Legacy loaded config with a device already occupying 0x0001 skips 0x0001 and 0x7E88 -> 0x7E00
+            ks.config["mesh"]["devices"].append(
+                {"did": "legacy_0001", "name": "Legacy 1", "pri_address": 0x0001, "ele_num": 1}
+            )
+            legacy_keys = ks.generate_offline_mesh(force=True)
+            self.assertEqual(legacy_keys["unicast_address"], 0x7E00)
             self.assertEqual(ks.config["mesh"]["unicast_address"], 0x7E00)
 
             # Subsequent force=False still blocks and preserves existing .bak contents unchanged

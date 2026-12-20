@@ -1094,8 +1094,47 @@ def effective_brightness_range_for_device(
     return spec_range
 
 
-def find_device_routing_conflicts(devices: Iterable[Any]) -> list[str]:
-    """Validate global DID, MAC, and unicast address-span uniqueness across Mesh devices.
+RESERVED_UNICAST_START = 0x7F00
+RESERVED_UNICAST_END = 0x7FFF
+
+
+def validate_device_unicast_span(
+    pri_address: int,
+    ele_num: int = 1,
+    *,
+    controller_addr: int = 0,
+) -> str | None:
+    """Return an error message if a device span `[pri, pri + ele_num - 1]` is invalid or reserved.
+
+    Devices must reside strictly in `0x0002..0x7EFF` and must not overlap `controller_addr`
+    or the reserved provisioner range `0x7F00..0x7FFF`. Group addresses (`0xC000..0xFEFF`)
+    and unaddressed records (`pri_address == 0`) are permitted.
+    """
+    pri = int(pri_address or 0)
+    if pri == 0 or is_group_address(pri):
+        return None
+    eff_ele = max(1, min(16, int(ele_num or 1)))
+    lo = pri
+    hi = pri + eff_ele - 1
+    if lo < 0x0002 or hi > 0x7FFF:
+        return f"device unicast span 0x{lo:04X}..0x{hi:04X} out of allowed range 0x0002..0x7EFF"
+    if hi >= RESERVED_UNICAST_START:
+        return (
+            f"device unicast span 0x{lo:04X}..0x{hi:04X} overlaps reserved provisioner range "
+            f"0x{RESERVED_UNICAST_START:04X}..0x{RESERVED_UNICAST_END:04X}"
+        )
+    ctrl = int(controller_addr or 0)
+    if ctrl > 0 and lo <= ctrl <= hi:
+        return f"device unicast span 0x{lo:04X}..0x{hi:04X} overlaps controller address 0x{ctrl:04X}"
+    return None
+
+
+def find_device_routing_conflicts(
+    devices: Iterable[Any],
+    *,
+    controller_addr: int = 0,
+) -> list[str]:
+    """Validate global DID, MAC, reserved-span, and unicast uniqueness across Mesh devices.
 
     Accepts either `MeshDevice` objects or config dicts. Group addresses (`0xC000..0xFEFF`)
     and unaddressed MAC-only records (`pri_address == 0`) do not participate in unicast span checks.
@@ -1130,6 +1169,11 @@ def find_device_routing_conflicts(devices: Iterable[Any]) -> list[str]:
                 conflicts.append(f"duplicate MAC {norm_mac} ({seen_macs[norm_mac]!r} and {label!r})")
             else:
                 seen_macs[norm_mac] = label
+
+        if pri != 0 and not is_group_address(pri):
+            span_err = validate_device_unicast_span(pri, ele_raw, controller_addr=controller_addr)
+            if span_err:
+                conflicts.append(f"{label!r}: {span_err}")
 
         if 1 <= pri <= 0x7FFF:
             ele_num = max(1, min(16, ele_raw))
@@ -1512,10 +1556,12 @@ class MeshEngine:
         """Find the lowest unused contiguous unicast block of `ele_num` addresses."""
         need = max(1, min(16, int(ele_num)))
         addr_map = self.addr_to_dev
-        ctrl = self.unicast_address
-        cand = max(2, min(0x7FFF, int(start)))
-        while cand + need - 1 <= 0x7FFF:
-            if all((cand + off) not in addr_map and (cand + off) != ctrl for off in range(need)):
+        cand = max(2, min(RESERVED_UNICAST_START - 1, int(start)))
+        while cand + need - 1 < RESERVED_UNICAST_START:
+            if all(
+                (cand + off) not in addr_map and not self.is_provisioner_address(cand + off)
+                for off in range(need)
+            ):
                 return cand
             cand += 1
         return 0x0010
@@ -1543,11 +1589,16 @@ class MeshEngine:
     def register_device(self, dev: MeshDevice) -> MeshDevice:
         """Register or update a Mesh device in all lookup tables (safe across in-place address shifts)."""
         eff_ele = max(1, min(16, dev.ele_num))
-        if dev.saved and 1 <= dev.pri_address <= 0x7FFF:
+        if dev.saved and dev.pri_address != 0 and not is_group_address(dev.pri_address):
+            span_err = validate_device_unicast_span(
+                dev.pri_address,
+                eff_ele,
+                controller_addr=self.unicast_address,
+            )
+            if span_err:
+                raise ValueError(f"Saved device {dev.did!r}: {span_err}")
             for off in range(eff_ele):
                 addr = dev.pri_address + off
-                if addr > 0x7FFF:
-                    break
                 existing = self.addr_to_dev.get(addr)
                 if existing is not None and existing[0].did != dev.did and existing[0].saved:
                     raise ValueError(

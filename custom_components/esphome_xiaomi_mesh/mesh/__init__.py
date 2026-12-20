@@ -15,6 +15,8 @@ from ._mesh_crypto import (
     OP_MIOT_STATUS,
     PROXY_MSG_NETWORK,
     PROXY_MSG_PROV,
+    RESERVED_UNICAST_END,
+    RESERVED_UNICAST_START,
     SIG_MODEL_LIGHT_HSL_SERVER,
     AsyncCommandVerifier,
     MeshDevice,
@@ -29,6 +31,7 @@ from ._mesh_crypto import (
     k3,
     normalize_single_light_sig_rules,
     sar_encode,
+    validate_device_unicast_span,
 )
 from ._mesh_provisioner import (
     PbGattProvisioner,
@@ -137,6 +140,8 @@ __all__ = [
     "PENDING_WATCHDOG_INTERVAL_S",
     "PROXY_MSG_NETWORK",
     "PROXY_MSG_PROV",
+    "RESERVED_UNICAST_END",
+    "RESERVED_UNICAST_START",
     "SIG_MODEL_LIGHT_HSL_SERVER",
     "WATCHDOG_INTERVAL_S",
     "AsyncCommandVerifier",
@@ -219,4 +224,5 @@ __all__ = [
     "sar_encode",
     "send_miio_rpc",
     "update_device_restore_prefs",
+    "validate_device_unicast_span",
 ]

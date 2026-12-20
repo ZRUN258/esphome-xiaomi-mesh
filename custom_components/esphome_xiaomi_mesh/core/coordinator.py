@@ -134,6 +134,7 @@ from ..mesh import (
     redact_gateway_list,
     sar_encode,
     update_device_restore_prefs,
+    validate_device_unicast_span,
 )
 from ..mesh._mesh_crypto import (
     PROXY_FILTER_BLACKLIST,
@@ -507,7 +508,7 @@ class XiaomiMeshCoordinator:
             self._persisted_seq = self.mesh.seq
             self._persisted_iv = self.mesh.iv_index
         raw_devices = [item for item in data.get(CONF_DEVICES, []) if isinstance(item, dict)]
-        conflicts = find_device_routing_conflicts(raw_devices)
+        conflicts = find_device_routing_conflicts(raw_devices, controller_addr=uni)
         if conflicts:
             summary = "; ".join(conflicts)
             if ir is not None:
@@ -5441,11 +5442,18 @@ class XiaomiMeshCoordinator:
         if new_pri == 0 and not new_mac:
             return False
 
-        if 1 <= new_pri <= 0x7FFF:
+        if new_pri != 0 and not is_group_address(new_pri):
+            if (
+                validate_device_unicast_span(
+                    new_pri,
+                    new_ele,
+                    controller_addr=self.mesh.unicast_address,
+                )
+                is not None
+            ):
+                return False
             for off in range(new_ele):
                 addr = new_pri + off
-                if addr > 0x7FFF or addr == self.mesh.unicast_address:
-                    return False
                 occ = self.mesh.addr_to_dev.get(addr)
                 if occ is not None and occ[0].did != dev.did:
                     return False
@@ -6152,14 +6160,22 @@ class XiaomiMeshCoordinator:
 
         def _resolve_addr(requested: int, num_elements: int) -> int:
             def _slot_available(addr_val: int) -> bool:
-                if addr_val == self.mesh.unicast_address:
+                if self.mesh.is_provisioner_address(addr_val):
                     return False
                 occ = self.mesh.addr_to_dev.get(addr_val)
                 if occ is None:
                     return True
                 return existing_saved is not None and occ[0] is existing_saved
 
-            if all(_slot_available(requested + off) for off in range(num_elements)) and requested + num_elements - 1 <= 0x7FFF:
+            if (
+                validate_device_unicast_span(
+                    requested,
+                    num_elements,
+                    controller_addr=self.mesh.unicast_address,
+                )
+                is None
+                and all(_slot_available(requested + off) for off in range(num_elements))
+            ):
                 return requested
             return self.mesh.suggest_next_unicast_address(start=requested, ele_num=num_elements)
 

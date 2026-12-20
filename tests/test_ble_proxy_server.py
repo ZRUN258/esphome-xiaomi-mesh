@@ -344,7 +344,7 @@ class TestBleProxyServer(unittest.IsolatedAsyncioTestCase):
         eng.configure(net_key_hex=net_key, app_key_hex=app_key, iv_index=0, unicast_address=0x7E88, seq=1)
 
         node_eng = MeshEngine()
-        node_eng.configure(net_key_hex=net_key, app_key_hex=app_key, iv_index=0, unicast_address=0x0010, seq=1)
+        node_eng.configure(net_key_hex=net_key, app_key_hex=app_key, iv_index=0, unicast_address=0x0001, seq=1)
         node_eng.register_device(
             SimpleNamespace(did="sw1", name="Switch 1", mac="", pri_address=0x0010, ele_num=1, category="switch", proto="sig", saved=True, pdid=0, model="", urn="", mesh_type=0, dev_key="")
         )

@@ -31,10 +31,12 @@ from typing import Any
 
 from .mesh_crypto import (
     MeshDevice,
+    find_device_routing_conflicts,
     generate_local_mesh_keys,
     is_group_address,
     normalize_mac,
     parse_mesh_address,
+    validate_device_unicast_span,
 )
 from .mesh_self_heal import (
     is_valid_gateway_ip,
@@ -676,8 +678,6 @@ def parse_import_bundle(payload: dict) -> dict:
         name = str(item.get("name") or default_name).strip()[:64]
         cat = _norm_category(item.get("category"))
         ele_num = 1 if is_grp else _clamp_ele_num(item.get("ele_num"), 1)
-        if not is_grp and pri > 0 and pri + ele_num - 1 > 0x7FFF:
-            continue
         pdid = _safe_nonneg_int(item.get("pdid"))
         dkey = str(item.get("dev_key") or item.get("device_key") or "").strip().lower()
         if dkey and not _HEX32_RE.fullmatch(dkey):
@@ -712,6 +712,12 @@ def parse_import_bundle(payload: dict) -> dict:
                 rec["members"] = members
         parsed_mesh_devs.append(rec)
     if parsed_mesh_devs:
+        bundle_conflicts = find_device_routing_conflicts(
+            parsed_mesh_devs,
+            controller_addr=int(mesh_out.get("unicast_address") or 0),
+        )
+        if bundle_conflicts:
+            raise ValueError("Bundle device routing conflicts: " + "; ".join(bundle_conflicts))
         mesh_out["devices"] = parsed_mesh_devs
 
     # Extract MiBeacon devices / bindkeys
@@ -1388,12 +1394,15 @@ class KeyStore:
             n = max(1, min(16, int(ele_num)))
             lo = pri_address
             hi = pri_address + n - 1
-            if lo < 1 or hi > 0x7FFF:
-                if allow_group:
-                    return f"地址 0x{lo:04X} 超出有效范围（单播 0x0001..0x7FFF 或组控 0xC000..0xFEFF）"
-                return f"单播地址范围 0x{lo:04X}..0x{hi:04X} 超出有效范围 (0x0001..0x7FFF)"
             gw_addr = int(self.config["mesh"].get("unicast_address") or 1)
-            if lo <= gw_addr <= hi:
+            span_err = validate_device_unicast_span(pri_address, n, controller_addr=gw_addr)
+            if span_err:
+                if lo < 0x0002 or hi > 0x7FFF:
+                    if allow_group:
+                        return f"地址 0x{lo:04X} 超出有效范围（设备单播 0x0002..0x7EFF 或组控 0xC000..0xFEFF）"
+                    return f"单播地址范围 0x{lo:04X}..0x{hi:04X} 超出有效设备范围 (0x0002..0x7EFF)"
+                if hi >= 0x7F00:
+                    return f"单播地址范围 0x{lo:04X}..0x{hi:04X} 与预留地址段 0x7F00..0x7FFF 冲突"
                 return f"单播地址 0x{lo:04X} 与网关自身地址 0x{gw_addr:04X} 冲突"
             for d in self.config["mesh"].get("devices", []):
                 if not isinstance(d, dict) or (skip and d.get("did") in skip):

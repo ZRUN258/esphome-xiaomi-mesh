@@ -18,11 +18,13 @@ from ..const import (
 )
 from ..mesh import is_placeholder_beaconkey, merge_gateway_lists, normalize_gateway_list
 from ..mesh._mesh_crypto import (
+    RESERVED_UNICAST_START,
     find_device_routing_conflicts,
     is_group_address,
     k3,
     normalize_mac as _mc_normalize_mac,
     parse_mesh_address as _mc_parse_mesh_address,
+    validate_device_unicast_span,
 )
 
 HEX8_RE = re.compile(r"^[0-9a-fA-F]{8}$")
@@ -146,8 +148,9 @@ def collect_used_unicast(cur: dict[str, Any], extra_used: set[int] | None = None
 
 def next_free_addr(cur: dict[str, Any], ele_num: int = 1) -> int:
     used = collect_used_unicast(cur)
+    used.add(0x0001)
     cand = 0x0010
-    while cand + ele_num - 1 <= 0x7FFF:
+    while cand + ele_num - 1 < RESERVED_UNICAST_START:
         if all((cand + off) not in used for off in range(ele_num)):
             return cand
         cand += 1
@@ -186,13 +189,11 @@ def has_addr_conflict(
             if int(d.get("pri_address") or 0) == pri:
                 return True
         return False
+    gw = int(cur.get(CONF_UNICAST_ADDRESS, 1))
+    if validate_device_unicast_span(pri, ele_num, controller_addr=gw) is not None:
+        return True
     lo = pri
     hi = pri + ele_num - 1
-    if lo < 1 or hi > 0x7FFF:
-        return True
-    gw = int(cur.get(CONF_UNICAST_ADDRESS, 1))
-    if lo <= gw <= hi:
-        return True
     for d in cur.get(CONF_DEVICES, []):
         if not isinstance(d, dict) or (skip and d.get("did") in skip):
             continue
@@ -350,8 +351,6 @@ def parse_bundle_dict(obj: Any) -> dict[str, Any]:
                 continue
             is_grp = is_group_address(pri)
             ele_num = 1 if is_grp else max(1, min(16, int(d.get("ele_num") or 1)))
-            if not is_grp and pri > 0 and pri + ele_num - 1 > 0x7FFF:
-                continue
             cat = str(d.get("category") or "switch").strip().lower()
             if cat not in VALID_CATEGORIES:
                 cat = "switch"
@@ -399,7 +398,10 @@ def parse_bundle_dict(obj: Any) -> dict[str, Any]:
                 if members:
                     rec["members"] = members
             devs.append(rec)
-        conflicts = find_device_routing_conflicts(devs)
+        conflicts = find_device_routing_conflicts(
+            devs,
+            controller_addr=int(out.get("unicast_address") or 0),
+        )
         if conflicts:
             raise ValueError("Bundle device routing conflicts: " + "; ".join(conflicts))
         out["devices"] = devs
