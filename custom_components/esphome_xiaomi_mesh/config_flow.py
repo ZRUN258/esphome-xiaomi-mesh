@@ -55,6 +55,7 @@ from .core._bundle import (
 )
 from .esphome import BOARD_PROFILES, discover_esphome_mdns, generate_esphome_adv_yaml
 from .mesh import (
+    find_device_routing_conflicts,
     generate_local_mesh_keys,
     is_placeholder_beaconkey,
     is_valid_gateway_ip,
@@ -561,26 +562,29 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     net_key = _parse_hex32(net_key)
                     app_key = _parse_hex32(app_key)
 
-                if _find_conflicting_entry(self.hass, net_key, uni_addr) is not None:
+                if devices and find_device_routing_conflicts(devices, controller_addr=uni_addr):
+                    errors["base"] = "address_conflict"
+                elif _find_conflicting_entry(self.hass, net_key, uni_addr) is not None:
                     return self.async_abort(reason="already_configured")
-                uid = _compute_controller_unique_id(net_key, uni_addr)
-                await self.async_set_unique_id(uid)
-                self._abort_if_unique_id_configured()
+                else:
+                    uid = _compute_controller_unique_id(net_key, uni_addr)
+                    await self.async_set_unique_id(uid)
+                    self._abort_if_unique_id_configured()
 
-                return self.async_create_entry(
-                    title="ESPHome Xiaomi BLE Mesh",
-                    data={
-                        CONF_NET_KEY: net_key,
-                        CONF_APP_KEY: app_key,
-                        CONF_IV_INDEX: iv_index,
-                        CONF_UNICAST_ADDRESS: uni_addr,
-                        CONF_DEVICES: devices,
-                        CONF_MIBEACON_DEVICES: mb_devices,
-                        CONF_PROXIES: proxies,
-                        CONF_AUTO_DISCOVER: auto_discover,
-                        **({CONF_MESH_GATEWAYS: mesh_gateways} if mesh_gateways else {}),
-                    },
-                )
+                    return self.async_create_entry(
+                        title="ESPHome Xiaomi BLE Mesh",
+                        data={
+                            CONF_NET_KEY: net_key,
+                            CONF_APP_KEY: app_key,
+                            CONF_IV_INDEX: iv_index,
+                            CONF_UNICAST_ADDRESS: uni_addr,
+                            CONF_DEVICES: devices,
+                            CONF_MIBEACON_DEVICES: mb_devices,
+                            CONF_PROXIES: proxies,
+                            CONF_AUTO_DISCOVER: auto_discover,
+                            **({CONF_MESH_GATEWAYS: mesh_gateways} if mesh_gateways else {}),
+                        },
+                    )
             except MiCloudError as exc:
                 _LOGGER.warning("Mi Cloud QR start failed (%s): %s", self._qr_region, exc)
                 errors["base"] = "cloud_sync_failed"
@@ -625,6 +629,9 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             proxies = _merge_proxy_lists(parsed.get("proxies", []), self._pending_proxies)
             mesh_gws = list(parsed.get("mesh_gateways", []))
             uni_addr = int(parsed.get("unicast_address", 0x7E88))
+            qr_devices = list(parsed.get("devices", []))
+            if qr_devices and find_device_routing_conflicts(qr_devices, controller_addr=uni_addr):
+                return self.async_abort(reason="address_conflict")
             if _find_conflicting_entry(self.hass, nk, uni_addr) is not None:
                 return self.async_abort(reason="already_configured")
             uid = _compute_controller_unique_id(nk, uni_addr)
@@ -1818,20 +1825,14 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
         if user_input is not None:
             try:
                 chosen = _parse_unicast(user_input.get(CONF_UNICAST_ADDRESS, f"0x{suggested:04X}"))
-                if any(
-                    isinstance(d, dict)
-                    and 1 <= int(d.get("pri_address") or 0) <= 0x7FFF
-                    and int(d["pri_address"])
-                    <= chosen
-                    <= int(d["pri_address"]) + max(1, int(d.get("ele_num") or 1)) - 1
-                    for d in cur.get(CONF_DEVICES, [])
-                ):
+                eff_nk = str(cur.get(CONF_NET_KEY) or "").strip()
+                if find_device_routing_conflicts(cur.get(CONF_DEVICES, []), controller_addr=chosen):
                     errors["base"] = "address_conflict"
                 elif (
-                    str(cur.get(CONF_NET_KEY) or "").strip()
+                    eff_nk
                     and _find_conflicting_entry(
                         self.hass,
-                        str(cur.get(CONF_NET_KEY) or "").strip(),
+                        eff_nk,
                         chosen,
                         exclude_entry_id=self.config_entry.entry_id,
                     )
@@ -1839,7 +1840,15 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                 ):
                     errors["base"] = "address_conflict"
                 else:
-                    return self.async_create_entry(title="", data={**cur, CONF_UNICAST_ADDRESS: chosen})
+                    updated = {**cur, CONF_UNICAST_ADDRESS: chosen}
+                    if eff_nk:
+                        new_uid = _compute_controller_unique_id(eff_nk, chosen)
+                        self.hass.config_entries.async_update_entry(
+                            self.config_entry,
+                            options=updated,
+                            unique_id=new_uid,
+                        )
+                    return self.async_create_entry(title="", data=updated)
             except Exception:
                 errors["base"] = "invalid_keys"
 
@@ -1881,14 +1890,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
 
                 eff_uni = int(updated.get(CONF_UNICAST_ADDRESS, 1) or 1)
                 eff_nk = str(updated.get(CONF_NET_KEY) or "").strip()
-                if any(
-                    isinstance(d, dict)
-                    and 1 <= int(d.get("pri_address") or 0) <= 0x7FFF
-                    and int(d["pri_address"])
-                    <= eff_uni
-                    <= int(d["pri_address"]) + max(1, int(d.get("ele_num") or 1)) - 1
-                    for d in updated.get(CONF_DEVICES, [])
-                ):
+                if find_device_routing_conflicts(updated.get(CONF_DEVICES, []), controller_addr=eff_uni):
                     errors["base"] = "address_conflict"
                 elif (
                     eff_nk
@@ -1902,6 +1904,13 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                 ):
                     errors["base"] = "address_conflict"
                 else:
+                    if eff_nk:
+                        new_uid = _compute_controller_unique_id(eff_nk, eff_uni)
+                        self.hass.config_entries.async_update_entry(
+                            self.config_entry,
+                            options=updated,
+                            unique_id=new_uid,
+                        )
                     return self.async_create_entry(title="", data=updated)
             except Exception:
                 errors["base"] = "invalid_keys"
