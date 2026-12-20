@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.9] - 2026-12-20
+
+### Security
+- **Web UI 认证引导、Ingress 可信代理校验与登录弹窗（EXM-01）**：默认自动生成并持久化 `0600` 权限令牌文件（Add-on 路径 `/data/.web_auth_token`，独立模式 `<config_dir>/web_auth_token`）并在启动日志打印精确路径（不打印明文令牌）；仅信任来自受信任 Supervisor Ingress 代理（默认 `172.30.32.2`，支持 `trusted_proxies` / `EXM_TRUSTED_PROXIES` 配置）且携带合法 `X-Ingress-Path` 的请求，拒绝任意来源伪造请求头；前端新增登录弹窗在 `401` 时通过 `/api/auth/session` 交换 `HttpOnly; SameSite=Strict` 会话 Cookie 并自动重试请求。
+
+### Fixed
+- **统一设备单播地址段校验（EXM-02）**：在运行态与 HACS 共享的 `validate_device_unicast_span()` 及导入、添加、编辑、配网、改密钥/轮换地址、启动校验中，统一拒绝 `< 0x0002`、`0x0001`、`0x7F00..0x7FFF`、超过 `0x7FFF` 以及与控制器地址重叠的设备 element span。
+- **非 hub 实体 `unique_id` 按配置项隔离与原地迁移（EXM-03）**：所有平台非 hub 设备实体改用 `<domain>_<entry_id>_<suffix>`，并在 `async_setup_entry` 平台加载前原地迁移旧版无作用域注册表条目，避免单实例升级重复与跨实例碰撞。
+- **原子更新配置项 `entry.unique_id`（EXM-04）**：选项流修改 `NetKey` 或控制器单播地址时校验冲突后原子更新 `entry.unique_id`，避免旧身份被假占用。
+- **BTHome v2 解析修复（EXM-05）**：在运行态 `xiaomi_mesh/mibeacon.py` 与 HACS `mesh/_mibeacon.py` 中补充 `0x3A 0x81 -> "hold_release"`，并将 `_BTHOME_SKIP_SIZES[0x44]` 从 `4` 修正为 `2`（uint16）。
+
 ## [1.1.8] - 2026-12-20
 
 ### Security

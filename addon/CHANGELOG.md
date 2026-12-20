@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.9
+
+- 安全与审计修复（EXM-01..05）：Web UI 支持 `0600` 令牌文件持久化与启动路径日志、受信任 HA Ingress 代理校验（默认 `172.30.32.2`）与前端登录弹窗自动交换会话重试；统一拒绝与 `0x0001` / 控制器地址 / `0x7F00..0x7FFF` 重叠的设备地址段；按配置项作用域隔离非 hub 实体 `unique_id` 并原地迁移旧注册表条目；修改 `NetKey` 或控制器地址时原子更新 `entry.unique_id`；修复 BTHome `0x3A 0x81` (`hold_release`) 与 `0x44` 跳字节长度（4 -> 2）。
+
 ## 1.1.8
 
 - Round 2 安全与 HA 审计修复（EXM-01..08、EM-06）：Web UI 默认回环监听并强制 Bearer/Cookie 鉴权、新增 `allow_lan_access` / `web_auth_token` 选项；Proxy-only 非回环强制 Noise PSK 与单 IP 连接限制；Web UI 有界线程池与慢客户端超时；拦截重复控制器、配网前持久化临时设备与 `DevKey`、校验 DID/MAC/单播地址段冲突；修复 MiBeacon 按钮触发器能力匹配与占用传感器误创建。
