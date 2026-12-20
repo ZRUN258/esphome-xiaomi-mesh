@@ -1043,6 +1043,23 @@ dialog h1{margin:0;font-size:16px}
   </div>
 </dialog>
 
+<dialog id="authDialog" aria-labelledby="authDialogTitle">
+  <h1 id="authDialogTitle">需要访问令牌登录</h1>
+  <p class="hint" style="margin:0">
+    当前请求未经身份验证。请输入 Web UI 访问令牌（来自 <code>EXM_WEB_TOKEN</code>、Add-on 的 <code>web_auth_token</code> 选项，或启动日志中记录的 <code>0600</code> 令牌文件）。通过 Home Assistant Ingress 访问时会自动验证，无需手动输入。
+  </p>
+  <form id="authForm" autocomplete="off">
+    <div class="field">
+      <label for="authTokenInput">访问令牌</label>
+      <input id="authTokenInput" name="token" type="password" autocomplete="current-password" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="粘贴 Web UI 访问令牌..." required>
+    </div>
+    <div id="authMsg" class="msg err" role="alert" aria-live="polite" style="margin-top:8px"></div>
+    <div class="dialog-actions" style="margin-top:12px">
+      <button type="submit" id="btnAuthLogin" class="primary">登录</button>
+    </div>
+  </form>
+</dialog>
+
 <script>
 const APP_VER = '__EXM_VERSION__';
 const DEVICE_CATEGORIES = [
@@ -1089,6 +1106,9 @@ const state = {
   espApiKey: '',
   dockerYaml: '',
   dockerPsk: '',
+  authRequired: false,
+  _authPromise: null,
+  _authResolve: null,
 };
 const $ = id => document.getElementById(id);
 const ESC_MAP = {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'};
@@ -1112,9 +1132,46 @@ function apiUrl(p){
   return new URL(clean, base).toString();
 }
 
+function promptForAuth(errMsg=''){
+  const dlg = $('authDialog');
+  if(!dlg) return Promise.resolve(false);
+  state.authRequired = true;
+  clearPollTimer();
+  closeSse();
+  const msgEl = $('authMsg');
+  if(msgEl) msgEl.textContent = errMsg || '';
+  if(state._authPromise) return state._authPromise;
+  state._authPromise = new Promise(resolve => {
+    state._authResolve = resolve;
+  });
+  if(!dlg.open && typeof dlg.showModal === 'function'){
+    try{ dlg.showModal(); }catch(_e){ dlg.setAttribute('open', ''); }
+  }
+  const inp = $('authTokenInput');
+  if(inp) setTimeout(() => inp.focus(), 0);
+  return state._authPromise;
+}
+
+function finishAuthSuccess(){
+  state.authRequired = false;
+  const dlg = $('authDialog');
+  if(dlg && dlg.open && typeof dlg.close === 'function') dlg.close();
+  const inp = $('authTokenInput');
+  if(inp) inp.value = '';
+  const msgEl = $('authMsg');
+  if(msgEl) msgEl.textContent = '';
+  const resolve = state._authResolve;
+  state._authResolve = null;
+  state._authPromise = null;
+  if(typeof connectSse === 'function') connectSse();
+  if(typeof scheduleNextPoll === 'function') scheduleNextPoll();
+  if(resolve) resolve(true);
+}
+
 async function api(url, opts={}){
   const method = (opts.method || 'GET').toUpperCase();
   const isStatus = method === 'GET' && url === 'api/status';
+  const isAuthCall = String(url || '').replace(/^\/+/, '') === 'api/auth/session';
   const headers = { ...(opts.headers || {}) };
   if(method !== 'GET' && method !== 'HEAD' && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
   if(isStatus && state.statusEtag) headers['If-None-Match'] = state.statusEtag;
@@ -1122,9 +1179,18 @@ async function api(url, opts={}){
   const tmoId = ctrl ? setTimeout(() => ctrl.abort(), 15000) : null;
   let r;
   try{
-    r = await fetch(apiUrl(url), { ...opts, headers, ...(ctrl ? { signal: ctrl.signal } : {}) });
+    r = await fetch(apiUrl(url), {
+      credentials: 'same-origin',
+      ...opts,
+      headers,
+      ...(ctrl ? { signal: ctrl.signal } : {}),
+    });
   }finally{
     if(tmoId !== null) clearTimeout(tmoId);
+  }
+  if(r.status === 401 && !isAuthCall && !opts._authRetried){
+    const ok = await promptForAuth();
+    if(ok) return api(url, { ...opts, _authRetried: true });
   }
   if(isStatus && r.status === 304) return null;
   if(isStatus){
@@ -2573,13 +2639,13 @@ function scheduleDebouncedSseRefresh(){
 }
 
 function connectSse(){
-  if(typeof EventSource === 'undefined' || document.visibilityState === 'hidden') return;
+  if(state.authRequired || typeof EventSource === 'undefined' || document.visibilityState === 'hidden') return;
   if(state.sse){
     state.sse.close();
     state.sse = null;
   }
   try{
-    const es = new EventSource(apiUrl('api/events'));
+    const es = new EventSource(apiUrl('api/events'), { withCredentials: true });
     state.sse = es;
     es.onopen = () => {
       state.sseHealthy = true;
@@ -2699,6 +2765,42 @@ if(!('closedBy' in HTMLDialogElement.prototype)){
 }
 for(const dlg of document.querySelectorAll('dialog')){
   dlg.addEventListener('close', () => { dlg.returnValue = ''; });
+}
+{
+  const authDlg = $('authDialog');
+  const authForm = $('authForm');
+  if(authDlg){
+    authDlg.addEventListener('cancel', e => {
+      if(state.authRequired) e.preventDefault();
+    });
+  }
+  if(authForm){
+    authForm.addEventListener('submit', async e => {
+      e.preventDefault();
+      const inp = $('authTokenInput');
+      const btn = $('btnAuthLogin');
+      const msgEl = $('authMsg');
+      const tok = inp ? inp.value.trim() : '';
+      if(!tok){
+        if(msgEl) msgEl.textContent = '请输入访问令牌';
+        return;
+      }
+      if(btn) btn.disabled = true;
+      if(msgEl) msgEl.textContent = '';
+      try{
+        await api('api/auth/session', {
+          method: 'POST',
+          body: JSON.stringify({ token: tok }),
+        });
+        finishAuthSuccess();
+      }catch(err){
+        if(msgEl) msgEl.textContent = '登录失败：' + (err && err.message ? err.message : '令牌无效');
+        if(inp) inp.select();
+      }finally{
+        if(btn) btn.disabled = false;
+      }
+    });
+  }
 }
 
 // Toggletip popover="hint" fallback & aria-expanded synchronization
@@ -2906,11 +3008,16 @@ $('btnDownloadAdvZip').addEventListener('click', async e => {
   e.preventDefault();
   const payload = { include_yaml: true, ...buildEspDeployPayload('local') };
   try{
-    const r = await fetch(apiUrl('api/deploy/xiaomi_mesh_adv.zip'), {
+    const fetchZip = () => fetch(apiUrl('api/deploy/xiaomi_mesh_adv.zip'), {
       method: 'POST',
+      credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
+    let r = await fetchZip();
+    if(r.status === 401 && await promptForAuth()){
+      r = await fetchZip();
+    }
     if(!r.ok) throw new Error('HTTP ' + r.status);
     triggerBlobDownload('xiaomi_mesh_adv.zip', await r.blob());
     setMsg('espDeployMsg', '');

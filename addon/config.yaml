@@ -24,6 +24,8 @@ options:
   ble_adapter: ""
   allow_lan_access: false
   web_auth_token: ""
+  trusted_proxies:
+    - "172.30.32.2"
 schema:
   web_port: port
   log_level: list(debug|info|warning|error)
@@ -31,3 +33,5 @@ schema:
   ble_adapter: str?
   allow_lan_access: bool
   web_auth_token: password?
+  trusted_proxies:
+    - str

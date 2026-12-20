@@ -6,16 +6,20 @@ import concurrent.futures
 import gzip
 import hmac
 import inspect
+import ipaddress
 import json
 import logging
 import os
 import secrets
 import socket
+import stat
+import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
 
@@ -38,8 +42,90 @@ _DEFAULT_MAX_PER_PEER = 10
 _SESSION_COOKIE_NAME = "exm_session"
 _MAX_ACTIVE_SESSIONS = 64
 _SESSION_TTL_S = 24 * 3600.0
+_DEFAULT_TRUSTED_PROXIES: frozenset[str] = frozenset({"172.30.32.2"})
 _STATUS_GZIP_LOCK = threading.Lock()
 _STATUS_GZIP_CACHE: tuple[str, bytes] | None = None
+
+_IPNet = ipaddress.IPv4Network | ipaddress.IPv6Network
+_IPAddr = ipaddress.IPv4Address | ipaddress.IPv6Address
+
+
+def _normalize_ip(raw: str) -> _IPAddr | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if "%" in s:
+        s = s.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(s)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
+def _parse_trusted_proxies(raw: Iterable[str] | str | None) -> tuple[_IPNet, ...]:
+    items: list[str] = []
+    if isinstance(raw, str):
+        items = [part.strip() for part in raw.split(",") if part.strip()]
+    elif raw is not None:
+        for entry in raw:
+            s = str(entry or "").strip()
+            if s:
+                items.append(s)
+    if not items:
+        items = sorted(_DEFAULT_TRUSTED_PROXIES)
+    nets: list[_IPNet] = []
+    for item in items:
+        try:
+            net = ipaddress.ip_network(item, strict=False)
+            if isinstance(net, ipaddress.IPv6Network) and net.network_address.ipv4_mapped is not None:
+                prefix_v4 = max(0, net.prefixlen - 96)
+                net = ipaddress.IPv4Network(
+                    f"{net.network_address.ipv4_mapped}/{prefix_v4}", strict=False
+                )
+            nets.append(net)
+        except ValueError:
+            _LOGGER.warning("Ignoring invalid trusted proxy entry: %r", item)
+    return tuple(nets)
+
+
+def _write_token_file_0600(path: Path, token: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".exm_tok_", dir=str(path.parent))
+    try:
+        os.chmod(tmp_name, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(token.strip() + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+        os.chmod(path, 0o600)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _read_token_file(path: Path) -> str:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return ""
+    if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 4096:
+        return ""
+    try:
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            os.chmod(path, 0o600)
+    except OSError:
+        pass
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
 
 
 class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
@@ -54,11 +140,15 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
         max_per_peer: int = _DEFAULT_MAX_PER_PEER,
         request_timeout: float = _HEADER_TIMEOUT_S,
         auth_token: str = "",
+        auth_token_path: Path | None = None,
+        trusted_proxies: tuple[_IPNet, ...] = (),
     ) -> None:
         self.max_workers = max(1, int(max_workers))
         self.max_per_peer = max(1, int(max_per_peer))
         self.request_timeout = max(0.2, float(request_timeout))
         self.auth_token = auth_token or secrets.token_urlsafe(32)
+        self.auth_token_path: Path | None = auth_token_path
+        self.trusted_proxies: tuple[_IPNet, ...] = trusted_proxies
         self._sessions_lock = threading.Lock()
         self._sessions: dict[str, float] = {}
         self._conn_lock = threading.Lock()
@@ -70,6 +160,19 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
             thread_name_prefix="web-worker",
         )
         super().__init__(server_address, RequestHandlerClass)
+
+    def is_trusted_ingress_request(self, peer_ip: str, ingress_path: str) -> bool:
+        if not ingress_path or not ingress_path.startswith("/"):
+            return False
+        if not self.trusted_proxies:
+            return False
+        addr = _normalize_ip(peer_ip)
+        if addr is None:
+            return False
+        return any(
+            addr.version == net.version and addr in net
+            for net in self.trusted_proxies
+        )
 
     def create_session(self) -> str:
         now = time.monotonic()
@@ -289,12 +392,18 @@ def _parse_bool(raw: Any, *, default: bool = False) -> bool:
     return bool(raw)
 
 
-def _resolve_web_auth_token(app: BridgeApp, explicit: str | None) -> str:
+def _resolve_web_auth_token(
+    app: BridgeApp,
+    explicit: str | None,
+    *,
+    token_file: str | Path | None = None,
+) -> tuple[str, Path | None]:
     if explicit and explicit.strip():
-        return explicit.strip()
+        return explicit.strip(), None
     env_tok = os.environ.get("EXM_WEB_TOKEN", "").strip()
+    env_tok_file = os.environ.get("EXM_WEB_TOKEN_FILE", "").strip()
     if env_tok:
-        return env_tok
+        return env_tok, (Path(env_tok_file) if env_tok_file else None)
     store = getattr(app, "store", None)
     cfg = getattr(store, "config", None) if store is not None else None
     if isinstance(cfg, dict):
@@ -302,11 +411,50 @@ def _resolve_web_auth_token(app: BridgeApp, explicit: str | None) -> str:
         if isinstance(web_cfg, dict):
             existing = str(web_cfg.get("auth_token") or "").strip()
             if existing:
-                return existing
-            generated = secrets.token_urlsafe(32)
-            web_cfg["auth_token"] = generated
-            return generated
-    return secrets.token_urlsafe(32)
+                return existing, None
+    tok_path: Path | None = None
+    if token_file:
+        tok_path = Path(token_file)
+    elif env_tok_file:
+        tok_path = Path(env_tok_file)
+    else:
+        store_path = getattr(store, "path", None) if store is not None else None
+        if store_path is not None:
+            tok_path = Path(store_path).with_name("web_auth_token")
+    if tok_path is not None:
+        saved = _read_token_file(tok_path)
+        if saved:
+            return saved, tok_path
+        generated = secrets.token_urlsafe(32)
+        try:
+            _write_token_file_0600(tok_path, generated)
+            _LOGGER.warning(
+                "Generated Web UI auth token at %s (mode 0600). "
+                "Read this file to sign in directly; verified HA Ingress requests bypass token login.",
+                tok_path,
+            )
+            return generated, tok_path
+        except OSError as exc:
+            _LOGGER.warning("Failed to persist Web UI auth token to %s: %s", tok_path, exc)
+    return secrets.token_urlsafe(32), None
+
+
+def _resolve_trusted_proxies(
+    app: BridgeApp,
+    explicit: Iterable[str] | str | None,
+) -> tuple[_IPNet, ...]:
+    if explicit is not None:
+        return _parse_trusted_proxies(explicit)
+    env_raw = os.environ.get("EXM_TRUSTED_PROXIES", "").strip()
+    if env_raw:
+        return _parse_trusted_proxies(env_raw)
+    store = getattr(app, "store", None)
+    cfg = getattr(store, "config", None) if store is not None else None
+    if isinstance(cfg, dict):
+        web_cfg = cfg.get("web")
+        if isinstance(web_cfg, dict) and web_cfg.get("trusted_proxies"):
+            return _parse_trusted_proxies(web_cfg.get("trusted_proxies"))
+    return _parse_trusted_proxies(None)
 
 
 def create_web_server(
@@ -316,13 +464,16 @@ def create_web_server(
     port: int,
     *,
     auth_token: str | None = None,
+    token_file: str | Path | None = None,
+    trusted_proxies: Iterable[str] | str | None = None,
     max_workers: int = _DEFAULT_MAX_WORKERS,
     max_per_peer: int = _DEFAULT_MAX_PER_PEER,
     request_timeout: float = _HEADER_TIMEOUT_S,
     request_deadline: float = _REQUEST_DEADLINE_S,
 ) -> ThreadingHTTPServer:
     """Create a bounded, authenticated `ThreadingHTTPServer` wired to `BridgeApp`."""
-    eff_token = _resolve_web_auth_token(app, auth_token)
+    eff_token, eff_token_path = _resolve_web_auth_token(app, auth_token, token_file=token_file)
+    eff_trusted_proxies = _resolve_trusted_proxies(app, trusted_proxies)
     eff_req_timeout = max(0.2, float(request_timeout))
     eff_req_deadline = max(0.2, float(request_deadline))
 
@@ -391,7 +542,11 @@ def create_web_server(
             if presented and hmac.compare_digest(presented, self.server.auth_token):  # type: ignore[attr-defined]
                 return True
             sess_tok = self._extract_session_cookie()
-            return bool(sess_tok and self.server.validate_session(sess_tok))  # type: ignore[attr-defined]
+            if sess_tok and self.server.validate_session(sess_tok):  # type: ignore[attr-defined]
+                return True
+            peer_ip = str(self.client_address[0]) if self.client_address else ""
+            ingress_path = str(self.headers.get("X-Ingress-Path") or "").strip()
+            return bool(self.server.is_trusted_ingress_request(peer_ip, ingress_path))  # type: ignore[attr-defined]
 
         def _require_auth(self) -> bool:
             if self._is_authenticated():
@@ -1216,6 +1371,8 @@ def create_web_server(
         max_per_peer=max_per_peer,
         request_timeout=eff_req_timeout,
         auth_token=eff_token,
+        auth_token_path=eff_token_path,
+        trusted_proxies=eff_trusted_proxies,
     )
     server.daemon_threads = True
     server._sse_shutdown_evt = threading.Event()  # type: ignore[attr-defined]

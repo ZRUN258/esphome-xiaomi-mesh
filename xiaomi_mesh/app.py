@@ -3710,6 +3710,18 @@ class BridgeApp:
             self._web_server = create_web_server(self, self._loop, whost, wport)
             start_web_thread(self._web_server)
             _LOGGER.info("Web UI listening on http://%s:%d", whost, wport)
+            tok_path = getattr(self._web_server, "auth_token_path", None)
+            if tok_path is not None:
+                _LOGGER.info(
+                    "Web UI auth token file: %s (mode 0600; enter token in login prompt or Bearer header)",
+                    tok_path,
+                )
+            trusted = getattr(self._web_server, "trusted_proxies", ())
+            if trusted:
+                _LOGGER.info(
+                    "Web UI trusting HA Ingress requests from proxy networks: %s",
+                    ", ".join(str(n) for n in trusted),
+                )
 
     def _on_trim_idle_caches(self) -> None:
         self._trim_handle = None
