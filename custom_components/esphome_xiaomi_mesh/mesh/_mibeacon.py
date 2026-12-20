@@ -64,6 +64,7 @@ _BTHOME_BUTTON_NAMES = {
     5: "long_double",
     6: "long_triple",
     0x80: "hold",
+    0x81: "hold_release",
 }
 _PASSIVE_SVC_SET = frozenset((0xFE95, *PASSIVE_BLE_SVC_UUIDS))
 _REBOOT_SILENCE_S = 600.0
@@ -863,7 +864,7 @@ _BTHOME_SKIP_SIZES: dict[int, int] = {
     0x41: 2,
     0x42: 3,
     0x43: 2,
-    0x44: 4,
+    0x44: 2,
     0x46: 1,
     0x47: 2,
     0x48: 2,
