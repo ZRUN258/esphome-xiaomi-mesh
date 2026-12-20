@@ -221,11 +221,28 @@ def encode_hsl_set(lightness: int, hue: int, saturation: int, tid: int, *, ack: 
     return _ENCODE_HSL_SET(max(0, min(65535, int(lightness))), int(hue) & 0xFFFF, max(0, min(65535, int(saturation))), tid & 0xFF, ack)
 
 
+_STRICT_INT_BOUNDS: dict[str, tuple[int, int]] = {
+    "uint8": (0, 0xFF),
+    "int8": (-0x80, 0x7F),
+    "uint16": (0, 0xFFFF),
+    "int16": (-0x8000, 0x7FFF),
+    "uint32": (0, 0xFFFFFFFF),
+    "int32": (-0x80000000, 0x7FFFFFFF),
+}
+
+
 def encode_miot_value(fmt: str, value: Any, *, strict: bool = False) -> bytes | None:
     if strict:
         f = (fmt or "").strip().lower()
-        if f in ("uint8", "int8", "uint16", "int16", "uint32", "int32") and isinstance(value, bool):
-            pass
+        bounds = _STRICT_INT_BOUNDS.get(f)
+        if bounds is not None:
+            if isinstance(value, bool):
+                raise TypeError(f"bool value not allowed for strict {fmt}")
+            if not isinstance(value, int):
+                raise TypeError(f"expected int for strict {fmt}, got {type(value).__name__}")
+            lo, hi = bounds
+            if not (lo <= value <= hi):
+                raise ValueError(f"{fmt} value {value} out of range [{lo}, {hi}]")
     out = _ENCODE_MIOT_VALUE(str(fmt or ""), value)
     if strict and out is None:
         raise KeyError(fmt)

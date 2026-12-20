@@ -313,7 +313,10 @@ def _mac_int_to_str_cached(address: int) -> str:
 
 def mac_int_to_str(address: int) -> str:
     """Convert ESPHome uint64 BLE address to `AA:BB:CC:DD:EE:FF`."""
-    return _mac_int_to_str_cached(int(address))
+    addr = int(address)
+    if not (0 <= addr <= 0xFFFFFFFFFFFF):
+        raise ValueError(f"BLE address out of 48-bit range: {addr:#x}")
+    return _mac_int_to_str_cached(addr)
 
 
 @functools.lru_cache(maxsize=256)
@@ -839,6 +842,7 @@ class PassiveBleResult:
 
 _BTHOME_SKIP_SIZES: dict[int, int] = {
     0x09: 1,
+    0x0F: 1,
     0x16: 1,
     0x17: 1,
     0x18: 1,
@@ -1420,6 +1424,8 @@ def decode_bthome_v2_service_data(
             pos += 2
         elif oid in (0x53, 0x54) and pos + 1 <= n:
             slen = payload[pos]
+            if pos + 1 + slen > n:
+                break
             pos += 1 + slen
         elif (skip := _BTHOME_SKIP_SIZES.get(oid)) is not None and pos + skip <= n:
             pos += skip

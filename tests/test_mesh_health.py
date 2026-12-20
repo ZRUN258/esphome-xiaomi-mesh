@@ -211,3 +211,30 @@ class TestMeshHealthMonitor(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await sched.run_once())
         self.assertEqual(probed, ["spot1"])
         self.assertIs(tracker.state_of("spot1"), HealthState.ONLINE)
+
+    def test_offline_non_failure_probe_advances_backoff(self) -> None:
+        now = [100.0]
+        cfg = HealthMonitorConfig(
+            startup_grace_min_s=0.0,
+            startup_grace_jitter_s=0.0,
+            offline_backoff_s=180.0,
+        )
+        tracker = MeshHealthTracker(cfg, clock=lambda: now[0], rng=lambda: 0.0)
+        tracker.register("spot_off", PowerSource.MAINS, now=now[0], initial_online=False)
+        rec = tracker.get("spot_off")
+        self.assertIsNotNone(rec)
+        rec.next_probe_at = now[0]
+        self.assertIsNone(
+            tracker.record_probe_result("spot_off", outcome=ProbeOutcome.TX_FAILED, now=now[0])
+        )
+        self.assertAlmostEqual(rec.next_probe_at, 280.0)
+        rec.next_probe_at = now[0]
+        self.assertIsNone(
+            tracker.record_probe_result(
+                "spot_off",
+                outcome=ProbeOutcome.NO_RESPONSE,
+                cmd=_health.ProbeCommand(2, 1, verified=False),
+                now=now[0],
+            )
+        )
+        self.assertAlmostEqual(rec.next_probe_at, 280.0)

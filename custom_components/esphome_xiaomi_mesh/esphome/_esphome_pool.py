@@ -1419,6 +1419,10 @@ class EspHomeProxyPool:
 
     async def stop(self) -> None:
         self._running = False
+        ack_timer = getattr(self, "_partial_ack_handle", None)
+        if ack_timer is not None:
+            ack_timer.cancel()
+            self._partial_ack_handle = None
         self._wake_gatt_manager()
         self._proxy_generations.clear()
         for _w_kind, _w_src, fut in list(self._event_waiters):
@@ -2095,15 +2099,30 @@ class EspHomeProxyPool:
             self.mesh_gatt_rx_total += 1
             self._emit_mesh_event(evt, proxy_key)
 
+    def _on_partial_ack_timer(self) -> None:
+        self._partial_ack_handle = None
+        if self._running:
+            self._schedule_pending_segment_acks()
+
     def _schedule_pending_segment_acks(self) -> None:
         if not self.has_active_gatt and not self.has_adv_tx:
             return
-        if not self.mesh.has_pending_segment_acks():
-            return
-        acks = self.mesh.pop_pending_segment_acks()
-        if not acks:
-            return
-        self._spawn_bg(self._send_segment_acks(acks), name="mesh-seg-ack")
+        if self.mesh.has_pending_segment_acks():
+            acks = self.mesh.pop_pending_segment_acks()
+            if acks:
+                self._spawn_bg(self._send_segment_acks(acks), name="mesh-seg-ack")
+        delay_fn = getattr(self.mesh, "next_partial_ack_delay", None)
+        delay = delay_fn() if callable(delay_fn) else None
+        if delay is not None and self._running:
+            if getattr(self, "_partial_ack_handle", None) is None:
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    return
+                self._partial_ack_handle = loop.call_later(
+                    max(0.05, float(delay)),
+                    self._on_partial_ack_timer,
+                )
 
     async def _send_segment_acks(self, ack_pdus: list[bytes]) -> None:
         ordered = self._select_ordered_gatt_sessions()
@@ -2694,21 +2713,14 @@ class EspHomeProxyPool:
                 cccd_timeout=_budget(4.0),
             )
 
-            # Initialize Mesh Proxy Filter to Blacklist (accept all) on 0x2ADD (best-effort, non-fatal)
+            # Initialize Mesh Proxy Filter to Blacklist (accept all) on 0x2ADD (required for session readiness)
             filter_pdu = self.mesh.build_proxy_set_filter_type_pdu(PROXY_FILTER_BLACKLIST)
             if filter_pdu:
                 async with self._proxy_tx_lock(cand.proxy_key):
-                    try:
-                        await asyncio.wait_for(
-                            client.ble_write_gatt(addr_int, h_in, filter_pdu, response=False),
-                            timeout=_budget(4.0),
-                        )
-                    except Exception as exc:
-                        _LOGGER.debug(
-                            "Proxy Config Blacklist filter write ignored on %s: %s",
-                            cand.ble_mac,
-                            exc,
-                        )
+                    await asyncio.wait_for(
+                        client.ble_write_gatt(addr_int, h_in, filter_pdu, response=False),
+                        timeout=_budget(4.0),
+                    )
             return sess
         except asyncio.CancelledError:
             ble_addrs = getattr(client, "ble_connected_addrs", None)

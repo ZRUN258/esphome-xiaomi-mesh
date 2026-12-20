@@ -755,6 +755,7 @@ class EspHomeProxyClient:
         self._sub_max_retries: int = 3
         self.rtt_ms: float | None = None
         self.adv_count: int = 0
+        self.bad_adv_addr_dropped: int = 0
         self.last_error: str = ""
         self._ble_connected_addrs: set[int] = set()
         self._peer_disconnecting: bool = False
@@ -1458,6 +1459,9 @@ class EspHomeProxyClient:
             if cb is not None and items:
                 for item in items:
                     addr_int = int(item["address"])
+                    if not (0 <= addr_int <= 0xFFFFFFFFFFFF):
+                        self.bad_adv_addr_dropped += 1
+                        continue
                     adv = ParsedBleAdv(
                         mac=mac_int_to_str(addr_int),
                         rssi=int(item["rssi"]),

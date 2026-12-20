@@ -814,11 +814,18 @@ class MeshHealthTracker:
             if rec.state is HealthState.SUSPECT:
                 delay = cfg.retry_backoff_base_s * (1.5 ** min(rec.retry_count, 4))
                 rec.next_probe_at = ts + delay
+            elif rec.state is HealthState.OFFLINE:
+                rec.next_probe_at = ts + max(0.0, cfg.offline_backoff_s)
             return None
 
         # Genuine NO_RESPONSE when TX succeeded and observer RX is healthy
         if cmd is not None and not cmd.verified:
             self._bump_outcome(ProbeOutcome.UNVERIFIED_COMMAND)
+            if rec.state is HealthState.SUSPECT:
+                delay = cfg.retry_backoff_base_s * (1.5 ** min(rec.retry_count, 4))
+                rec.next_probe_at = ts + delay
+            elif rec.state is HealthState.OFFLINE:
+                rec.next_probe_at = ts + max(0.0, cfg.offline_backoff_s)
             return None
         if cmd is not None:
             cmd.fail_count += 1

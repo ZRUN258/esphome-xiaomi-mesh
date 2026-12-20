@@ -17,7 +17,6 @@ import math
 import os
 import re
 import struct
-import threading
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
@@ -1842,6 +1841,21 @@ class MeshEngine:
             now = time.monotonic()
             return any((now - b.created_at) >= _SEG_PARTIAL_ACK_AFTER_S for b in self._segs.values())
         return False
+
+    def next_partial_ack_delay(self) -> float | None:
+        """Return seconds until the next incomplete unicast RX session needs a partial BlockAck."""
+        if not self._segs:
+            return None
+        now = time.monotonic()
+        best: float | None = None
+        for b in self._segs.values():
+            if b.dst == self.unicast_address and 1 <= b.src <= 0x7FFF and not b.partial_ack_sent:
+                rem = _SEG_PARTIAL_ACK_AFTER_S - (now - b.created_at)
+                if rem <= 0.0:
+                    return 0.0
+                if best is None or rem < best:
+                    best = rem
+        return best
 
     def pop_pending_segment_acks(self) -> list[bytes]:
         """Drain queued inbound Segment Acks and any selective TX segment retransmits."""

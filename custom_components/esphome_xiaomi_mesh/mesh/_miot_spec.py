@@ -49,9 +49,9 @@ _CATALOG_LOOKUP_TEMPLATE_BY_URN = _NATIVE.catalog_lookup_template_by_urn
 _CATALOG_CLEAR_CACHE = _NATIVE.catalog_clear_cache
 
 try:
-    from .remote_catalog import community_catalog_pr_url, fetch_remote_model_entry
+    from .remote_catalog import fetch_remote_model_entry
 except ImportError:
-    from ..core._remote_catalog import community_catalog_pr_url, fetch_remote_model_entry
+    from ..core._remote_catalog import fetch_remote_model_entry
 
 _LOGGER = logging.getLogger(__name__)
 _DEFAULT_BASE_URL = "https://miot-spec.org/miot-spec-v2"
