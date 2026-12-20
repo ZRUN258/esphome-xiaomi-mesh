@@ -1,0 +1,155 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 680" width="1120" height="680" role="img" aria-label="ESPHome Xiaomi Mesh Native BLE Mesh 1.0/2.0 Bridge Architecture (v1.1.7)">
+  <defs>
+    <style>
+      .bg { fill: #f8fafc; }
+      .header { fill: #0f172a; }
+      .title { fill: #ffffff; font: 700 22px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      .subtitle { fill: #94a3b8; font: 400 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      .panel { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.5; rx: 14; }
+      .panel-blue { fill: #eff6ff; stroke: #93c5fd; stroke-width: 1.5; rx: 14; }
+      .panel-green { fill: #f0fdf4; stroke: #86efac; stroke-width: 1.5; rx: 14; }
+      .panel-amber { fill: #fffbeb; stroke: #fcd34d; stroke-width: 1.5; rx: 14; }
+      .sec-title { fill: #0f172a; font: 700 14px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      .box { fill: #ffffff; stroke: #94a3b8; stroke-width: 1.2; rx: 10; }
+      .box-accent { fill: #1d4ed8; stroke: #1e40af; stroke-width: 1.2; rx: 10; }
+      .box-title { fill: #0f172a; font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      .box-title-w { fill: #ffffff; font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      .mono { fill: #475569; font: 400 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .mono-w { fill: #dbeafe; font: 400 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .badge-bg { fill: #064e3b; stroke: #10b981; stroke-width: 1.2; rx: 10; }
+      .badge-top { fill: #ecfdf5; font: 700 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      .badge-sub { fill: #a7f3d0; font: 500 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .arrow { stroke: #64748b; stroke-width: 1.8; fill: none; marker-end: url(#arrowHead); }
+      .arrow-blue { stroke: #2563eb; stroke-width: 1.8; fill: none; marker-end: url(#arrowBlue); }
+    </style>
+    <marker id="arrowHead" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0,1 L7,4 L0,7 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrowBlue" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0,1 L7,4 L0,7 z" fill="#2563eb"/>
+    </marker>
+  </defs>
+
+  <rect width="1120" height="680" class="bg"/>
+
+  <!-- Header -->
+  <rect x="24" y="20" width="1072" height="72" rx="14" class="header"/>
+  <text x="46" y="51" class="title">ESPHome Xiaomi Mesh — Native BLE Mesh 1.0/2.0 Bridge (v1.1.7)</text>
+  <text x="46" y="74" class="subtitle">Stock ESP32 Bluetooth Proxies · Pure-Rust xiaomi_mesh_native Core · HA 2026.9+ · 4 Deploy Modes</text>
+  <rect x="838" y="32" width="236" height="48" class="badge-bg"/>
+  <text x="956" y="53" text-anchor="middle" class="badge-top">100% Local · No Hub</text>
+  <text x="956" y="70" text-anchor="middle" class="badge-sub">Rust PyO3 · 6-Arch Wheels</text>
+
+  <!-- Core Engine Band -->
+  <rect x="24" y="108" width="1072" height="92" class="panel-blue"/>
+  <text x="44" y="133" class="sec-title">Core Engine (xiaomi_mesh_native · protocol_core · mesh_crypto)</text>
+  <rect x="44" y="144" width="240" height="44" class="box-accent"/>
+  <text x="62" y="164" class="box-title-w">Rust Native Crypto Core</text>
+  <text x="62" y="180" class="mono-w">AES-CCM · k2/k3/s1 · SAR · 0x2A</text>
+
+  <rect x="304" y="144" width="260" height="44" class="box"/>
+  <text x="322" y="164" class="box-title">SIG Mesh 1.0/2.0 Engine</text>
+  <text x="322" y="180" class="mono">0x038F · SIG HSL · BlockAck · RPL</text>
+
+  <rect x="584" y="144" width="236" height="44" class="box"/>
+  <text x="602" y="164" class="box-title">MIoT Spec &amp; Key Store</text>
+  <text x="602" y="180" class="mono">256-SEQ WAL · Cloud QR · Offline</text>
+
+  <rect x="840" y="144" width="236" height="44" class="box"/>
+  <text x="858" y="164" class="box-title">Lifeguard 3-State Health</text>
+  <text x="858" y="180" class="mono">Online/Suspect/Offline · EMA/p90</text>
+
+  <!-- Left Column: Proxy Pool & Bearers -->
+  <rect x="24" y="218" width="526" height="248" class="panel"/>
+  <text x="44" y="244" class="sec-title">1. Distributed Proxy Pool &amp; Radio Ingress / Egress</text>
+
+  <rect x="44" y="258" width="232" height="58" class="box"/>
+  <text x="58" y="279" class="box-title">ESPHome Proxy Pool (:6053)</text>
+  <text x="58" y="296" class="mono">Noise NNpsk0 · multi-proxy pool</text>
+  <text x="58" y="310" class="mono">RSSI affinity · failover &amp; dedup</text>
+
+  <rect x="296" y="258" width="234" height="58" class="box"/>
+  <text x="310" y="279" class="box-title">GATT Proxy Bearer (0x1828)</text>
+  <text x="310" y="296" class="mono">SAR reassembly · Blacklist filter</text>
+  <text x="310" y="310" class="mono">verify &amp; retry scheduler</text>
+
+  <rect x="44" y="330" width="232" height="58" class="box"/>
+  <text x="58" y="351" class="box-title">Mesh ADV Bearer (0x2A / 0x2B)</text>
+  <text x="58" y="368" class="mono">xiaomi_mesh_adv stagger co-TX</text>
+  <text x="58" y="382" class="mono">IV Update sync · raw HCI 0x2A</text>
+
+  <rect x="296" y="330" width="234" height="58" class="box"/>
+  <text x="310" y="351" class="box-title">Passive BLE Decoders</text>
+  <text x="310" y="368" class="mono">MiBeacon 0xFE95 v2–v5 AES-CCM</text>
+  <text x="310" y="382" class="mono">BTHome v1/v2 · ATC · Qingping</text>
+
+  <rect x="44" y="402" width="486" height="48" class="panel-amber"/>
+  <text x="60" y="423" class="box-title">Reliability &amp; Anti-Storm Protection</text>
+  <text x="60" y="439" class="mono">1-inflight/gw · 500ms spacing · control preemption · circuit breaker</text>
+
+  <!-- Right Column: Devices -->
+  <rect x="570" y="218" width="526" height="248" class="panel-green"/>
+  <text x="590" y="244" class="sec-title">2. Supported Xiaomi &amp; Multi-Brand BLE / Mesh Devices</text>
+
+  <rect x="590" y="258" width="234" height="58" class="box"/>
+  <text x="604" y="279" class="box-title">Mains Mesh Lights &amp; Switches</text>
+  <text x="604" y="296" class="mono">0x038F &amp; SIG Lightness/CTL/HSL</text>
+  <text x="604" y="310" class="mono">multi-gang switches · flex mode</text>
+
+  <rect x="842" y="258" width="234" height="58" class="box"/>
+  <text x="856" y="279" class="box-title">Relays, Plugs &amp; Curtains</text>
+  <text x="856" y="296" class="mono">power/energy · cover position</text>
+  <text x="856" y="310" class="mono">group multicast · scene sync</text>
+
+  <rect x="590" y="330" width="234" height="58" class="box"/>
+  <text x="604" y="351" class="box-title">Passive &amp; Sleepy Sensors</text>
+  <text x="604" y="368" class="mono">T/H · motion · door · flood · smoke</text>
+  <text x="604" y="382" class="mono">mmWave mains occupancy allowlist</text>
+
+  <rect x="842" y="330" width="234" height="58" class="box"/>
+  <text x="856" y="351" class="box-title">Remotes, Knobs &amp; Locks</text>
+  <text x="856" y="368" class="mono">wireless switches · dimmer knobs</text>
+  <text x="856" y="382" class="mono">event-only passive · zero probe</text>
+
+  <rect x="590" y="402" width="486" height="48" class="box"/>
+  <text x="606" y="423" class="box-title">Zero-Config Key &amp; Room Experience</text>
+  <text x="606" y="439" class="mono">One-QR Xiaomi Cloud sync · local provisioning (RDT) · RSSI room hints</text>
+
+  <!-- Bottom Row: 4 Deployment Modes -->
+  <rect x="24" y="484" width="1072" height="176" class="panel"/>
+  <text x="44" y="510" class="sec-title">3. Four Deployment Modes &amp; Home Assistant Surfaces</text>
+
+  <rect x="44" y="524" width="246" height="116" class="box"/>
+  <text x="60" y="546" class="box-title">Mode A: HACS Integration</text>
+  <text x="60" y="564" class="mono">custom_components/esphome_...</text>
+  <text x="60" y="582" class="mono">native HA 2026.9+ entities</text>
+  <text x="60" y="598" class="mono">reuses HA Bluetooth stack</text>
+  <text x="60" y="614" class="mono">ConfigEntry + runtime_data</text>
+
+  <rect x="306" y="524" width="246" height="116" class="box"/>
+  <text x="322" y="546" class="box-title">Mode B: Docker Container</text>
+  <text x="322" y="564" class="mono">ghcr.io multi-arch image</text>
+  <text x="322" y="582" class="mono">Web UI 2.0 :18090</text>
+  <text x="322" y="598" class="mono">HA MQTT Discovery bridge</text>
+  <text x="322" y="614" class="mono">zero HA plugin dependency</text>
+
+  <rect x="568" y="524" width="246" height="116" class="box"/>
+  <text x="584" y="546" class="box-title">Mode C: HAOS Add-on</text>
+  <text x="584" y="564" class="mono">one-click Supervisor install</text>
+  <text x="584" y="582" class="mono">auto MQTT &amp; host network</text>
+  <text x="584" y="598" class="mono">persistent /data keys &amp; SEQ</text>
+  <text x="584" y="614" class="mono">ARM64 / AMD64 / ARMv7</text>
+
+  <rect x="830" y="524" width="246" height="116" class="box"/>
+  <text x="846" y="546" class="box-title">Mode D: Linux / N1 Proxy</text>
+  <text x="846" y="564" class="mono">stateless :6053 ESPHome srv</text>
+  <text x="846" y="582" class="mono">raw BlueZ HCI 0x2A TX/RX</text>
+  <text x="846" y="598" class="mono">plugs into HA or UniHome</text>
+  <text x="846" y="614" class="mono">ultra-low CPU &amp; RAM</text>
+
+  <!-- Vertical Connectors -->
+  <line x1="287" y1="200" x2="287" y2="218" class="arrow-blue"/>
+  <line x1="833" y1="200" x2="833" y2="218" class="arrow-blue"/>
+  <line x1="287" y1="466" x2="287" y2="484" class="arrow"/>
+  <line x1="833" y1="466" x2="833" y2="484" class="arrow"/>
+</svg>

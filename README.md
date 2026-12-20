@@ -69,38 +69,7 @@
 
 ## 架构总览
 
-```mermaid
-flowchart LR
-  subgraph Devices["小米 BLE / Mesh 设备"]
-    M1["常电 Mesh 灯 / 开关 / 插座<br/>(0x1828 GATT Proxy + 中继)"]
-    M2["单火开关 / Mesh 传感器<br/>(0x2A Mesh ADV)"]
-    MB["温湿度 / 门磁 / 人体 / 按键 / 体重秤<br/>(0xFE95 / BTHome / 多品牌 BLE)"]
-  end
-
-  subgraph Proxies["普通 ESP32 (标准 ESPHome bluetooth_proxy)"]
-    E1["客厅 ESP32<br/>active: true"]
-    E2["卧室 ESP32 / 大金 BRY88AB151K<br/>active: true"]
-    E3["可选: xiaomi_mesh_adv<br/>(无 0x1828 节点时直发 0x2A)"]
-  end
-
-  subgraph Core["esphome-xiaomi-mesh"]
-    HACS["方式 A: HACS 原生集成<br/>(直接复用 HA Bluetooth 栈)"]
-    BR["方式 B/C: Docker / HAOS Add-on<br/>(Web UI 2.0 :18090 + HA MQTT)"]
-    PX["方式 D: Linux / N1 纯蓝牙代理 (:6053)<br/>(无状态透传 + Raw HCI 0x2A 收发)"]
-  end
-
-  M1 <-->|"GATT 0x1828"| E1
-  M2 -->|"AD 0x2A"| E2
-  M2 <-->|"可选 Raw HCI 0x2A"| PX
-  MB -->|"0xFE95 / BLE"| E1
-  MB -->|"0xFE95 / BLE"| E2
-  E3 -.->|"可选 0x2A TX"| M2
-  E1 <--> Core
-  E2 <--> Core
-  E3 <--> Core
-  PX -.->|":6053"| HACS
-  Core <--> HA["Home Assistant<br/>light / switch / cover / climate / select / number / event / sensor / binary_sensor"]
-```
+![ESPHome Xiaomi Mesh 架构总览](docs/architecture_zh.svg)
 
 ---
 
@@ -218,6 +187,8 @@ python3 -m unittest discover -s tests -v
 ---
 
 ## English Summary
+
+![ESPHome Xiaomi Mesh Architecture Overview](docs/architecture.svg)
 
 **esphome-xiaomi-mesh** turns stock ESP32s running **ESPHome `bluetooth_proxy` (`active: true`)** or Linux Bluetooth adapters into a local **Xiaomi BLE Mesh 1.0 / 2.0, MiBeacon (`0xFE95`), and Multi-Brand BLE** bridge for Home Assistant — coexisting cleanly with BTHome and existing HA integrations.
 
