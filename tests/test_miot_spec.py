@@ -882,7 +882,11 @@ class TestMiotSpecMqttAndWebUi(unittest.IsolatedAsyncioTestCase):
             start_web_thread(server)
             try:
                 def _get_status() -> dict[str, Any]:
-                    with urlopen(f"http://127.0.0.1:{port}/api/status", timeout=3) as resp:
+                    req = Request(
+                        f"http://127.0.0.1:{port}/api/status",
+                        headers={"Authorization": f"Bearer {server.auth_token}"},
+                    )
+                    with urlopen(req, timeout=3) as resp:
                         return json.loads(resp.read().decode("utf-8"))
 
                 status = await asyncio.to_thread(_get_status)
@@ -896,7 +900,11 @@ class TestMiotSpecMqttAndWebUi(unittest.IsolatedAsyncioTestCase):
                     req = Request(
                         f"http://127.0.0.1:{port}/api/mesh/spec/sync",
                         data=b"{}",
-                        headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"},
+                        headers={
+                            "Content-Type": "application/json",
+                            "Origin": f"http://127.0.0.1:{port}",
+                            "Authorization": f"Bearer {server.auth_token}",
+                        },
                         method="POST",
                     )
                     with urlopen(req, timeout=3) as resp:

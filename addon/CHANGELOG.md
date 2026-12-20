@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.8
+
+- Round 2 安全与 HA 审计修复（EXM-01..08、EM-06）：Web UI 默认回环监听并强制 Bearer/Cookie 鉴权、新增 `allow_lan_access` / `web_auth_token` 选项；Proxy-only 非回环强制 Noise PSK 与单 IP 连接限制；Web UI 有界线程池与慢客户端超时；拦截重复控制器、配网前持久化临时设备与 `DevKey`、校验 DID/MAC/单播地址段冲突；修复 MiBeacon 按钮触发器能力匹配与占用传感器误创建。
+- 修复 `protocol_core.s1()` 对 `memoryview` / `bytearray` 输入的 `bytes(m)` 转换兼容（含 HACS 镜像同步）。
+
 ## 1.1.7
 
 - 底层共享内核升级至 `smarthome-core@d706d0b`（MQTT QoS 2 所有权防分裂、IPv6 方括号主机规范化、IoHub 事件排序与底层稳定性加固，零新增外部依赖）。

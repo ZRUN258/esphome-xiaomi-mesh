@@ -17,9 +17,11 @@ services:
       - EXM_PROXY_HOST=0.0.0.0
       - EXM_PROXY_PORT=6053
       - EXM_PROXY_NAME=linux-ble-proxy
-      # Optional: pin adapter (hci0), Noise encryption PSK (32-byte Base64), or disable raw HCI 0x2A
+      # Required for non-loopback bind: 32-byte Base64 Noise NNpsk0 encryption key
+      # Generate with: python3 -c "import base64,secrets; print(base64.b64encode(secrets.token_bytes(32)).decode())"
+      - EXM_PROXY_PSK=${EXM_PROXY_PSK:?EXM_PROXY_PSK must be set to a 32-byte Base64 Noise key}
+      # Optional: pin adapter (hci0) or disable raw HCI 0x2A
       # - EXM_BLE_ADAPTER=hci0
-      # - EXM_PROXY_PSK=your_32_byte_base64_noise_psk=
       # - EXM_PROXY_RAW_HCI=auto
     mem_limit: 128m
     pids_limit: 48

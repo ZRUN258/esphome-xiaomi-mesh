@@ -43,6 +43,7 @@ except ImportError:  # pragma: no cover - optional when HA bluetooth disabled
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import ConfigEntryError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.storage import Store
 
@@ -116,6 +117,7 @@ from ..mesh import (
     decode_mibeacon_eid,
     decrypt_mibeacon,
     find_default_power_on_prop,
+    find_device_routing_conflicts,
     find_switch_flex_prop,
     frame_prov_pdu,
     infer_nearest_room,
@@ -151,7 +153,12 @@ from ..mesh._mibeacon import (
     parse_mesh_raw_ad,
 )
 from ..mesh._miot_spec import query_props_for_device
-from ._bundle import HEX24_OR_32_RE, VALID_CATEGORIES, _norm_split_names
+from ._bundle import (
+    HEX24_OR_32_RE,
+    VALID_CATEGORIES,
+    _norm_split_names,
+    compute_controller_unique_id,
+)
 from ._entity_base import strip_device_identifiers_from_config, update_config_entry_data
 from ._native_loader import load_native
 from ._seq_store import MeshSeqJournal
@@ -499,9 +506,23 @@ class XiaomiMeshCoordinator:
             )
             self._persisted_seq = self.mesh.seq
             self._persisted_iv = self.mesh.iv_index
-        for item in data.get(CONF_DEVICES, []):
-            if not isinstance(item, dict):
-                continue
+        raw_devices = [item for item in data.get(CONF_DEVICES, []) if isinstance(item, dict)]
+        conflicts = find_device_routing_conflicts(raw_devices)
+        if conflicts:
+            summary = "; ".join(conflicts)
+            if ir is not None:
+                with contextlib.suppress(Exception):
+                    ir.async_create_issue(
+                        self.hass,
+                        DOMAIN,
+                        f"routing_conflict_{self.entry.entry_id}",
+                        is_fixable=False,
+                        severity=ir.IssueSeverity.ERROR,
+                        translation_key="routing_conflict",
+                        translation_placeholders={"details": summary},
+                    )
+            raise ConfigEntryError(f"Mesh device routing conflict: {summary}")
+        for item in raw_devices:
             pri = int(item.get("pri_address") or 0)
             mac_s = str(item.get("mac") or "").strip().upper()
             if pri <= 0 and not mac_s:
@@ -1755,9 +1776,41 @@ class XiaomiMeshCoordinator:
         task.add_done_callback(_done)
         return task
 
+    def _check_duplicate_controller_entry(self) -> None:
+        merged = self._merged_entry_config()
+        nk = str(merged.get(CONF_NET_KEY) or "").strip()
+        if not nk:
+            return
+        uni = max(1, min(0x7FFF, int(merged.get(CONF_UNICAST_ADDRESS, 1) or 1)))
+        try:
+            my_uid = compute_controller_unique_id(nk, uni)
+        except ValueError:
+            return
+        cfg_entries = getattr(self.hass, "config_entries", None)
+        async_entries = getattr(cfg_entries, "async_entries", None)
+        if not callable(async_entries):
+            return
+        for other in async_entries(DOMAIN):
+            if other.entry_id == self.entry.entry_id:
+                continue
+            other_merged = {**other.data, **other.options}
+            other_nk = str(other_merged.get(CONF_NET_KEY) or "").strip()
+            if not other_nk:
+                continue
+            other_uni = max(1, min(0x7FFF, int(other_merged.get(CONF_UNICAST_ADDRESS, 1) or 1)))
+            try:
+                other_uid = compute_controller_unique_id(other_nk, other_uni)
+            except ValueError:
+                continue
+            if other_uid == my_uid or other.unique_id == my_uid:
+                raise ConfigEntryError(
+                    f"Duplicate Mesh controller {my_uid} conflicts with existing entry {other.entry_id}"
+                )
+
     async def async_start(self) -> None:
         if self._running:
             return
+        self._check_duplicate_controller_entry()
         self._running = True
         self._gatt_wake = asyncio.Event()
         try:
@@ -5604,6 +5657,65 @@ class XiaomiMeshCoordinator:
         return result
 
     @callback
+    def _persist_provisioned_device_to_entry(
+        self,
+        dev: MeshDevice,
+        *,
+        dev_key_hex: str,
+        provisioning_pending: bool,
+    ) -> None:
+        """Atomically persist (create or update) a provisioned Mesh device and DeviceKey onto `ConfigEntry`."""
+        self._entry_pri_map[dev.did] = dev.pri_address
+        new_data = dict(self.entry.data)
+        new_options = dict(self.entry.options)
+        target = new_options if isinstance(new_options.get(CONF_DEVICES), list) else new_data
+        raw_devs = target.get(CONF_DEVICES)
+        updated_devs: list[Any] = list(raw_devs) if isinstance(raw_devs, list) else []
+        matched = False
+        for idx, item in enumerate(updated_devs):
+            if not isinstance(item, dict):
+                continue
+            item_did = str(item.get("did") or "")
+            item_mac = normalize_mac(str(item.get("mac") or ""))
+            if item_did == dev.did or (dev.mac and item_mac == dev.mac):
+                copy_d = dict(item)
+                copy_d["did"] = dev.did
+                if dev.name:
+                    copy_d["name"] = dev.name
+                if dev.mac:
+                    copy_d["mac"] = dev.mac
+                copy_d["pri_address"] = dev.pri_address
+                copy_d["ele_num"] = dev.ele_num
+                copy_d["category"] = dev.category
+                copy_d["dev_key"] = dev_key_hex
+                if provisioning_pending:
+                    copy_d["provisioning_pending"] = True
+                else:
+                    copy_d.pop("provisioning_pending", None)
+                updated_devs[idx] = copy_d
+                matched = True
+                break
+        if not matched:
+            rec: dict[str, Any] = {
+                "did": dev.did,
+                "name": dev.name or f"SIG Mesh 0x{dev.pri_address:04X}",
+                "mac": dev.mac,
+                "pri_address": dev.pri_address,
+                "ele_num": dev.ele_num,
+                "category": dev.category,
+                "proto": dev.proto or "auto",
+                "dev_key": dev_key_hex,
+            }
+            if provisioning_pending:
+                rec["provisioning_pending"] = True
+            updated_devs.append(rec)
+        target[CONF_DEVICES] = updated_devs
+        self._suppress_reload = True
+        try:
+            update_config_entry_data(self.hass, self.entry, new_data, new_options)
+        finally:
+            self._suppress_reload = False
+
     def _persist_rebound_device_to_entry(self, dev: MeshDevice, *, dev_key_hex: str = "") -> None:
         """Persist updated `pri_address` / `restore_prefs` onto matching `ConfigEntry` device without changing `did`."""
         self._entry_pri_map[dev.did] = dev.pri_address
@@ -6018,6 +6130,7 @@ class XiaomiMeshCoordinator:
         *,
         pri_address: int,
         category: str = "switch",
+        name: str = "",
     ) -> dict:
         """Provision a standard SIG Mesh `0x1827` PB-GATT device via HA Bluetooth or direct `:6053` proxies."""
         if not self.mesh.keys_ready:
@@ -6132,13 +6245,39 @@ class XiaomiMeshCoordinator:
 
         self.nearby_unprov_sig.pop(norm_mac, None)
         self.mesh.purge_replay_cache_for_addrs(range(res.pri_address, res.pri_address + res.ele_num))
+        dev_key_hex = res.device_key.hex()
         if existing_saved is not None:
             if existing_saved.pri_address != res.pri_address:
                 self.mesh.rebind_device_unicast_in_place(existing_saved, res.pri_address)
             self.mesh.clear_device_factory_reset(existing_saved)
-            existing_saved.dev_key = res.device_key.hex()
-            self._persist_rebound_device_to_entry(existing_saved, dev_key_hex=existing_saved.dev_key)
+            existing_saved.dev_key = dev_key_hex
+            existing_saved.ele_num = res.ele_num
+            if name:
+                existing_saved.name = name
+            prov_dev = existing_saved
+        else:
+            prov_did = f"mesh_{res.pri_address:04x}"
+            prov_dev = MeshDevice(
+                did=prov_did,
+                name=name or f"SIG Mesh 0x{res.pri_address:04X}",
+                mac=norm_mac,
+                pri_address=res.pri_address,
+                ele_num=res.ele_num,
+                category=category,
+                proto="auto",
+                dev_key=dev_key_hex,
+                saved=True,
+            )
+            self.mesh.register_device(prov_dev)
         self.mesh.set_device_key(res.pri_address, res.device_key)
+        # Immediately persist provisional device record + DeviceKey + recovery marker BEFORE optional config
+        self._persist_provisioned_device_to_entry(
+            prov_dev,
+            dev_key_hex=dev_key_hex,
+            provisioning_pending=True,
+        )
+        self._runtime_dirty = True
+        await self.async_save_runtime_state(fsync=True)
         self._sync_rust_runtime()
 
         inferred_cat = category
@@ -6163,10 +6302,22 @@ class XiaomiMeshCoordinator:
             inferred_cat = str(cfg.get("inferred_category") or category)
             ele_num = int(cfg.get("ele_num") or res.ele_num)
 
+        if configured:
+            prov_dev.category = inferred_cat
+            prov_dev.ele_num = ele_num
+            self._persist_provisioned_device_to_entry(
+                prov_dev,
+                dev_key_hex=dev_key_hex,
+                provisioning_pending=False,
+            )
+            self._runtime_dirty = True
+            await self.async_save_runtime_state(fsync=True)
+
         return {
+            "did": prov_dev.did,
             "pri_address": res.pri_address,
             "ele_num": ele_num,
-            "dev_key": res.device_key.hex(),
+            "dev_key": dev_key_hex,
             "category": inferred_cat,
             "configured": configured,
         }

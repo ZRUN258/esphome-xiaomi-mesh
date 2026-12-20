@@ -313,7 +313,10 @@ class TestMiCloudQrExtractor(unittest.IsolatedAsyncioTestCase):
                                 "POST",
                                 path,
                                 body=json.dumps(payload).encode("utf-8"),
-                                headers={"Content-Type": "application/json"},
+                                headers={
+                                    "Content-Type": "application/json",
+                                    "Authorization": f"Bearer {web_srv.auth_token}",
+                                },
                             )
                             resp = conn.getresponse()
                             self.assertEqual(resp.status, 200)
@@ -920,8 +923,15 @@ class TestMiCloudQrExtractor(unittest.IsolatedAsyncioTestCase):
                     def _wpost(path: str, payload: dict[str, Any]) -> dict[str, Any]:
                         conn = http.client.HTTPConnection("127.0.0.1", wport, timeout=5.0)
                         try:
-                            conn.request("POST", path, body=json.dumps(payload).encode("utf-8"),
-                                         headers={"Content-Type": "application/json"})
+                            conn.request(
+                                "POST",
+                                path,
+                                body=json.dumps(payload).encode("utf-8"),
+                                headers={
+                                    "Content-Type": "application/json",
+                                    "Authorization": f"Bearer {web_srv.auth_token}",
+                                },
+                            )
                             r = conn.getresponse()
                             self.assertEqual(r.status, 200)
                             return json.loads(r.read().decode("utf-8"))

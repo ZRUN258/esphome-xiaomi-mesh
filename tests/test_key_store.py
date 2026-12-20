@@ -349,7 +349,7 @@ class TestKeyStore(unittest.TestCase):
 
             # Mutating config triggers a real atomic write and updates _last_saved_raw
             prev_raw = ks._last_saved_raw
-            ks.config["web"]["host"] = "127.0.0.1"
+            ks.config["web"]["port"] = 18091
             with patch("xiaomi_mesh.key_store._atomic_write_bytes", wraps=__import__("xiaomi_mesh.key_store", fromlist=["_atomic_write_bytes"])._atomic_write_bytes) as spy_write:
                 ks.save()
                 self.assertEqual(spy_write.call_count, 1)

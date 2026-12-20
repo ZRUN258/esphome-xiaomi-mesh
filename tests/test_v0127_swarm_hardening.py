@@ -477,13 +477,20 @@ class TestSwarmHardening(unittest.IsolatedAsyncioTestCase):
                         base + path,
                         data=json.dumps(payload).encode("utf-8"),
                         method="POST",
-                        headers={"Content-Type": "application/json"},
+                        headers={
+                            "Content-Type": "application/json",
+                            "Authorization": f"Bearer {server.auth_token}",
+                        },
                     )
                     with urllib.request.urlopen(req, timeout=5.0) as resp:
                         return resp.status, resp.read()
 
                 def _get(path: str) -> bytes:
-                    with urllib.request.urlopen(base + path, timeout=5.0) as resp:
+                    req = urllib.request.Request(
+                        base + path,
+                        headers={"Authorization": f"Bearer {server.auth_token}"},
+                    )
+                    with urllib.request.urlopen(req, timeout=5.0) as resp:
                         return resp.read()
 
                 code, post_zip = await asyncio.to_thread(

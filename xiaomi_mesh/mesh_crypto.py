@@ -1094,6 +1094,60 @@ def effective_brightness_range_for_device(
     return spec_range
 
 
+def find_device_routing_conflicts(devices: Iterable[Any]) -> list[str]:
+    """Validate global DID, MAC, and unicast address-span uniqueness across Mesh devices.
+
+    Accepts either `MeshDevice` objects or config dicts. Group addresses (`0xC000..0xFEFF`)
+    and unaddressed MAC-only records (`pri_address == 0`) do not participate in unicast span checks.
+    """
+    conflicts: list[str] = []
+    seen_dids: dict[str, int] = {}
+    seen_macs: dict[str, str] = {}
+    unicast_owners: dict[int, str] = {}
+
+    for idx, item in enumerate(devices):
+        if isinstance(item, dict):
+            pri = int(item.get("pri_address") or 0)
+            ele_raw = int(item.get("ele_num") or 1)
+            mac_raw = str(item.get("mac") or "")
+            did = str(item.get("did") or "").strip()
+        else:
+            pri = int(getattr(item, "pri_address", 0) or 0)
+            ele_raw = int(getattr(item, "ele_num", 1) or 1)
+            mac_raw = str(getattr(item, "mac", "") or "")
+            did = str(getattr(item, "did", "") or "").strip()
+
+        label = did or (f"0x{pri:04X}" if pri > 0 else f"#{idx}")
+        if did:
+            if did in seen_dids:
+                conflicts.append(f"duplicate DID {did!r} (indices {seen_dids[did]} and {idx})")
+            else:
+                seen_dids[did] = idx
+
+        norm_mac = normalize_mac(mac_raw)
+        if norm_mac:
+            if norm_mac in seen_macs:
+                conflicts.append(f"duplicate MAC {norm_mac} ({seen_macs[norm_mac]!r} and {label!r})")
+            else:
+                seen_macs[norm_mac] = label
+
+        if 1 <= pri <= 0x7FFF:
+            ele_num = max(1, min(16, ele_raw))
+            for off in range(ele_num):
+                addr = pri + off
+                if addr > 0x7FFF:
+                    break
+                owner = unicast_owners.get(addr)
+                if owner is not None and owner != label:
+                    conflicts.append(
+                        f"overlapping unicast address 0x{addr:04X} ({owner!r} and {label!r})"
+                    )
+                else:
+                    unicast_owners[addr] = label
+
+    return conflicts
+
+
 class MeshEngine:
     """Unified SIG BLE Mesh 1.0 / Xiaomi Mesh 2.0 cryptographic & state engine.
 
@@ -1488,6 +1542,18 @@ class MeshEngine:
 
     def register_device(self, dev: MeshDevice) -> MeshDevice:
         """Register or update a Mesh device in all lookup tables (safe across in-place address shifts)."""
+        eff_ele = max(1, min(16, dev.ele_num))
+        if dev.saved and 1 <= dev.pri_address <= 0x7FFF:
+            for off in range(eff_ele):
+                addr = dev.pri_address + off
+                if addr > 0x7FFF:
+                    break
+                existing = self.addr_to_dev.get(addr)
+                if existing is not None and existing[0].did != dev.did and existing[0].saved:
+                    raise ValueError(
+                        f"Unicast address 0x{addr:04X} conflicts between saved devices "
+                        f"{existing[0].did!r} and {dev.did!r}"
+                    )
         prev = self.devices_by_did.get(dev.did)
         prev_span = self._registered_spans.pop(dev.did, None)
         preserved_dev_key = b""
@@ -1514,7 +1580,6 @@ class MeshEngine:
             existing_mac = self.devices_by_mac.get(norm_mac)
             if existing_mac is None or existing_mac.did == dev.did or dev.saved or not existing_mac.saved:
                 self.devices_by_mac[norm_mac] = dev
-        eff_ele = max(1, min(16, dev.ele_num))
         if 1 <= dev.pri_address <= 0x7FFF:
             for off in range(eff_ele):
                 addr = dev.pri_address + off

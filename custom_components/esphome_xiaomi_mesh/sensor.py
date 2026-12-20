@@ -57,7 +57,7 @@ from .core._entity_base import (
     entity_category_from_spec,
     typed_state_snapshot,
 )
-from .mesh import MeshDevice, MiotSpecProperty
+from .mesh import MeshDevice, MiotSpecProperty, is_occupancy_sensor_device
 from .mesh._miot_spec import clean_float
 
 _MAX_STATE_LEN = 255
@@ -438,9 +438,10 @@ async def async_setup_entry(
                     if (dev.did, siid, piid) not in created_mesh_props:
                         created_mesh_props.add((dev.did, siid, piid))
                         target.append(XiaomiMeshPropertySensor(coordinator, dev, siid, piid, label))
+            is_occ_dev = is_occupancy_sensor_device(model=dev.model, urn=dev.urn, spec=dev.spec)
             for siid, piid in list(dev.last_values.keys()):
                 if (
-                    (siid, piid) == (2, 1)
+                    ((siid, piid) == (2, 1) and is_occ_dev)
                     or (siid, piid) in spec_prop_keys
                     or (dev.did, siid, piid) in created_mesh_props
                 ):

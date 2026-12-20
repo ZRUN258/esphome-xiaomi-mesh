@@ -149,8 +149,9 @@ def default_config() -> dict:
             "topic_prefix": "esphome_xiaomi_mesh",
         },
         "web": {
-            "host": "0.0.0.0",
+            "host": "127.0.0.1",
             "port": 18090,
+            "auth_token": "",
         },
     }
 
@@ -1818,7 +1819,11 @@ class KeyStore:
                     "discovery_prefix": mqtt.get("discovery_prefix", "homeassistant"),
                     "topic_prefix": mqtt.get("topic_prefix", "esphome_xiaomi_mesh"),
                 },
-                "web": dict(cfg.get("web", {})),
+                "web": {
+                    "host": str(cfg.get("web", {}).get("host", "127.0.0.1")),
+                    "port": int(cfg.get("web", {}).get("port", 18090)),
+                    "has_auth_token": bool(cfg.get("web", {}).get("auth_token")),
+                },
                 "mesh_gateways": redact_gateway_list(cfg.get("mesh_gateways", [])),
             }
 

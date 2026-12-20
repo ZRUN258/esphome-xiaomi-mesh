@@ -35,11 +35,14 @@ class TestWebUi(unittest.IsolatedAsyncioTestCase):
 
             def req(method: str, path: str, body: dict | None = None) -> tuple[int, str]:
                 data = json.dumps(body).encode("utf-8") if body is not None else None
+                headers = {"Authorization": f"Bearer {server.auth_token}"}
+                if data is not None:
+                    headers["Content-Type"] = "application/json"
                 r = urllib.request.Request(
                     base + path,
                     data=data,
                     method=method,
-                    headers={"Content-Type": "application/json"} if data is not None else {},
+                    headers=headers,
                 )
                 with urllib.request.urlopen(r, timeout=5.0) as resp:
                     return resp.status, resp.read().decode("utf-8")
@@ -53,7 +56,10 @@ class TestWebUi(unittest.IsolatedAsyncioTestCase):
                 def req_raw(path: str, accept_encoding: str) -> tuple[int, dict[str, str], bytes]:
                     r = urllib.request.Request(
                         base + path,
-                        headers={"Accept-Encoding": accept_encoding},
+                        headers={
+                            "Accept-Encoding": accept_encoding,
+                            "Authorization": f"Bearer {server.auth_token}",
+                        },
                     )
                     with urllib.request.urlopen(r, timeout=5.0) as resp:
                         return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
@@ -152,7 +158,13 @@ class TestWebUi(unittest.IsolatedAsyncioTestCase):
 
                 # Verify /api/status & GET / ETag 304 Not Modified fast paths
                 def req_if_none_match(path: str, etag: str) -> tuple[int, str]:
-                    r = urllib.request.Request(base + path, headers={"If-None-Match": etag})
+                    r = urllib.request.Request(
+                        base + path,
+                        headers={
+                            "If-None-Match": etag,
+                            "Authorization": f"Bearer {server.auth_token}",
+                        },
+                    )
                     try:
                         with urllib.request.urlopen(r, timeout=5.0) as resp:
                             return resp.status, str(resp.headers.get("ETag") or "")
@@ -211,7 +223,7 @@ class TestWebUi(unittest.IsolatedAsyncioTestCase):
 
             def req(method: str, path: str, body: dict | None = None) -> tuple[int, str, dict]:
                 data = json.dumps(body).encode() if body is not None else None
-                headers = {"Origin": base}
+                headers = {"Origin": base, "Authorization": f"Bearer {server.auth_token}"}
                 if data is not None:
                     headers["Content-Type"] = "application/json"
                 r = urllib.request.Request(base + path, data=data, headers=headers, method=method)
@@ -346,7 +358,7 @@ class TestWebUi(unittest.IsolatedAsyncioTestCase):
 
             def req(method: str, path: str, body: dict | None = None) -> tuple[int, str]:
                 data = json.dumps(body).encode() if body is not None else None
-                headers = {"Origin": base}
+                headers = {"Origin": base, "Authorization": f"Bearer {server.auth_token}"}
                 if data is not None:
                     headers["Content-Type"] = "application/json"
                 r = urllib.request.Request(base + path, data=data, headers=headers, method=method)
@@ -416,7 +428,7 @@ class TestWebUi(unittest.IsolatedAsyncioTestCase):
 
             def req(method: str, path: str, body: dict | None = None) -> tuple[int, str]:
                 data = json.dumps(body).encode() if body is not None else None
-                headers = {"Origin": base}
+                headers = {"Origin": base, "Authorization": f"Bearer {server.auth_token}"}
                 if data is not None:
                     headers["Content-Type"] = "application/json"
                 r = urllib.request.Request(base + path, data=data, headers=headers, method=method)
@@ -499,7 +511,7 @@ class TestWebUi(unittest.IsolatedAsyncioTestCase):
 
             def req(method: str, path: str, body: dict | None = None) -> tuple[int, bytes, dict[str, str]]:
                 data = json.dumps(body).encode("utf-8") if body is not None else None
-                headers = {"Origin": base}
+                headers = {"Origin": base, "Authorization": f"Bearer {server.auth_token}"}
                 if data is not None:
                     headers["Content-Type"] = "application/json"
                 r = urllib.request.Request(base + path, data=data, headers=headers, method=method)
@@ -664,7 +676,10 @@ class TestWebUi(unittest.IsolatedAsyncioTestCase):
 
                 def _read_sse() -> None:
                     nonlocal sse_ctype
-                    r = urllib.request.Request(base + "/api/events")
+                    r = urllib.request.Request(
+                        base + "/api/events",
+                        headers={"Authorization": f"Bearer {server.auth_token}"},
+                    )
                     with urllib.request.urlopen(r, timeout=5.0) as resp:
                         sse_ctype = str(resp.headers.get("Content-Type") or "")
                         while len(sse_lines) < 12:
@@ -838,7 +853,7 @@ class TestWebUi(unittest.IsolatedAsyncioTestCase):
 
             def req(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
                 data = json.dumps(body).encode() if body is not None else None
-                headers = {"Origin": base}
+                headers = {"Origin": base, "Authorization": f"Bearer {server.auth_token}"}
                 if data is not None:
                     headers["Content-Type"] = "application/json"
                 r = urllib.request.Request(base + path, data=data, headers=headers, method=method)

@@ -1980,6 +1980,46 @@ def infer_brand_manufacturer(model: str = "", *, protocol: str = "", is_group: b
     return "Xiaomi"
 
 
+_OCCUPANCY_DEVICE_TYPES = frozenset({"occupancy-sensor", "motion-sensor"})
+_OCCUPANCY_PROP_TYPES = frozenset({"occupancy-status", "motion-state", "illumination-and-motion"})
+_OCCUPANCY_MODEL_TOKENS = (
+    "occupy",
+    "occupancy",
+    "motion",
+    ".sensor_occupy.",
+    ".sensor_motion.",
+    ".pir.",
+    "mmwave",
+    "presence",
+)
+
+
+def is_occupancy_sensor_device(
+    *,
+    model: str = "",
+    urn: str = "",
+    spec: MiotDeviceSpec | None = None,
+) -> bool:
+    """Return True only when MIoT model, URN, or spec explicitly indicates occupancy/motion."""
+    eff_urn = urn or (spec.urn if spec is not None else "")
+    eff_model = model or (spec.model if spec is not None else "")
+    dt = _short_urn_type(eff_urn) if eff_urn else ""
+    if dt in _OCCUPANCY_DEVICE_TYPES or "occupancy" in dt or "motion" in dt:
+        return True
+    ml = eff_model.strip().lower()
+    if any(tok in ml for tok in _OCCUPANCY_MODEL_TOKENS):
+        return True
+    if spec is not None:
+        for prop in spec.extended_properties:
+            if prop.device_class in ("occupancy", "motion"):
+                return True
+            if prop.service_type in _OCCUPANCY_DEVICE_TYPES:
+                return True
+            if prop.prop_type in _OCCUPANCY_PROP_TYPES:
+                return True
+    return False
+
+
 def infer_category(
     model: str = "",
     urn: str = "",

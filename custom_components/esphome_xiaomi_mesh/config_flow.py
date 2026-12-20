@@ -38,6 +38,7 @@ from .core._bundle import (
     HEX24_OR_32_RE as _HEX24_OR_32_RE,
     VALID_CATEGORIES as _VALID_CATEGORIES,
     VALID_PROTOS as _VALID_PROTOS,
+    compute_controller_unique_id as _compute_controller_unique_id,
     fmt_unicast as _fmt_unicast,
     has_addr_conflict as _has_addr_conflict,
     is_group_address as _is_group_address,
@@ -462,6 +463,36 @@ async def _handle_qr_step(
     return None, flow_id, region, sess, errors, detail, None
 
 
+def _find_conflicting_entry(
+    hass: HomeAssistant | None,
+    net_key_hex: str,
+    unicast_address: int,
+    *,
+    exclude_entry_id: str | None = None,
+) -> Any | None:
+    """Return an existing config entry with matching `(network_id, controller_address)`."""
+    if hass is None:
+        return None
+    target_uid = _compute_controller_unique_id(net_key_hex, unicast_address)
+    for other in hass.config_entries.async_entries(DOMAIN):
+        if exclude_entry_id and other.entry_id == exclude_entry_id:
+            continue
+        if other.unique_id == target_uid:
+            return other
+        merged = {**other.data, **other.options}
+        other_nk = str(merged.get(CONF_NET_KEY) or "").strip()
+        if not other_nk:
+            continue
+        other_uni = int(merged.get(CONF_UNICAST_ADDRESS, 1) or 1)
+        try:
+            other_uid = _compute_controller_unique_id(other_nk, other_uni)
+        except ValueError:
+            continue
+        if other_uid == target_uid:
+            return other
+    return None
+
+
 class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for ESPHome Xiaomi BLE Mesh."""
 
@@ -530,6 +561,12 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     net_key = _parse_hex32(net_key)
                     app_key = _parse_hex32(app_key)
 
+                if _find_conflicting_entry(self.hass, net_key, uni_addr) is not None:
+                    return self.async_abort(reason="already_configured")
+                uid = _compute_controller_unique_id(net_key, uni_addr)
+                await self.async_set_unique_id(uid)
+                self._abort_if_unique_id_configured()
+
                 return self.async_create_entry(
                     title="ESPHome Xiaomi BLE Mesh",
                     data={
@@ -587,13 +624,19 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 ak = gen["app_key"]
             proxies = _merge_proxy_lists(parsed.get("proxies", []), self._pending_proxies)
             mesh_gws = list(parsed.get("mesh_gateways", []))
+            uni_addr = int(parsed.get("unicast_address", 0x7E88))
+            if _find_conflicting_entry(self.hass, nk, uni_addr) is not None:
+                return self.async_abort(reason="already_configured")
+            uid = _compute_controller_unique_id(nk, uni_addr)
+            await self.async_set_unique_id(uid)
+            self._abort_if_unique_id_configured()
             return self.async_create_entry(
                 title="ESPHome Xiaomi BLE Mesh",
                 data={
                     CONF_NET_KEY: nk,
                     CONF_APP_KEY: ak,
                     CONF_IV_INDEX: int(parsed.get("iv_index", 0)),
-                    CONF_UNICAST_ADDRESS: int(parsed.get("unicast_address", 0x7E88)),
+                    CONF_UNICAST_ADDRESS: uni_addr,
                     CONF_DEVICES: list(parsed.get("devices", [])),
                     CONF_MIBEACON_DEVICES: list(parsed.get("mibeacon", [])),
                     CONF_PROXIES: proxies,
@@ -618,6 +661,22 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         entry = self._get_reconfigure_entry()
         cur = {**entry.data, **entry.options}
+        cur_nk = str(cur.get(CONF_NET_KEY) or "").strip()
+        cur_uni = int(cur.get(CONF_UNICAST_ADDRESS, 1) or 1)
+        if cur_nk:
+            try:
+                if (
+                    _find_conflicting_entry(
+                        self.hass,
+                        cur_nk,
+                        cur_uni,
+                        exclude_entry_id=entry.entry_id,
+                    )
+                    is not None
+                ):
+                    return self.async_abort(reason="already_configured")
+            except ValueError:
+                pass
         proxies = [dict(p) for p in cur.get(CONF_PROXIES, []) if isinstance(p, dict) and p.get("host")]
 
         if user_input is not None:
@@ -1342,8 +1401,13 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                     elif _has_addr_conflict(cur, pri, 1, exclude_did=excl_did):
                         errors["base"] = "address_conflict"
                     else:
-                        res = await coord.async_provision_sig_device(mac, pri_address=pri, category=cat)
-                        did = excl_did or f"mesh_{res['pri_address']:04x}"
+                        res = await coord.async_provision_sig_device(
+                            mac,
+                            pri_address=pri,
+                            category=cat,
+                            name=name,
+                        )
+                        did = str(res.get("did") or excl_did or f"mesh_{res['pri_address']:04x}")
                         devices = [
                             d
                             for d in existing_devs
@@ -1359,6 +1423,8 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                             "proto": str(existing_by_mac.get("proto") or "auto") if existing_by_mac else "auto",
                             "dev_key": res["dev_key"],
                         }
+                        if not res.get("configured"):
+                            prov_item["provisioning_pending"] = True
                         if existing_by_mac:
                             for keep_k in ("room", "model", "urn", "split_names", "restore_prefs"):
                                 if existing_by_mac.get(keep_k):
@@ -1761,6 +1827,17 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                     for d in cur.get(CONF_DEVICES, [])
                 ):
                     errors["base"] = "address_conflict"
+                elif (
+                    str(cur.get(CONF_NET_KEY) or "").strip()
+                    and _find_conflicting_entry(
+                        self.hass,
+                        str(cur.get(CONF_NET_KEY) or "").strip(),
+                        chosen,
+                        exclude_entry_id=self.config_entry.entry_id,
+                    )
+                    is not None
+                ):
+                    errors["base"] = "address_conflict"
                 else:
                     return self.async_create_entry(title="", data={**cur, CONF_UNICAST_ADDRESS: chosen})
             except Exception:
@@ -1803,6 +1880,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                     updated[CONF_UNICAST_ADDRESS] = uni
 
                 eff_uni = int(updated.get(CONF_UNICAST_ADDRESS, 1) or 1)
+                eff_nk = str(updated.get(CONF_NET_KEY) or "").strip()
                 if any(
                     isinstance(d, dict)
                     and 1 <= int(d.get("pri_address") or 0) <= 0x7FFF
@@ -1810,6 +1888,17 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                     <= eff_uni
                     <= int(d["pri_address"]) + max(1, int(d.get("ele_num") or 1)) - 1
                     for d in updated.get(CONF_DEVICES, [])
+                ):
+                    errors["base"] = "address_conflict"
+                elif (
+                    eff_nk
+                    and _find_conflicting_entry(
+                        self.hass,
+                        eff_nk,
+                        eff_uni,
+                        exclude_entry_id=self.config_entry.entry_id,
+                    )
+                    is not None
                 ):
                     errors["base"] = "address_conflict"
                 else:

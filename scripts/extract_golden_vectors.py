@@ -7,7 +7,6 @@ Rust crates and py-bridge can verify exact byte-for-byte & semantic parity.
 from __future__ import annotations
 
 import base64
-import gzip
 import json
 import struct
 import sys

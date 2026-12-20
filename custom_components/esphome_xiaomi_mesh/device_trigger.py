@@ -36,6 +36,9 @@ TRIGGER_EVENT_TRIGGERED = "event_triggered"
 TRIGGER_CLICK = "click"
 TRIGGER_DOUBLE_CLICK = "double_click"
 TRIGGER_LONG_PRESS = "long_press"
+TRIGGER_SINGLE = "single"
+TRIGGER_DOUBLE = "double"
+TRIGGER_LONG = "long"
 TRIGGER_MOTION = "motion"
 
 TRIGGER_TYPES: frozenset[str] = frozenset(
@@ -44,9 +47,25 @@ TRIGGER_TYPES: frozenset[str] = frozenset(
         TRIGGER_CLICK,
         TRIGGER_DOUBLE_CLICK,
         TRIGGER_LONG_PRESS,
+        TRIGGER_SINGLE,
+        TRIGGER_DOUBLE,
+        TRIGGER_LONG,
         TRIGGER_MOTION,
     }
 )
+_BUTTON_TRIGGER_PAIRS: tuple[tuple[str, str], ...] = (
+    (TRIGGER_SINGLE, TRIGGER_CLICK),
+    (TRIGGER_DOUBLE, TRIGGER_DOUBLE_CLICK),
+    (TRIGGER_LONG, TRIGGER_LONG_PRESS),
+)
+_TRIGGER_EVENT_ALIASES: dict[str, frozenset[str]] = {
+    TRIGGER_SINGLE: frozenset({TRIGGER_SINGLE, TRIGGER_CLICK}),
+    TRIGGER_CLICK: frozenset({TRIGGER_CLICK, TRIGGER_SINGLE}),
+    TRIGGER_DOUBLE: frozenset({TRIGGER_DOUBLE, TRIGGER_DOUBLE_CLICK}),
+    TRIGGER_DOUBLE_CLICK: frozenset({TRIGGER_DOUBLE_CLICK, TRIGGER_DOUBLE}),
+    TRIGGER_LONG: frozenset({TRIGGER_LONG, TRIGGER_LONG_PRESS}),
+    TRIGGER_LONG_PRESS: frozenset({TRIGGER_LONG_PRESS, TRIGGER_LONG}),
+}
 _MOTION_EVENT_SLUGS: frozenset[str] = frozenset(
     {"motion", "motion_detected", "someone_appeared", "hasone", "ir_reaction"}
 )
@@ -64,6 +83,9 @@ def _matches_trigger_type(trigger_type: str, event_type: str) -> bool:
         return True
     if trigger_type == TRIGGER_MOTION:
         return event_type in _MOTION_EVENT_SLUGS or event_type.startswith("motion_")
+    aliases = _TRIGGER_EVENT_ALIASES.get(trigger_type)
+    if aliases is not None:
+        return event_type in aliases
     return event_type == trigger_type
 
 
@@ -76,11 +98,11 @@ def _trigger_types_for_entry(hass: HomeAssistant, entry: er.RegistryEntry) -> li
 
     if isinstance(raw_types, (list, tuple, set)):
         supported = {str(item).strip().lower() for item in raw_types if item}
-        types.extend(
-            candidate
-            for candidate in (TRIGGER_CLICK, TRIGGER_DOUBLE_CLICK, TRIGGER_LONG_PRESS)
-            if candidate in supported
-        )
+        for native_slug, legacy_slug in _BUTTON_TRIGGER_PAIRS:
+            if native_slug in supported:
+                types.append(native_slug)
+            elif legacy_slug in supported:
+                types.append(legacy_slug)
         if any(_matches_trigger_type(TRIGGER_MOTION, slug) for slug in supported):
             types.append(TRIGGER_MOTION)
         return types
@@ -89,9 +111,9 @@ def _trigger_types_for_entry(hass: HomeAssistant, entry: er.RegistryEntry) -> li
     if dc == "motion":
         types.append(TRIGGER_MOTION)
     elif dc == "button":
-        types.extend([TRIGGER_CLICK, TRIGGER_DOUBLE_CLICK, TRIGGER_LONG_PRESS])
+        types.extend([TRIGGER_SINGLE, TRIGGER_DOUBLE, TRIGGER_LONG])
     else:
-        types.extend([TRIGGER_CLICK, TRIGGER_DOUBLE_CLICK, TRIGGER_LONG_PRESS, TRIGGER_MOTION])
+        types.extend([TRIGGER_SINGLE, TRIGGER_DOUBLE, TRIGGER_LONG, TRIGGER_MOTION])
     return types
 
 

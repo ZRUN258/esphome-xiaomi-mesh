@@ -78,7 +78,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--proxy-psk",
         default=os.environ.get("EXM_PROXY_PSK", ""),
-        help="Optional 32-byte Base64 Noise NNpsk0 key for --proxy-only mode (default: $EXM_PROXY_PSK)",
+        help="32-byte Base64 Noise NNpsk0 key for --proxy-only mode (required on non-loopback bind; env: $EXM_PROXY_PSK)",
+    )
+    p.add_argument(
+        "--proxy-auto-psk",
+        action="store_true",
+        default=_env_bool("EXM_PROXY_AUTO_PSK", False),
+        help="Auto-generate an ephemeral Noise PSK when --proxy-psk is omitted on a non-loopback bind (env: $EXM_PROXY_AUTO_PSK)",
     )
     p.add_argument(
         "--proxy-raw-hci",
@@ -127,6 +133,7 @@ async def _run(args: argparse.Namespace) -> None:
                 raw_hci_mode=args.proxy_raw_hci,
                 tx_duration_ms=args.proxy_tx_ms,
                 advertise_mdns=not args.no_mdns,
+                auto_generate_psk=args.proxy_auto_psk,
                 stop_event=stop_evt,
             )
             return

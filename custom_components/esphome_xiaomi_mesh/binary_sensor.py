@@ -26,7 +26,7 @@ from .core._entity_base import (
     collect_new_spec_entities,
     entity_category_from_spec,
 )
-from .mesh import MeshDevice, MiotSpecProperty
+from .mesh import MeshDevice, MiotSpecProperty, is_occupancy_sensor_device
 
 PARALLEL_UPDATES = 0
 
@@ -206,6 +206,17 @@ async def async_setup_entry(
         new_entities: list[BinarySensorEntity] = []
         for dev in list(coordinator.mesh.devices_by_did.values()):
             if not coordinator.is_device_exposed(dev) or dev.category != "sensor" or dev.did in created_mesh:
+                continue
+            if not is_occupancy_sensor_device(model=dev.model, urn=dev.urn, spec=dev.spec):
+                continue
+            if dev.spec is not None and any(
+                p.entity_kind == "binary_sensor"
+                and (
+                    (p.siid, p.piid) == (2, 1)
+                    or p.device_class in ("occupancy", "motion")
+                )
+                for p in dev.spec.extended_properties
+            ):
                 continue
             created_mesh.add(dev.did)
             new_entities.append(XiaomiMeshOccupancyBinarySensor(coordinator, dev))

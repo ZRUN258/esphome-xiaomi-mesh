@@ -433,11 +433,18 @@
     "proxy_subscription_conflict": {
       "title": "ESPHome Bluetooth Proxy slot conflict on {proxy}",
       "description": "Direct ESPHome proxy {proxy} is already holding an active Bluetooth advertisement subscription from another client (typically Home Assistant's built-in ESPHome integration). Remove {proxy} from one side so BLE Mesh advertisements and GATT proxy control remain reliable."
+    },
+    "routing_conflict": {
+      "title": "Mesh device routing conflict detected",
+      "description": "Setup was stopped because duplicate DIDs, MAC addresses, or overlapping unicast address spans were found: {details}. Resolve the conflict and reload the integration."
     }
   },
   "device_automation": {
     "trigger_type": {
       "event_triggered": "{entity_name} triggered an event",
+      "single": "{entity_name} single clicked",
+      "double": "{entity_name} double clicked",
+      "long": "{entity_name} long pressed",
       "click": "{entity_name} single clicked",
       "double_click": "{entity_name} double clicked",
       "long_press": "{entity_name} long pressed",

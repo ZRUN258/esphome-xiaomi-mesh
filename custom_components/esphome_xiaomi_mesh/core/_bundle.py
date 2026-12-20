@@ -18,7 +18,9 @@ from ..const import (
 )
 from ..mesh import is_placeholder_beaconkey, merge_gateway_lists, normalize_gateway_list
 from ..mesh._mesh_crypto import (
+    find_device_routing_conflicts,
     is_group_address,
+    k3,
     normalize_mac as _mc_normalize_mac,
     parse_mesh_address as _mc_parse_mesh_address,
 )
@@ -39,6 +41,16 @@ VALID_CATEGORIES: tuple[str, ...] = (
 )
 VALID_PROTOS: tuple[str, ...] = ("auto", "miot", "sig")
 _ZERO_ADDR_STRS = frozenset({"0", "0x0", "0x00", "0x000", "0x0000"})
+
+
+def compute_controller_unique_id(net_key_hex: str, unicast_address: int) -> str:
+    """Return canonical `(network_id, controller_address)` unique ID for a Mesh controller entry."""
+    nk = str(net_key_hex or "").strip().lower()
+    raw = bytes.fromhex(nk)
+    if len(raw) != 16:
+        raise ValueError("net_key must be 16 bytes (32 hex chars)")
+    uni = max(1, min(0x7FFF, int(unicast_address or 1)))
+    return f"{k3(raw).hex()}:0x{uni:04x}"
 
 
 def _safe_nonneg_int(val: object, default: int = 0) -> int:
@@ -387,6 +399,9 @@ def parse_bundle_dict(obj: Any) -> dict[str, Any]:
                 if members:
                     rec["members"] = members
             devs.append(rec)
+        conflicts = find_device_routing_conflicts(devs)
+        if conflicts:
+            raise ValueError("Bundle device routing conflicts: " + "; ".join(conflicts))
         out["devices"] = devs
 
     mb_raw: list[Any] = []

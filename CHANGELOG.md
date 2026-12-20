@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.8] - 2026-12-20
+
+### Security
+- **Web UI 默认回环监听与强制鉴权（EXM-01）**：默认绑定 `127.0.0.1` 并移除开放式 `webui` 入口，新增 `allow_lan_access` / `web_auth_token` 选项；所有 API 端点强制 Bearer 或会话 Cookie（`HttpOnly; SameSite=Strict`）鉴权，禁用 `GET /api/export`（改为受鉴权 `POST /api/export`）并脱敏配置快照中的 `auth_token`。
+- **Proxy-only 模式 PSK 与客户端上限加固（EXM-02）**：非回环监听拒绝无 Noise PSK 启动（支持显式自动生成 32 字节 Base64 PSK），`docker-compose.proxy.yml` 强制要求 `EXM_PROXY_PSK` 并实施全局与单 IP 连接上限。
+- **Web UI 并发有界化与慢客户端超时（EXM-03）**：引入有界工作线程池、单来源并发上限与慢客户端超时，防止连接耗尽。
+
+### Fixed
+- **Home Assistant 配置流与路由唯一性加固（EXM-04..06 / EM-06）**：拒绝重复控制器配置项（`EXM-04`）；配置下发前持久化临时设备与 `DevKey`（`EXM-05`）；在 `MeshEngine`、配置包与协调器中统一校验 DID/MAC/单播地址段冲突并创建 Repair Issue（`EXM-06` / `EM-06`）。
+- **MiBeacon 按钮触发器与占用传感器判定修复（EXM-07 / EXM-08）**：`device_trigger.py` 依据实体实际能力暴露 `single`/`double`/`long`（兼容旧别名）；仅对显式声明占用/人体的设备创建占用二元传感器并避免全局保留 `(2, 1)`。
+- **`s1(memoryview)` 与 `bytearray` 兼容**：`protocol_core.s1()` 及其 HACS 镜像副本在调用原生 Rust 函数前强制执行 `bytes(m)` 转换。
+
 ## [1.1.7] - 2026-12-18
 
 ### Changed

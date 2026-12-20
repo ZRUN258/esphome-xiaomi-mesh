@@ -106,7 +106,11 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     class HomeAssistantError(Exception):
         pass
 
+    class ConfigEntryError(HomeAssistantError):
+        pass
+
     ha_exc.HomeAssistantError = HomeAssistantError  # type: ignore[attr-defined]
+    ha_exc.ConfigEntryError = ConfigEntryError  # type: ignore[attr-defined]
 
     ha_core = _reg("homeassistant.core", types.ModuleType("homeassistant.core"))
     ha_core.HomeAssistant = object  # type: ignore[attr-defined]
@@ -136,10 +140,18 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         def __class_getitem__(cls, _item: Any) -> type:
             return cls
 
-        def __init__(self, entry_id: str, data: dict[str, Any], options: dict[str, Any] | None = None) -> None:
+        def __init__(
+            self,
+            entry_id: str,
+            data: dict[str, Any],
+            options: dict[str, Any] | None = None,
+            *,
+            unique_id: str | None = None,
+        ) -> None:
             self.entry_id = entry_id
             self.data = dict(data)
             self.options = dict(options or {})
+            self.unique_id = unique_id
             self.runtime_data: Any = None
             self._unloads: list[Any] = []
             self._update_listeners: list[Any] = []
@@ -152,9 +164,25 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
             return lambda: None
 
     class ConfigFlow:
+        hass: Any = None
+        unique_id: str | None = None
+
         def __init_subclass__(cls, domain: str | None = None, **kwargs: Any) -> None:
             super().__init_subclass__(**kwargs)
             cls.DOMAIN = domain
+
+        async def async_set_unique_id(self, unique_id: str | None = None, *, raise_on_progress: bool = True) -> Any:
+            self.unique_id = unique_id
+            return None
+
+        def _abort_if_unique_id_configured(self, updates: dict[str, Any] | None = None) -> None:
+            return None
+
+        def async_abort(self, *, reason: str, description_placeholders: dict[str, str] | None = None) -> dict[str, Any]:
+            res: dict[str, Any] = {"type": "abort", "reason": reason}
+            if description_placeholders is not None:
+                res["description_placeholders"] = description_placeholders
+            return res
 
         def async_create_entry(
             self,
@@ -1054,6 +1082,7 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
                     "pri_address": 0x0030,
                     "ele_num": 1,
                     "category": "sensor",
+                    "urn": "urn:miot-spec-v2:device:occupancy-sensor:0000A0BF:linp-es1:1",
                 },
             ],
             const.CONF_MIBEACON_DEVICES: [
@@ -1175,12 +1204,12 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         m_keys = list(manifest.keys())
         self.assertEqual(m_keys[:2], ["domain", "name"])
         self.assertEqual(m_keys[2:], sorted(m_keys[2:]), "manifest.json keys after domain/name must be sorted")
-        self.assertEqual(manifest["version"], "1.1.7")
+        self.assertEqual(manifest["version"], "1.1.8")
         self.assertEqual(manifest["dependencies"], [])
         self.assertIn("bluetooth", manifest["after_dependencies"])
-        self.assertIn('version = "1.1.7"', (root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('__version__ = "1.1.7"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
-        self.assertIn('version: "1.1.7"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
+        self.assertIn('version = "1.1.8"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('__version__ = "1.1.8"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn('version: "1.1.8"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
         deploy_mod = importlib.import_module("xiaomi_mesh.deploy_gen")
         adv_dir = root / "esphome" / "components" / "xiaomi_mesh_adv"
         for fname, embedded in deploy_mod._EMBEDDED_COMPONENT_FILES.items():
@@ -2068,8 +2097,8 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         proxy_sensor = next(e for e in sensors if isinstance(e, sn_mod.XiaomiMeshProxyStatusSensor))
         self.assertIn("subscription_conflicts", proxy_sensor.extra_state_attributes)
 
-        # 8. Service stays registered while a second entry is loaded, then unregisters when last entry unloads
-        entry2 = ha_ce.ConfigEntry("entry_v08_b", dict(entry.data))
+        # 8. Service stays registered while a second entry (distinct controller address) is loaded, then unregisters when last entry unloads
+        entry2 = ha_ce.ConfigEntry("entry_v08_b", {**dict(entry.data), const.CONF_UNICAST_ADDRESS: 0x7E89})
         self.assertTrue(await cc.async_setup_entry(hass, entry2))
         await cc.async_unload_entry(hass, entry)
         self.assertTrue(hass.services.has_service(const.DOMAIN, const.SERVICE_SEND_GROUP_COMMAND))

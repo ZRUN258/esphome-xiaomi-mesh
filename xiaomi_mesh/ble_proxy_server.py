@@ -10,13 +10,17 @@ dual-controller/SEQ conflicts.
 from __future__ import annotations
 
 import asyncio
+import base64
 import collections
 import contextlib
+import ipaddress
 import logging
 import re
+import secrets
 import socket
 import struct
 import sys
+import time
 import uuid as _uuid_mod
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
@@ -1521,6 +1525,7 @@ class _ProxyClientSession:
             return
 
         if msg_type == MSG_EXECUTE_SERVICE_REQ:
+            _LOGGER.debug("BLE proxy execute_service request from session")
             self._spawn(self._handle_execute_service(payload))
             return
 
@@ -1872,6 +1877,24 @@ def _parse_gatt_notify_req(payload: bytes) -> tuple[int, int, bool]:
     return addr, handle, enable
 
 
+def _is_loopback_host(host: str) -> bool:
+    h = host.strip().lower().strip("[]")
+    if h == "localhost":
+        return True
+    try:
+        addr = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    if addr.is_loopback:
+        return True
+    return isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None and addr.ipv4_mapped.is_loopback
+
+
+def generate_noise_psk() -> str:
+    """Generate a random 32-byte Base64 Noise NNpsk0 key."""
+    return base64.b64encode(secrets.token_bytes(32)).decode("ascii")
+
+
 class EspHomeProxyServer:
     """Async ESPHome Native API (:6053) Bluetooth Proxy server."""
 
@@ -1884,6 +1907,9 @@ class EspHomeProxyServer:
         name: str = "",
         noise_psk: str = "",
         advertise_mdns: bool = True,
+        auto_generate_psk: bool = False,
+        max_clients: int = 8,
+        max_clients_per_ip: int = 4,
     ) -> None:
         self.backend = backend
         self.host = host.strip() or "0.0.0.0"
@@ -1891,10 +1917,30 @@ class EspHomeProxyServer:
         self.name = (name or socket.gethostname() or "linux-ble-proxy").strip()
         self.noise_psk = noise_psk.strip()
         self._noise_psk_bytes = decode_noise_psk(self.noise_psk) if self.noise_psk else None
+        self.auto_generated_psk = False
+        if self._noise_psk_bytes is None and not _is_loopback_host(self.host):
+            if auto_generate_psk:
+                self.noise_psk = generate_noise_psk()
+                self._noise_psk_bytes = decode_noise_psk(self.noise_psk)
+                self.auto_generated_psk = True
+                _LOGGER.warning(
+                    "No EXM_PROXY_PSK supplied for non-loopback bind %s; auto-generated ephemeral Noise PSK: %s",
+                    self.host,
+                    self.noise_psk,
+                )
+            else:
+                raise ValueError(
+                    f"Refusing to bind unauthenticated BLE proxy on non-loopback host {self.host!r}; "
+                    "set EXM_PROXY_PSK or pass --proxy-auto-psk / auto_generate_psk=True"
+                )
         self.advertise_mdns = bool(advertise_mdns)
+        self.max_clients = max(1, int(max_clients))
+        self.max_clients_per_ip = max(1, int(max_clients_per_ip))
 
         self._server: asyncio.Server | None = None
         self._sessions: set[_ProxyClientSession] = set()
+        self._clients_by_ip: dict[str, int] = {}
+        self.rejected_clients: int = 0
         self._client_tasks: set[asyncio.Task[None]] = set()
         self._addr_owners: dict[int, set[_ProxyClientSession]] = {}
         self._mdns: EspHomeMdnsAdvertiser | None = None
@@ -1985,17 +2031,59 @@ class EspHomeProxyServer:
                 await sess.send_packet(MSG_BLE_CONN_FREE_RESP, pb)
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        peer = writer.get_extra_info("peername")
+        peer_ip = str(peer[0]) if isinstance(peer, tuple) and peer else "unknown"
+        peer_port = int(peer[1]) if isinstance(peer, tuple) and len(peer) > 1 else 0
+        ip_count = self._clients_by_ip.get(peer_ip, 0)
+        if len(self._sessions) >= self.max_clients or ip_count >= self.max_clients_per_ip:
+            self.rejected_clients += 1
+            _LOGGER.warning(
+                "BLE proxy rejecting client %s:%d (active=%d/%d, peer=%d/%d)",
+                peer_ip,
+                peer_port,
+                len(self._sessions),
+                self.max_clients,
+                ip_count,
+                self.max_clients_per_ip,
+            )
+            with contextlib.suppress(Exception):
+                writer.close()
+                await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
+            return
+
         task = asyncio.current_task()
         if task is not None:
             self._client_tasks.add(task)
         sess = _ProxyClientSession(self, reader, writer)
         self._sessions.add(sess)
+        self._clients_by_ip[peer_ip] = ip_count + 1
+        connected_at = time.monotonic()
+        _LOGGER.info(
+            "BLE proxy client connected: %s:%d (active=%d/%d, encrypted=%s)",
+            peer_ip,
+            peer_port,
+            len(self._sessions),
+            self.max_clients,
+            bool(self._noise_psk_bytes),
+        )
         try:
             await sess.run()
         finally:
             self._sessions.discard(sess)
+            rem = self._clients_by_ip.get(peer_ip, 1) - 1
+            if rem <= 0:
+                self._clients_by_ip.pop(peer_ip, None)
+            else:
+                self._clients_by_ip[peer_ip] = rem
             if task is not None:
                 self._client_tasks.discard(task)
+            _LOGGER.info(
+                "BLE proxy client disconnected: %s:%d (duration=%.1fs, active=%d)",
+                peer_ip,
+                peer_port,
+                time.monotonic() - connected_at,
+                len(self._sessions),
+            )
 
     async def start(self) -> int:
         if hasattr(self.backend, "set_adv_subscriber_check"):
@@ -2068,6 +2156,9 @@ async def run_ble_proxy_server(
     raw_hci_mode: str = "auto",
     tx_duration_ms: int = 120,
     advertise_mdns: bool = True,
+    auto_generate_psk: bool = False,
+    max_clients: int = 8,
+    max_clients_per_ip: int = 4,
     stop_event: asyncio.Event | None = None,
 ) -> None:
     """Start `EspHomeProxyServer` with `BleakProxyBackend` and run until `stop_event`."""
@@ -2083,6 +2174,9 @@ async def run_ble_proxy_server(
         name=name,
         noise_psk=noise_psk,
         advertise_mdns=advertise_mdns,
+        auto_generate_psk=auto_generate_psk,
+        max_clients=max_clients,
+        max_clients_per_ip=max_clients_per_ip,
     )
     await server.start()
     try:

@@ -433,11 +433,18 @@
     "proxy_subscription_conflict": {
       "title": "ESPHome 蓝牙代理 {proxy} 订阅冲突",
       "description": "直连 ESPHome 代理 {proxy} 当前正被其他客户端（通常是 Home Assistant 内置的 ESPHome 集成）占用蓝牙广播订阅槽位。请仅在其中一处保留 {proxy}，以确保蓝牙 Mesh 广播接收与 GATT 代理控制稳定可靠。"
+    },
+    "routing_conflict": {
+      "title": "检测到 Mesh 设备路由冲突",
+      "description": "由于存在重复的 DID、MAC 地址或重叠的单播地址范围，集成已停止启动：{details}。请修复冲突后重新加载集成。"
     }
   },
   "device_automation": {
     "trigger_type": {
       "event_triggered": "{entity_name} 触发事件",
+      "single": "{entity_name} 单击",
+      "double": "{entity_name} 双击",
+      "long": "{entity_name} 长按",
       "click": "{entity_name} 单击",
       "double_click": "{entity_name} 双击",
       "long_press": "{entity_name} 长按",

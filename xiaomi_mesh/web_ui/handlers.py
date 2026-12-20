@@ -4,12 +4,17 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import gzip
+import hmac
 import inspect
 import json
 import logging
+import os
+import secrets
+import socket
 import threading
 import time
 from collections.abc import Callable
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
@@ -25,8 +30,132 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 _MAX_BODY_BYTES = 256 * 1024
+_HEADER_TIMEOUT_S = 10.0
+_REQUEST_DEADLINE_S = 15.0
+_CHUNK_READ_SIZE = 16384
+_DEFAULT_MAX_WORKERS = 24
+_DEFAULT_MAX_PER_PEER = 10
+_SESSION_COOKIE_NAME = "exm_session"
+_MAX_ACTIVE_SESSIONS = 64
+_SESSION_TTL_S = 24 * 3600.0
 _STATUS_GZIP_LOCK = threading.Lock()
 _STATUS_GZIP_CACHE: tuple[str, bytes] | None = None
+
+
+class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer backed by a bounded worker pool and per-peer concurrency cap."""
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        RequestHandlerClass: type[BaseHTTPRequestHandler],
+        *,
+        max_workers: int = _DEFAULT_MAX_WORKERS,
+        max_per_peer: int = _DEFAULT_MAX_PER_PEER,
+        request_timeout: float = _HEADER_TIMEOUT_S,
+        auth_token: str = "",
+    ) -> None:
+        self.max_workers = max(1, int(max_workers))
+        self.max_per_peer = max(1, int(max_per_peer))
+        self.request_timeout = max(0.2, float(request_timeout))
+        self.auth_token = auth_token or secrets.token_urlsafe(32)
+        self._sessions_lock = threading.Lock()
+        self._sessions: dict[str, float] = {}
+        self._conn_lock = threading.Lock()
+        self._inflight = 0
+        self._per_peer: dict[str, int] = {}
+        self.rejected_connections = 0
+        self._executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=self.max_workers,
+            thread_name_prefix="web-worker",
+        )
+        super().__init__(server_address, RequestHandlerClass)
+
+    def create_session(self) -> str:
+        now = time.monotonic()
+        token = secrets.token_urlsafe(32)
+        with self._sessions_lock:
+            expired = [k for k, exp in self._sessions.items() if exp <= now]
+            for k in expired:
+                self._sessions.pop(k, None)
+            while len(self._sessions) >= _MAX_ACTIVE_SESSIONS:
+                oldest = min(self._sessions, key=self._sessions.__getitem__)
+                self._sessions.pop(oldest, None)
+            self._sessions[token] = now + _SESSION_TTL_S
+        return token
+
+    def validate_session(self, token: str) -> bool:
+        if not token:
+            return False
+        now = time.monotonic()
+        with self._sessions_lock:
+            for sess_tok, exp in list(self._sessions.items()):
+                if exp <= now:
+                    self._sessions.pop(sess_tok, None)
+                    continue
+                if hmac.compare_digest(sess_tok, token):
+                    return True
+        return False
+
+    def _reject_overloaded(self, request: socket.socket) -> None:
+        try:
+            request.settimeout(0.5)
+            request.sendall(
+                b"HTTP/1.1 503 Service Unavailable\r\n"
+                b"Content-Type: application/json; charset=utf-8\r\n"
+                b"Content-Length: 31\r\n"
+                b"Connection: close\r\n\r\n"
+                b'{"error":"server busy, retry"}'
+            )
+        except OSError:
+            pass
+        self.shutdown_request(request)
+
+    def _run_bounded(self, request: Any, client_address: Any, peer_ip: str) -> None:
+        try:
+            self.process_request_thread(request, client_address)
+        finally:
+            with self._conn_lock:
+                self._inflight = max(0, self._inflight - 1)
+                rem = self._per_peer.get(peer_ip, 0) - 1
+                if rem <= 0:
+                    self._per_peer.pop(peer_ip, None)
+                else:
+                    self._per_peer[peer_ip] = rem
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        peer_ip = str(client_address[0]) if client_address else ""
+        try:
+            request.settimeout(self.request_timeout)
+        except OSError:
+            pass
+        with self._conn_lock:
+            peer_count = self._per_peer.get(peer_ip, 0)
+            if self._inflight >= self.max_workers or peer_count >= self.max_per_peer:
+                self.rejected_connections += 1
+                overloaded = True
+            else:
+                self._inflight += 1
+                self._per_peer[peer_ip] = peer_count + 1
+                overloaded = False
+        if overloaded:
+            self._reject_overloaded(request)
+            return
+        try:
+            self._executor.submit(self._run_bounded, request, client_address, peer_ip)
+        except RuntimeError:
+            with self._conn_lock:
+                self._inflight = max(0, self._inflight - 1)
+                rem = self._per_peer.get(peer_ip, 0) - 1
+                if rem <= 0:
+                    self._per_peer.pop(peer_ip, None)
+                else:
+                    self._per_peer[peer_ip] = rem
+            self.shutdown_request(request)
+
+    def server_close(self) -> None:
+        self._executor.shutdown(wait=False, cancel_futures=True)
+        super().server_close()
 
 
 def _etag_matches(header_val: str, etag: str) -> bool:
@@ -160,12 +289,115 @@ def _parse_bool(raw: Any, *, default: bool = False) -> bool:
     return bool(raw)
 
 
-def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str, port: int) -> ThreadingHTTPServer:
-    """Create a `ThreadingHTTPServer` wired to `BridgeApp`."""
+def _resolve_web_auth_token(app: BridgeApp, explicit: str | None) -> str:
+    if explicit and explicit.strip():
+        return explicit.strip()
+    env_tok = os.environ.get("EXM_WEB_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    store = getattr(app, "store", None)
+    cfg = getattr(store, "config", None) if store is not None else None
+    if isinstance(cfg, dict):
+        web_cfg = cfg.get("web")
+        if isinstance(web_cfg, dict):
+            existing = str(web_cfg.get("auth_token") or "").strip()
+            if existing:
+                return existing
+            generated = secrets.token_urlsafe(32)
+            web_cfg["auth_token"] = generated
+            return generated
+    return secrets.token_urlsafe(32)
+
+
+def create_web_server(
+    app: BridgeApp,
+    loop: asyncio.AbstractEventLoop,
+    host: str,
+    port: int,
+    *,
+    auth_token: str | None = None,
+    max_workers: int = _DEFAULT_MAX_WORKERS,
+    max_per_peer: int = _DEFAULT_MAX_PER_PEER,
+    request_timeout: float = _HEADER_TIMEOUT_S,
+    request_deadline: float = _REQUEST_DEADLINE_S,
+) -> ThreadingHTTPServer:
+    """Create a bounded, authenticated `ThreadingHTTPServer` wired to `BridgeApp`."""
+    eff_token = _resolve_web_auth_token(app, auth_token)
+    eff_req_timeout = max(0.2, float(request_timeout))
+    eff_req_deadline = max(0.2, float(request_deadline))
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
-        timeout = 30.0
+        timeout = eff_req_timeout
+        _req_deadline: float = 0.0
+
+        def setup(self) -> None:
+            self.timeout = eff_req_timeout
+            try:
+                self.request.settimeout(eff_req_timeout)
+            except OSError:
+                pass
+            super().setup()
+
+        def handle_one_request(self) -> None:
+            self._req_deadline = time.monotonic() + eff_req_deadline
+            try:
+                self.connection.settimeout(min(eff_req_timeout, eff_req_deadline))
+            except OSError:
+                pass
+            try:
+                super().handle_one_request()
+            except (TimeoutError, socket.timeout):
+                self.close_connection = True
+                try:
+                    self._send_json(408, {"error": "request timeout"})
+                except OSError:
+                    pass
+
+        def _apply_deadline_timeout(self) -> float:
+            rem = self._req_deadline - time.monotonic()
+            if rem <= 0.0:
+                raise TimeoutError("request deadline exceeded")
+            sock_tmo = min(eff_req_timeout, max(0.05, rem))
+            try:
+                self.connection.settimeout(sock_tmo)
+            except OSError:
+                pass
+            return rem
+
+        def _extract_presented_token(self) -> str:
+            auth_hdr = str(self.headers.get("Authorization") or "").strip()
+            if auth_hdr.lower().startswith("bearer "):
+                return auth_hdr[7:].strip()
+            hdr_tok = str(self.headers.get("X-EXM-Token") or "").strip()
+            if hdr_tok:
+                return hdr_tok
+            return ""
+
+        def _extract_session_cookie(self) -> str:
+            raw_cookie = str(self.headers.get("Cookie") or "").strip()
+            if not raw_cookie:
+                return ""
+            jar = SimpleCookie()
+            try:
+                jar.load(raw_cookie)
+            except Exception:
+                return ""
+            morsel = jar.get(_SESSION_COOKIE_NAME)
+            return str(morsel.value).strip() if morsel is not None else ""
+
+        def _is_authenticated(self) -> bool:
+            presented = self._extract_presented_token()
+            if presented and hmac.compare_digest(presented, self.server.auth_token):  # type: ignore[attr-defined]
+                return True
+            sess_tok = self._extract_session_cookie()
+            return bool(sess_tok and self.server.validate_session(sess_tok))  # type: ignore[attr-defined]
+
+        def _require_auth(self) -> bool:
+            if self._is_authenticated():
+                return True
+            self._send_json(401, {"error": "authentication required"})
+            return False
 
         def log_message(self, fmt: str, *args: object) -> None:
             _LOGGER.debug("web: " + fmt, *args)
@@ -224,7 +456,15 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
             self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
 
-        def _send_json(self, code: int, obj: dict, *, etag: str = "", cache_control: str = "no-store") -> None:
+        def _send_json(
+            self,
+            code: int,
+            obj: dict,
+            *,
+            etag: str = "",
+            cache_control: str = "no-store",
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
             raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             self._send_bytes(
                 code,
@@ -232,6 +472,7 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                 raw,
                 etag=etag,
                 cache_control=cache_control,
+                extra_headers=extra_headers,
             )
 
         def _send_index_html(self) -> None:
@@ -280,10 +521,8 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
 
         def _read_chunked_body(self) -> bytes:
             out = bytearray()
-            deadline = time.monotonic() + 30.0
             while True:
-                if time.monotonic() > deadline:
-                    raise TimeoutError("chunked body read timeout")
+                self._apply_deadline_timeout()
                 line = self.rfile.readline(128)
                 if not line:
                     raise ValueError("unexpected EOF in chunked body")
@@ -297,16 +536,22 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                 if chunk_len == 0:
                     # Consume trailing CRLF / trailer headers up to empty line (capped at 16 lines)
                     for _ in range(16):
+                        self._apply_deadline_timeout()
                         trailer = self.rfile.readline(1024)
                         if not trailer or trailer in (b"\r\n", b"\n"):
                             break
                     else:
                         raise ValueError("too many chunked trailers")
                     break
-                chunk = self.rfile.read(chunk_len)
-                if len(chunk) != chunk_len:
-                    raise ValueError("truncated chunked body")
-                out.extend(chunk)
+                remaining = chunk_len
+                while remaining > 0:
+                    self._apply_deadline_timeout()
+                    part = self.rfile.read(min(remaining, _CHUNK_READ_SIZE))
+                    if not part:
+                        raise ValueError("truncated chunked body")
+                    out.extend(part)
+                    remaining -= len(part)
+                self._apply_deadline_timeout()
                 crlf = self.rfile.readline(4)
                 if crlf not in (b"\r\n", b"\n"):
                     raise ValueError("malformed chunked terminator")
@@ -324,7 +569,19 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                     clen = int(clen_raw)
                     if clen < 0 or clen > _MAX_BODY_BYTES:
                         raise ValueError("request body too large")
-                    raw = self.rfile.read(clen) if clen else b"{}"
+                    if clen == 0:
+                        raw = b"{}"
+                    else:
+                        buf = bytearray()
+                        remaining = clen
+                        while remaining > 0:
+                            self._apply_deadline_timeout()
+                            part = self.rfile.read(min(remaining, _CHUNK_READ_SIZE))
+                            if not part:
+                                raise ValueError("truncated request body")
+                            buf.extend(part)
+                            remaining -= len(part)
+                        raw = bytes(buf)
             obj = json.loads(raw.decode("utf-8"))
             if not isinstance(obj, dict):
                 raise ValueError("expected JSON object")
@@ -335,6 +592,12 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
             try:
                 if path in ("/", "/index.html"):
                     self._send_index_html()
+                    return
+                if path.startswith("/api/"):
+                    if not self._require_auth():
+                        return
+                if path == "/api/export":
+                    self._send_json(405, {"error": "GET export is disabled; use authenticated POST /api/export"})
                     return
                 if path == "/api/status":
                     inm = str(self.headers.get("If-None-Match") or "")
@@ -427,6 +690,31 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
             if not self._check_mutation_security():
                 return
             path = _normalize_req_path(self.path)
+            if path == "/api/auth/session":
+                try:
+                    body = self._read_json()
+                    tok = str(body.get("token") or "").strip() or self._extract_presented_token()
+                    if not tok or not hmac.compare_digest(tok, self.server.auth_token):  # type: ignore[attr-defined]
+                        self._send_json(401, {"error": "invalid credentials"})
+                        return
+                    sess_id = self.server.create_session()  # type: ignore[attr-defined]
+                    self._send_json(
+                        200,
+                        {"ok": True},
+                        extra_headers={
+                            "Set-Cookie": f"{_SESSION_COOKIE_NAME}={sess_id}; Path=/; HttpOnly; SameSite=Strict"
+                        },
+                    )
+                except (TimeoutError, socket.timeout):
+                    self.close_connection = True
+                    self._send_json(408, {"error": "request timeout"})
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    self.close_connection = True
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+            if path.startswith("/api/") and not self._require_auth():
+                return
             try:
                 body = self._read_json()
                 if path == "/api/proxies":
@@ -553,7 +841,6 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                         compress=False,
                         extra_headers={"Content-Disposition": 'attachment; filename="xiaomi_mesh_adv.zip"'},
                     )
-                    return
                     return
                 if path == "/api/devices/batch-save":
                     raw_mesh = body.get("mesh_dids")
@@ -844,6 +1131,9 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                     self._send_json(200, {"ok": True})
                     return
                 self._send_json(404, {"error": "not found"})
+            except (TimeoutError, socket.timeout):
+                self.close_connection = True
+                self._send_json(408, {"error": "request timeout"})
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 self.close_connection = True
             except Exception as exc:
@@ -853,6 +1143,8 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
             if not self._check_mutation_security():
                 return
             path = _normalize_req_path(self.path)
+            if path.startswith("/api/") and not self._require_auth():
+                return
             try:
                 body = self._read_json()
                 if path == "/api/proxies":
@@ -909,12 +1201,22 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                     self._send_json(200, {"ok": True, "removed": bool(removed)})
                     return
                 self._send_json(404, {"error": "not found"})
+            except (TimeoutError, socket.timeout):
+                self.close_connection = True
+                self._send_json(408, {"error": "request timeout"})
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 self.close_connection = True
             except Exception as exc:
                 self._send_json(400, {"error": str(exc)})
 
-    server = ThreadingHTTPServer((host, port), Handler)
+    server = _BoundedThreadingHTTPServer(
+        (host, port),
+        Handler,
+        max_workers=max_workers,
+        max_per_peer=max_per_peer,
+        request_timeout=eff_req_timeout,
+        auth_token=eff_token,
+    )
     server.daemon_threads = True
     server._sse_shutdown_evt = threading.Event()  # type: ignore[attr-defined]
     return server

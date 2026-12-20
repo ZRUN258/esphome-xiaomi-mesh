@@ -512,22 +512,29 @@ class TestWebUiSecurityAndIngress(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(code, 403)
 
-                # 4. Chunked Transfer-Encoding JSON POST works
+                # 4. Chunked Transfer-Encoding JSON POST works (with auth)
                 chunk_payload = b'{"duration_s":15}'
                 chunked_body = f"{len(chunk_payload):x}\r\n".encode() + chunk_payload + b"\r\n0\r\n\r\n"
                 code, txt = await asyncio.to_thread(
                     raw_req,
                     "POST",
                     "/api/mesh/learn/start",
-                    {"Content-Type": "application/json", "Transfer-Encoding": "chunked"},
+                    {
+                        "Content-Type": "application/json",
+                        "Transfer-Encoding": "chunked",
+                        "Authorization": f"Bearer {server.auth_token}",
+                    },
                     chunked_body,
                 )
                 self.assertEqual(code, 200)
                 self.assertTrue(json.loads(txt)["learn"]["active"])
 
-                # 5. Reverse-proxied Ingress prefix path resolves cleanly
+                # 5. Reverse-proxied Ingress prefix path resolves cleanly (with auth)
                 code, st_txt = await asyncio.to_thread(
-                    raw_req, "GET", "/api/hassio_ingress/tok123/api/status", {}
+                    raw_req,
+                    "GET",
+                    "/api/hassio_ingress/tok123/api/status",
+                    {"Authorization": f"Bearer {server.auth_token}"},
                 )
                 self.assertEqual(code, 200)
                 self.assertIn("mesh", json.loads(st_txt))

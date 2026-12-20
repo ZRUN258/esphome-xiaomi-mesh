@@ -3705,7 +3705,7 @@ class BridgeApp:
 
         if enable_web:
             web_cfg = self.store.config.get("web", {})
-            whost = str(web_cfg.get("host") or "0.0.0.0")
+            whost = str(web_cfg.get("host") or "127.0.0.1")
             wport = int(web_cfg.get("port") or 18090)
             self._web_server = create_web_server(self, self._loop, whost, wport)
             start_web_thread(self._web_server)

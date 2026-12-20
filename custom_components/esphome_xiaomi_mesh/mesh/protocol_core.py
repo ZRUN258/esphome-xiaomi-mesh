@@ -83,8 +83,8 @@ def aes_cmac(key: bytes, msg: bytes, *, _aes_alg: Any = None) -> bytes:
     return _AES_CMAC(key, msg)
 
 
-def s1(m: bytes) -> bytes:
-    return _S1(m)
+def s1(m: bytes | bytearray | memoryview) -> bytes:
+    return _S1(bytes(m))
 
 
 def k1(n: bytes, salt: bytes, p: bytes) -> bytes:

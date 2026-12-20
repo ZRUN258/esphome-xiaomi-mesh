@@ -455,7 +455,11 @@ class TestMeshSelfHealCore(unittest.IsolatedAsyncioTestCase):
 
                 def _http_req(method: str, path: str, body: dict | None = None) -> tuple[int, dict[str, Any]]:
                     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
-                    headers = {"Origin": f"http://127.0.0.1:{port}", "Host": f"127.0.0.1:{port}"}
+                    headers = {
+                        "Origin": f"http://127.0.0.1:{port}",
+                        "Host": f"127.0.0.1:{port}",
+                        "Authorization": f"Bearer {srv.auth_token}",
+                    }
                     raw = b""
                     if body is not None:
                         raw = json.dumps(body).encode("utf-8")
