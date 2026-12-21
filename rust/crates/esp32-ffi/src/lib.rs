@@ -46,15 +46,25 @@ unsafe fn sched_ref<'a>(ctx: *const XmAdvContext) -> Option<&'a TxBurstScheduler
     Some(&*(ctx as *const TxBurstScheduler<DEFAULT_QUEUE_CAP>))
 }
 
+/// Validate a raw BLE Mesh Network PDU slice.
+///
+/// # Safety
+/// When `pdu_ptr` is non-null and `pdu_len` lies within `MIN_MESH_PDU_LEN..=MAX_MESH_PDU_LEN`,
+/// `pdu_ptr` must be valid for reads of `pdu_len` contiguous bytes.
 #[no_mangle]
 pub unsafe extern "C" fn xm_adv_validate_pdu(pdu_ptr: *const u8, pdu_len: usize) -> bool {
-    if pdu_ptr.is_null() || pdu_len < MIN_MESH_PDU_LEN || pdu_len > MAX_MESH_PDU_LEN {
+    if pdu_ptr.is_null() || !(MIN_MESH_PDU_LEN..=MAX_MESH_PDU_LEN).contains(&pdu_len) {
         return false;
     }
     let s = slice::from_raw_parts(pdu_ptr, pdu_len);
     validate_mesh_pdu(s)
 }
 
+/// Encode a BLE Mesh Network PDU into a 31-byte `0x2A` LTV BLE advertisement buffer.
+///
+/// # Safety
+/// When non-null, `pdu_ptr` must point to `pdu_len` readable bytes and `out_adv31` must
+/// point to at least `MAX_BLE_ADV_LEN` (31) writable bytes without overlapping `pdu_ptr`.
 #[no_mangle]
 pub unsafe extern "C" fn xm_adv_build_ltv(
     pdu_ptr: *const u8,
@@ -63,8 +73,7 @@ pub unsafe extern "C" fn xm_adv_build_ltv(
 ) -> u8 {
     if pdu_ptr.is_null()
         || out_adv31.is_null()
-        || pdu_len < MIN_MESH_PDU_LEN
-        || pdu_len > MAX_MESH_PDU_LEN
+        || !(MIN_MESH_PDU_LEN..=MAX_MESH_PDU_LEN).contains(&pdu_len)
     {
         return 0;
     }
@@ -77,6 +86,11 @@ pub unsafe extern "C" fn xm_adv_build_ltv(
     total
 }
 
+/// Initialize an opaque `XmAdvContext` storage slot in place.
+///
+/// # Safety
+/// When non-null, `ctx` must be valid, uniquely borrowed, and 8-byte aligned for writes
+/// of `size_of::<XmAdvContext>()` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn xm_adv_init(ctx: *mut XmAdvContext, default_duration_ms: u16) {
     if ctx.is_null() {
@@ -86,6 +100,11 @@ pub unsafe extern "C" fn xm_adv_init(ctx: *mut XmAdvContext, default_duration_ms
     ptr.write(TxBurstScheduler::new(default_duration_ms.clamp(20, 500)));
 }
 
+/// Enqueue a BLE Mesh Network PDU burst into an initialized `XmAdvContext`.
+///
+/// # Safety
+/// `ctx` must either be null or point to an initialized `XmAdvContext`, and `pdu_ptr`
+/// (when non-null and within bounds) must point to `pdu_len` readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn xm_adv_enqueue(
     ctx: *mut XmAdvContext,
@@ -97,7 +116,7 @@ pub unsafe extern "C" fn xm_adv_enqueue(
     let Some(sched) = sched_mut(ctx) else {
         return false;
     };
-    if pdu_ptr.is_null() || pdu_len < MIN_MESH_PDU_LEN || pdu_len > MAX_MESH_PDU_LEN {
+    if pdu_ptr.is_null() || !(MIN_MESH_PDU_LEN..=MAX_MESH_PDU_LEN).contains(&pdu_len) {
         return false;
     }
     let s = slice::from_raw_parts(pdu_ptr, pdu_len);
@@ -107,6 +126,11 @@ pub unsafe extern "C" fn xm_adv_enqueue(
     sched.enqueue(frame)
 }
 
+/// Advance the TX burst scheduler state machine at `now_ms`.
+///
+/// # Safety
+/// `ctx` must be null or point to an initialized `XmAdvContext`; `out` must be null
+/// or point to a valid writable `XmAdvTickOut`.
 #[no_mangle]
 pub unsafe extern "C" fn xm_adv_tick(
     ctx: *mut XmAdvContext,
@@ -128,6 +152,10 @@ pub unsafe extern "C" fn xm_adv_tick(
     act.kind as u8
 }
 
+/// Notify the scheduler that BLE advertising has started at `now_ms`.
+///
+/// # Safety
+/// `ctx` must be null or point to an initialized `XmAdvContext`.
 #[no_mangle]
 pub unsafe extern "C" fn xm_adv_on_started(ctx: *mut XmAdvContext, now_ms: u32) {
     if let Some(sched) = sched_mut(ctx) {
@@ -135,6 +163,11 @@ pub unsafe extern "C" fn xm_adv_on_started(ctx: *mut XmAdvContext, now_ms: u32) 
     }
 }
 
+/// Notify the scheduler that BLE advertising has stopped at `now_ms`.
+///
+/// # Safety
+/// `ctx` must be null or point to an initialized `XmAdvContext`; `out` must be null
+/// or point to a valid writable `XmAdvTickOut`.
 #[no_mangle]
 pub unsafe extern "C" fn xm_adv_on_stopped(
     ctx: *mut XmAdvContext,
@@ -158,11 +191,19 @@ pub unsafe extern "C" fn xm_adv_on_stopped(
     act.kind as u8
 }
 
+/// Return the current number of queued burst frames in `ctx`.
+///
+/// # Safety
+/// `ctx` must be null or point to an initialized `XmAdvContext`.
 #[no_mangle]
 pub unsafe extern "C" fn xm_adv_queue_len(ctx: *const XmAdvContext) -> u16 {
     sched_ref(ctx).map(|s| s.queue.len() as u16).unwrap_or(0)
 }
 
+/// Return the cumulative count of dropped burst frames in `ctx`.
+///
+/// # Safety
+/// `ctx` must be null or point to an initialized `XmAdvContext`.
 #[no_mangle]
 pub unsafe extern "C" fn xm_adv_dropped_count(ctx: *const XmAdvContext) -> u32 {
     sched_ref(ctx).map(|s| s.queue.dropped_count()).unwrap_or(0)

@@ -590,20 +590,26 @@ _MAINS_OCCUPANCY_MODELS = frozenset({
     "ainice.sensor_occupy.rd",
     "izq.sensor_occupy.24",
     "izq.sensor_occupy.24n",
+    "lemesh.sensor_occupy.s3",
     "linp.sensor_occupy.es4b",
-    "linp.sensor_occupy.es5b",
     "linp.sensor_occupy.hb01",
     "lumi.motion.ac01",
     "lumi.sensor_occupy.acn01",
     "lumi.sensor_occupy.agl1",
+    "lxun.sensor_occupy.cz01",
+    "merryt.sensor_occupy.m1",
+    "mipin.sensor_occupy.mc2",
+    "mirsz.sensor_occupy.h01",
+    "qjiang.sensor_occupy.qj",
+    "rhj.sensor_occupy.l730",
     "rhj.sensor_occupy.l730a",
+    "xhuan.sensor_occupy.s01",
+    "xiaomi.sensor_occupy.p1",
+    "yeelink.sensor_occupy.1",
     "yeelink.sensor_occupy.a",
+    "zywjw.sensor_occupy.c01",
 })
-_MAINS_OCCUPANCY_PREFIXES = (
-    "linp.sensor_occupy.",
-    "isa.sensor_occupy.",
-    "rhj.sensor_occupy.",
-)
+_MAINS_OCCUPANCY_PREFIXES: tuple[str, ...] = ()
 _MAINS_KEYWORDS = (
     "light",
     "lamp",

@@ -4509,6 +4509,14 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(hasattr(native, "TelemetryGate"))
         self.assertTrue(hasattr(native, "atomic_write_if_changed"))
         self.assertTrue(native.is_mains_occupancy_model("linp.sensor_occupy.es4b"))
+        self.assertTrue(native.is_mains_occupancy_model("linp.sensor_occupy.hb01"))
+        self.assertFalse(native.is_mains_occupancy_model("linp.sensor_occupy.es2"))
+        self.assertFalse(native.is_mains_occupancy_model("linp.sensor_occupy.es5b"))
+        import tempfile as _tf
+        with _tf.TemporaryDirectory() as _td:
+            _tp = Path(_td) / "pathlike_test.json"
+            self.assertTrue(native.atomic_write_if_changed(_tp, b'{"ok":1}', 0o600, False))
+            self.assertFalse(native.atomic_write_if_changed(_tp, b'{"ok":1}', 0o600, False))
 
         # Coordinator domain mixin decomposition verification
         coord_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.core.coordinator")

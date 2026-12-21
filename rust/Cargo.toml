@@ -13,16 +13,16 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
-catalog-engine = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "ff718d4ad0625bc4fe27c64c4f827f96530678fa", default-features = false, features = ["reader", "spec-extract"] }
+catalog-engine = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "34f8f5de7d630f289de6c5ba68c09b3f783acbd0", default-features = false, features = ["reader", "spec-extract"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 hex = "0.4"
-mesh-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "ff718d4ad0625bc4fe27c64c4f827f96530678fa", default-features = false, features = ["crypto-rc4", "crypto-aes", "crypto-hash", "crypto-rng", "engine", "mibeacon", "esphome", "seq-window", "bthome", "health"] }
-mesh-proto = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "ff718d4ad0625bc4fe27c64c4f827f96530678fa", default-features = false, features = ["mesh-net", "mesh-access", "mibeacon", "proximity", "runtime"] }
-protocols-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "ff718d4ad0625bc4fe27c64c4f827f96530678fa", default-features = false, features = ["esphome-frame"] }
+mesh-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "34f8f5de7d630f289de6c5ba68c09b3f783acbd0", default-features = false, features = ["crypto-rc4", "crypto-aes", "crypto-hash", "crypto-rng", "engine", "mibeacon", "esphome", "seq-window", "bthome", "health"] }
+mesh-proto = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "34f8f5de7d630f289de6c5ba68c09b3f783acbd0", default-features = false, features = ["mesh-net", "mesh-access", "mibeacon", "proximity", "runtime"] }
+protocols-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "34f8f5de7d630f289de6c5ba68c09b3f783acbd0", default-features = false, features = ["esphome-frame"] }
 pyo3 = { version = "0.22", features = ["extension-module", "abi3-py312"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-xiaomi-cloud-auth = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "ff718d4ad0625bc4fe27c64c4f827f96530678fa", default-features = false, features = ["http-sync"] }
+xiaomi-cloud-auth = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "34f8f5de7d630f289de6c5ba68c09b3f783acbd0", default-features = false, features = ["http-sync"] }
 
 [profile.release]
 opt-level = "s"

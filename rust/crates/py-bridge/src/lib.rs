@@ -724,6 +724,7 @@ fn py_build_mibeacon_v4_nonce<'py>(
 }
 
 #[pyfunction]
+#[allow(clippy::too_many_arguments)]
 #[pyo3(name = "build_mibeacon_v2_nonce")]
 fn py_build_mibeacon_v2_nonce<'py>(
     py: Python<'py>,
@@ -1446,12 +1447,12 @@ fn py_content_fingerprint_hex(data: &[u8]) -> String {
 #[pyfunction]
 #[pyo3(name = "atomic_write_if_changed", signature = (path, data, mode=None, fsync=false))]
 fn py_atomic_write_if_changed(
-    path: &str,
+    path: std::path::PathBuf,
     data: &[u8],
     mode: Option<u32>,
     fsync: bool,
 ) -> PyResult<bool> {
-    mesh_core::persist::atomic_write_if_changed(std::path::Path::new(path), data, mode, fsync)
+    mesh_core::persist::atomic_write_if_changed(&path, data, mode, fsync)
         .map_err(|e| pyo3::exceptions::PyOSError::new_err(e.to_string()))
 }
 
