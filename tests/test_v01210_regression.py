@@ -181,7 +181,7 @@ class TestE1HaCoordinatorSeqPersistence(unittest.IsolatedAsyncioTestCase):
             with tempfile.TemporaryDirectory() as td:
                 cfg_dir = Path(td)
                 io_backend = _MemoryFileStoreIO(fail_first_n=1)
-                if is_real_ha:
+                if is_real_ha and hasattr(storage, "_FileStoreIO"):
                     with patch.object(storage, "_FileStoreIO", return_value=io_backend):
                         store = storage.Store(_make_min_hass(cfg_dir, loop, core_state), 1, "esphome_xiaomi_mesh_fixture")
                 else:
@@ -251,7 +251,7 @@ class TestE1HaCoordinatorSeqPersistence(unittest.IsolatedAsyncioTestCase):
             with tempfile.TemporaryDirectory() as td:
                 cfg_dir = Path(td)
                 io_backend = _MemoryFileStoreIO()
-                if is_real_ha:
+                if is_real_ha and hasattr(storage, "_FileStoreIO"):
                     with patch.object(storage, "_FileStoreIO", return_value=io_backend):
                         store = storage.Store(_make_min_hass(cfg_dir, loop, core_state), 1, "esphome_xiaomi_mesh_fixture")
                 else:
