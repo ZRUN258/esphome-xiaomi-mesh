@@ -52,7 +52,7 @@ dependencies = [
 [[package]]
 name = "catalog-engine"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=052c122ec46086714f507153266358e10942693e#052c122ec46086714f507153266358e10942693e"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=aa205d887e0a09a328dc906141372fd3f29d9543#aa205d887e0a09a328dc906141372fd3f29d9543"
 dependencies = [
  "anyhow",
  "flate2",
@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "catalog-store"
-version = "1.1.10"
+version = "1.1.11"
 dependencies = [
  "anyhow",
  "catalog-engine",
@@ -212,9 +212,9 @@ dependencies = [
 
 [[package]]
 name = "indoc"
-version = "2.0.8"
+version = "2.0.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a37b2691796cffeb8a8cd305ac66e65841559f147f4e63231d0eafa4db5384d1"
+checksum = "76e7217d10630ccd0e2f599fb4093264334839c620648a103ac60b863438b05d"
 dependencies = [
  "rustversion",
 ]
@@ -269,7 +269,7 @@ dependencies = [
 [[package]]
 name = "mesh-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=052c122ec46086714f507153266358e10942693e#052c122ec46086714f507153266358e10942693e"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=aa205d887e0a09a328dc906141372fd3f29d9543#aa205d887e0a09a328dc906141372fd3f29d9543"
 dependencies = [
  "aes",
  "anyhow",
@@ -293,7 +293,7 @@ version = "0.1.0"
 [[package]]
 name = "mesh-proto"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=052c122ec46086714f507153266358e10942693e#052c122ec46086714f507153266358e10942693e"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=aa205d887e0a09a328dc906141372fd3f29d9543#aa205d887e0a09a328dc906141372fd3f29d9543"
 dependencies = [
  "anyhow",
  "hex",
@@ -326,7 +326,7 @@ dependencies = [
 [[package]]
 name = "protocols-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=052c122ec46086714f507153266358e10942693e#052c122ec46086714f507153266358e10942693e"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=aa205d887e0a09a328dc906141372fd3f29d9543#aa205d887e0a09a328dc906141372fd3f29d9543"
 dependencies = [
  "anyhow",
  "base64",
@@ -338,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "py-bridge"
-version = "1.1.10"
+version = "1.1.11"
 dependencies = [
  "catalog-store",
  "hex",
@@ -436,9 +436,9 @@ dependencies = [
 
 [[package]]
 name = "rustc-hash"
-version = "2.1.4"
+version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca420ddf5554e546a707e0ecb8bd311d505ee00b40982a7064b8bdc48aa59336"
+checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
 
 [[package]]
 name = "rustls"
@@ -605,9 +605,9 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "unindent"
-version = "0.2.4"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7264e107f553ccae879d21fbea1d6724ac785e8c3bfc762137959b5802826ef3"
+checksum = "2734a9ebeb5b6c72e53d2d1ef57ad41d1a4a9940fc87439f194d6f007da1bc34"
 
 [[package]]
 name = "untrusted"
@@ -712,7 +712,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "xiaomi-cloud-auth"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=052c122ec46086714f507153266358e10942693e#052c122ec46086714f507153266358e10942693e"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=aa205d887e0a09a328dc906141372fd3f29d9543#aa205d887e0a09a328dc906141372fd3f29d9543"
 dependencies = [
  "anyhow",
  "base64",
@@ -730,9 +730,9 @@ checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 
 [[package]]
 name = "zlib-rs"
-version = "0.6.9"
+version = "0.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
+checksum = "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14"
 
 [[package]]
 name = "zmij"

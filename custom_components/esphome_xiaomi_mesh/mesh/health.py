@@ -22,6 +22,21 @@ from ._miot_spec import (
     is_sleepy_mesh_device as is_sleepy_mesh_model,
 )
 
+try:
+    from ..core._native_loader import load_native as _load_native
+except ImportError:
+    from xiaomi_mesh._native_loader import load_native as _load_native
+
+try:
+    _hc = _load_native()
+    _NATIVE_PERCENTILE = getattr(_hc, "mesh_health_percentile", None)
+    _NATIVE_SILENCE_TIMEOUT = getattr(_hc, "mesh_health_silence_timeout", None)
+    _NATIVE_PROBE_TIMEOUT = getattr(_hc, "mesh_health_probe_timeout", None)
+except Exception:
+    _NATIVE_PERCENTILE = None
+    _NATIVE_SILENCE_TIMEOUT = None
+    _NATIVE_PROBE_TIMEOUT = None
+
 _LOG = logging.getLogger(__name__)
 
 _RING_MAXLEN = 16
@@ -142,6 +157,8 @@ _NON_FAILURE_OUTCOMES = frozenset({
 def _percentile(samples: collections.deque[float], pct: float) -> float | None:
     if not samples:
         return None
+    if _NATIVE_PERCENTILE is not None:
+        return _NATIVE_PERCENTILE(list(samples), float(pct))
     ordered = sorted(samples)
     if len(ordered) == 1:
         return ordered[0]
@@ -208,6 +225,7 @@ class HealthMonitorConfig:
     probe_max_retries: int = 2
     retry_backoff_base_s: float = 0.6
     offline_backoff_s: float = 180.0
+    unverified_offline_timeout_s: float = 900.0
     battery_timeout_s: float = 24.0 * 3600.0
     max_inflight_probes: int = 1
     probe_min_interval_s: float = 0.5
@@ -696,6 +714,24 @@ class MeshHealthTracker:
     def silence_timeout_for(self, rec: DeviceHealthRecord) -> float:
         cfg = self.config
         loss = rec.packet_loss_rate
+        if _NATIVE_SILENCE_TIMEOUT is not None:
+            return float(
+                _NATIVE_SILENCE_TIMEOUT(
+                    rec.has_periodic_traffic,
+                    rec.ema_interval,
+                    list(rec.passive_intervals),
+                    rec.power_source is PowerSource.UNKNOWN,
+                    loss,
+                    rec.jitter_s,
+                    cfg.min_silence_timeout_s,
+                    cfg.max_silence_timeout_s,
+                    cfg.fallback_silence_timeout_s,
+                    cfg.unknown_silence_timeout_s,
+                    cfg.silence_multiplier,
+                    cfg.direct_jitter_max_s,
+                    cfg.fallback_jitter_max_s,
+                )
+            )
         if rec.has_periodic_traffic and rec.ema_interval is not None:
             p75 = _percentile(rec.passive_intervals, 0.75)
             base_interval = (
@@ -713,6 +749,16 @@ class MeshHealthTracker:
         cfg = self.config
         if not rec.rtt_samples_ms:
             return cfg.probe_timeout_s
+        if _NATIVE_PROBE_TIMEOUT is not None:
+            return float(
+                _NATIVE_PROBE_TIMEOUT(
+                    list(rec.rtt_samples_ms),
+                    rec.packet_loss_rate,
+                    cfg.probe_timeout_s,
+                    cfg.min_probe_timeout_s,
+                    cfg.max_probe_timeout_s,
+                )
+            )
         p90_s = (_percentile(rec.rtt_samples_ms, 0.90) or 0.0) / 1000.0
         est = max(cfg.probe_timeout_s * 0.6, p90_s * 2.5) * (1.0 + rec.packet_loss_rate * 0.5)
         return min(cfg.max_probe_timeout_s, max(cfg.min_probe_timeout_s, est))
@@ -751,10 +797,39 @@ class MeshHealthTracker:
                     rec.next_probe_at = ts
                     suspect_due.append(rec.did)
             elif rec.state is HealthState.SUSPECT:
-                if ts >= rec.next_probe_at:
+                has_verified = any(c.verified for c in rec.probe_commands)
+                all_candidates_exhausted = (
+                    not rec.probe_commands
+                    or all(c.fail_count >= max(1, cfg.probe_max_retries) for c in rec.probe_commands)
+                )
+                unverified_timeout = max(
+                    cfg.unverified_offline_timeout_s,
+                    self.silence_timeout_for(rec) * 3.0,
+                )
+                if (
+                    not has_verified
+                    and all_candidates_exhausted
+                    and cfg.unverified_offline_timeout_s > 0
+                    and (ts - rec.last_seen) > unverified_timeout
+                ):
+                    rec.shadow_state = HealthState.OFFLINE
+                    if cfg.shadow_mode:
+                        self._shadow_deltas += 1
+                        rec.next_probe_at = ts + max(0.0, cfg.offline_backoff_s)
+                    else:
+                        rec.state = HealthState.OFFLINE
+                        rec.suspect_since = None
+                        rec.offline_since = ts
+                        rec.offline_reason = "unverified_silence_timeout"
+                        rec.dimensions = HealthDimensions(False, False, False, False)
+                        rec.next_probe_at = ts + max(0.0, cfg.offline_backoff_s)
+                        self._record_offline_reason(rec.did, "unverified_silence_timeout")
+                        newly_offline.append(rec.did)
+                elif ts >= rec.next_probe_at:
                     suspect_due.append(rec.did)
-            elif rec.state is HealthState.OFFLINE and cfg.offline_backoff_s > 0 and ts >= rec.next_probe_at:
-                offline_due.append(rec.did)
+            elif rec.state is HealthState.OFFLINE:
+                if cfg.offline_backoff_s > 0 and ts >= rec.next_probe_at:
+                    offline_due.append(rec.did)
         return suspect_due + offline_due, newly_offline
 
     def record_probe_result(
@@ -820,9 +895,17 @@ class MeshHealthTracker:
 
         # Genuine NO_RESPONSE when TX succeeded and observer RX is healthy
         if cmd is not None and not cmd.verified:
+            cmd.fail_count += 1
             self._bump_outcome(ProbeOutcome.UNVERIFIED_COMMAND)
             if rec.state is HealthState.SUSPECT:
-                delay = cfg.retry_backoff_base_s * (1.5 ** min(rec.retry_count, 4))
+                has_untried = any(c.fail_count == 0 for c in rec.probe_commands)
+                if has_untried:
+                    delay = cfg.retry_backoff_base_s
+                else:
+                    min_fails = min((c.fail_count for c in rec.probe_commands), default=1)
+                    raw_delay = cfg.retry_backoff_base_s * (1.5 ** min(max(0, min_fails - 1), 12))
+                    cap = max(cfg.retry_backoff_base_s, cfg.offline_backoff_s) if cfg.offline_backoff_s > 0 else raw_delay
+                    delay = min(cap, raw_delay)
                 rec.next_probe_at = ts + delay
             elif rec.state is HealthState.OFFLINE:
                 rec.next_probe_at = ts + max(0.0, cfg.offline_backoff_s)
@@ -998,7 +1081,7 @@ class MeshProbeScheduler:
             )
         except asyncio.CancelledError:
             raise
-        except (OSError, RuntimeError, ValueError, TypeError, TimeoutError):
+        except Exception:
             outcome, rtt_ms = ProbeOutcome.TX_FAILED, None
         finally:
             self._inflight -= 1
@@ -1091,7 +1174,7 @@ class MeshProbeScheduler:
             outcome, proxy, bearer, rtt_ms, cmd = await self._invoke_probe(did, timeout_s, rec)
         except asyncio.CancelledError:
             raise
-        except (OSError, RuntimeError, ValueError, TypeError, TimeoutError) as exc:
+        except Exception as exc:
             _LOG.debug("esphome_mesh health probe failed for %s: %s", did, exc)
             outcome, proxy, bearer, rtt_ms, cmd = ProbeOutcome.TX_FAILED, "", "", None, None
         finally:

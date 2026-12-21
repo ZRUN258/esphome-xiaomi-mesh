@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.11] - 2026-12-21
+
+### Added
+- **Rust 原生 BTHome v1/v2 解码与 Mesh 健康分位数原语（`smarthome-core@aa205d8`）**：升级共享内核至 `aa205d8`，启用 `mesh-core` 的 `bthome` 与 `health` 特性，并在 `py-bridge`（`xiaomi_mesh_native`）导出 `bthome_parse_service_data`、`bthome_resolve_mac_be`、`mesh_health_percentile`、`mesh_health_silence_timeout`、`mesh_health_probe_timeout` 原生函数。
+
+### Fixed
+- **未验证 BLE Mesh 探测候选轮换、指数退避与长静默离线收敛（`mesh/health.py`）**：未验证 `(siid, piid)` 探测超时后递增 `fail_count` 自动轮换候选属性，全候选试遍后按指数退避收敛探测频率，并在持续无线电静默超过 `unverified_offline_timeout_s`（默认 900s）后准确收敛至 `OFFLINE`（`unverified_silence_timeout`），避免断电常电设备长期滞留伪在线。
+
 ## [1.1.10] - 2026-12-21
 
 ### Fixed

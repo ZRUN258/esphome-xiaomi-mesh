@@ -34,7 +34,7 @@ use mesh_proto::transport::{build_segment_ack_pdu, decrypt_access_payload, encry
 use pyo3::exceptions::PyValueError;
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBytes, PyDict, PyList};
+use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyTuple};
 use runtime::MeshRuntime;
 
 fn miot_val_to_py(py: Python<'_>, v: MiotValue) -> PyObject {
@@ -1067,6 +1067,159 @@ fn catalog_clear_cache() {
     catalog_store::clear_cache();
 }
 
+fn extract_bytes_cow(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
+    if let Ok(b) = obj.extract::<&[u8]>() {
+        return Ok(b.to_vec());
+    }
+    obj.extract::<Vec<u8>>()
+}
+
+#[pyfunction]
+#[pyo3(signature = (uuid16, payload, mac = "", bindkey = None))]
+fn bthome_parse_service_data<'py>(
+    py: Python<'py>,
+    uuid16: u16,
+    payload: &Bound<'py, PyAny>,
+    mac: &str,
+    bindkey: Option<&Bound<'py, PyAny>>,
+) -> PyResult<(
+    u8,
+    String,
+    bool,
+    bool,
+    Option<i64>,
+    Option<u32>,
+    Bound<'py, PyList>,
+)> {
+    let payload_vec = extract_bytes_cow(payload)?;
+    let bk_vec = match bindkey {
+        Some(b) if !b.is_none() => Some(extract_bytes_cow(b)?),
+        _ => None,
+    };
+    let frame = mesh_core::bthome::parse_bthome_service_data(
+        uuid16,
+        &payload_vec,
+        mac,
+        bk_vec.as_deref(),
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let meas_list = PyList::empty_bound(py);
+    for m in frame.measurements {
+        let py_val: PyObject = match m.value {
+            mesh_core::bthome::BthomeVal::Bool(b) => b.into_py(py),
+            mesh_core::bthome::BthomeVal::Int(i) => i.into_py(py),
+            mesh_core::bthome::BthomeVal::Float(f) => f.into_py(py),
+            mesh_core::bthome::BthomeVal::Str(s) => s.into_py(py),
+        };
+        let tup = PyTuple::new_bound(
+            py,
+            [
+                m.obj_id.into_py(py),
+                m.name.into_py(py),
+                m.kind.into_py(py),
+                py_val,
+                m.unit.into_py(py),
+                m.event_steps.into_py(py),
+            ],
+        );
+        meas_list.append(tup)?;
+    }
+    Ok((
+        frame.version,
+        frame.mac,
+        frame.encrypted,
+        frame.trigger_based,
+        frame.packet_id,
+        frame.counter,
+        meas_list,
+    ))
+}
+
+#[pyfunction]
+fn bthome_resolve_mac_be<'py>(
+    py: Python<'py>,
+    mac: &str,
+) -> (String, Bound<'py, PyBytes>) {
+    let (clean, be_opt) = mesh_core::bthome::resolve_bthome_mac_be(mac);
+    match be_opt {
+        Some(be) => (clean, PyBytes::new_bound(py, &be)),
+        None => (clean, PyBytes::new_bound(py, &[])),
+    }
+}
+
+#[pyfunction]
+fn mesh_health_percentile(samples: Vec<f64>, pct: f64) -> Option<f64> {
+    mesh_core::health::percentile_slice(&samples, pct)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    has_periodic_traffic,
+    ema_interval,
+    passive_intervals,
+    is_unknown_power,
+    packet_loss_rate,
+    jitter_s,
+    min_silence_timeout_s,
+    max_silence_timeout_s,
+    fallback_silence_timeout_s,
+    unknown_silence_timeout_s,
+    silence_multiplier,
+    direct_jitter_max_s,
+    fallback_jitter_max_s
+))]
+#[allow(clippy::too_many_arguments)]
+fn mesh_health_silence_timeout(
+    has_periodic_traffic: bool,
+    ema_interval: Option<f64>,
+    passive_intervals: Vec<f64>,
+    is_unknown_power: bool,
+    packet_loss_rate: f64,
+    jitter_s: f64,
+    min_silence_timeout_s: f64,
+    max_silence_timeout_s: f64,
+    fallback_silence_timeout_s: f64,
+    unknown_silence_timeout_s: f64,
+    silence_multiplier: f64,
+    direct_jitter_max_s: f64,
+    fallback_jitter_max_s: f64,
+) -> f64 {
+    let p75 = mesh_core::health::percentile_slice(&passive_intervals, 0.75);
+    mesh_core::health::compute_silence_timeout(
+        has_periodic_traffic,
+        ema_interval,
+        p75,
+        is_unknown_power,
+        packet_loss_rate,
+        jitter_s,
+        min_silence_timeout_s,
+        max_silence_timeout_s,
+        fallback_silence_timeout_s,
+        unknown_silence_timeout_s,
+        silence_multiplier,
+        direct_jitter_max_s,
+        fallback_jitter_max_s,
+    )
+}
+
+#[pyfunction]
+fn mesh_health_probe_timeout(
+    rtt_samples_ms: Vec<f64>,
+    packet_loss_rate: f64,
+    probe_timeout_s: f64,
+    min_probe_timeout_s: f64,
+    max_probe_timeout_s: f64,
+) -> f64 {
+    let p90 = mesh_core::health::percentile_slice(&rtt_samples_ms, 0.90);
+    mesh_core::health::compute_probe_timeout(
+        p90,
+        packet_loss_rate,
+        probe_timeout_s,
+        min_probe_timeout_s,
+        max_probe_timeout_s,
+    )
+}
+
 #[pymodule]
 fn xiaomi_mesh_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<MeshRuntime>()?;
@@ -1145,5 +1298,10 @@ fn xiaomi_mesh_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(cloud::py_cloud_finish_sts, m)?)?;
     m.add_function(wrap_pyfunction!(cloud::py_cloud_api_post_rc4, m)?)?;
     m.add_function(wrap_pyfunction!(cloud::cloud_origin_tuple, m)?)?;
+    m.add_function(wrap_pyfunction!(bthome_parse_service_data, m)?)?;
+    m.add_function(wrap_pyfunction!(bthome_resolve_mac_be, m)?)?;
+    m.add_function(wrap_pyfunction!(mesh_health_percentile, m)?)?;
+    m.add_function(wrap_pyfunction!(mesh_health_silence_timeout, m)?)?;
+    m.add_function(wrap_pyfunction!(mesh_health_probe_timeout, m)?)?;
     Ok(())
 }

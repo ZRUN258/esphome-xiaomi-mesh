@@ -238,3 +238,60 @@ class TestMeshHealthMonitor(unittest.IsolatedAsyncioTestCase):
             )
         )
         self.assertAlmostEqual(rec.next_probe_at, 280.0)
+
+
+    def test_unverified_command_rotation_backoff_and_silence_offline(self) -> None:
+        now = [100.0]
+        cfg = HealthMonitorConfig(
+            startup_grace_min_s=0.0,
+            startup_grace_jitter_s=0.0,
+            fallback_silence_timeout_s=20.0,
+            fallback_jitter_max_s=0.0,
+            retry_backoff_base_s=1.0,
+            probe_max_retries=2,
+            offline_backoff_s=60.0,
+            unverified_offline_timeout_s=120.0,
+        )
+        tracker = MeshHealthTracker(cfg, clock=lambda: now[0], rng=lambda: 0.0)
+        tracker.register("lamp_unv", PowerSource.MAINS, now=now[0], initial_online=True)
+        tracker.register_probe_candidate("lamp_unv", 2, 1, verified=False)
+        tracker.register_probe_candidate("lamp_unv", 2, 2, verified=False)
+
+        now[0] = 125.0
+        due, newly_off = tracker.evaluate_due(now=now[0])
+        self.assertEqual(due, ["lamp_unv"])
+        self.assertEqual(newly_off, [])
+
+        c1 = tracker.select_probe_command("lamp_unv")
+        self.assertIsNotNone(c1)
+        self.assertEqual((c1.siid, c1.piid), (2, 1))
+        tracker.record_probe_result("lamp_unv", outcome=ProbeOutcome.NO_RESPONSE, cmd=c1, now=now[0])
+
+        # Second untried candidate is selected immediately on next round
+        c2 = tracker.select_probe_command("lamp_unv")
+        self.assertIsNotNone(c2)
+        self.assertEqual((c2.siid, c2.piid), (2, 2))
+        now[0] += 1.0
+        tracker.record_probe_result("lamp_unv", outcome=ProbeOutcome.NO_RESPONSE, cmd=c2, now=now[0])
+
+        # Exhaust both candidates to probe_max_retries=2
+        for _ in range(2):
+            cx = tracker.select_probe_command("lamp_unv")
+            now[0] += 5.0
+            tracker.record_probe_result("lamp_unv", outcome=ProbeOutcome.NO_RESPONSE, cmd=cx, now=now[0])
+
+        # Once total silence exceeds max(120, 20*3)=120s, device converges to OFFLINE
+        now[0] = 230.0
+        _due2, newly_off2 = tracker.evaluate_due(now=now[0])
+        self.assertEqual(newly_off2, ["lamp_unv"])
+        self.assertIs(tracker.state_of("lamp_unv"), HealthState.OFFLINE)
+
+        # Verify native kernel exports bthome & mesh_health primitives
+        from xiaomi_mesh._native_loader import load_native
+        nat = load_native()
+        self.assertAlmostEqual(nat.mesh_health_percentile([10.0, 20.0, 30.0], 0.5), 20.0)
+        ver, mac_s, enc, trig, pkt_id, _cnt, meas = nat.bthome_parse_service_data(
+            0xFCD2, bytes([0x40, 0x00, 0x09, 0x01, 0x61]), "AA:BB:CC:DD:EE:FF", None
+        )
+        self.assertEqual((ver, mac_s, enc, trig, pkt_id), (2, "AA:BB:CC:DD:EE:FF", False, False, 9))
+        self.assertEqual(len(meas), 2)

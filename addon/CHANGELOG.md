@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.11
+
+- 升级共享 Rust 内核至 `smarthome-core@aa205d8`，导出原生 BTHome v1/v2 + AES-128-CCM 解码与 BLE Mesh 自适应分位数健康计算原语。
+- 修复未验证 BLE Mesh 探测属性超时后的候选轮换、指数退避及长静默离线收敛（`unverified_silence_timeout`）。
+
 ## 1.1.10
 
 - 修复 HAOS Add-on 升级至 `1.1.9` 后开启 Ingress 网页打不开的问题：`host_network: true` 且 `allow_lan_access: false` 时改为监听 `0.0.0.0` 并通过 `EXM_WEB_ALLOW_LAN=0` 在服务端仅放行回环与 `trusted_proxies`（默认 `172.30.32.2`），局域网直连拒绝为 `403`（排空缓冲并干净半关闭连接），恢复 HA 侧边栏访问同时保持 LAN 隔离。
