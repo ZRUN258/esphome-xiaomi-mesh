@@ -142,6 +142,7 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
         auth_token: str = "",
         auth_token_path: Path | None = None,
         trusted_proxies: tuple[_IPNet, ...] = (),
+        allow_lan: bool = True,
     ) -> None:
         self.max_workers = max(1, int(max_workers))
         self.max_per_peer = max(1, int(max_per_peer))
@@ -149,6 +150,7 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
         self.auth_token = auth_token or secrets.token_urlsafe(32)
         self.auth_token_path: Path | None = auth_token_path
         self.trusted_proxies: tuple[_IPNet, ...] = trusted_proxies
+        self.allow_lan: bool = bool(allow_lan)
         self._sessions_lock = threading.Lock()
         self._sessions: dict[str, float] = {}
         self._conn_lock = threading.Lock()
@@ -200,6 +202,34 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
                     return True
         return False
 
+    def is_allowed_peer(self, peer_ip: str) -> bool:
+        if self.allow_lan:
+            return True
+        addr = _normalize_ip(peer_ip)
+        if addr is None:
+            return False
+        if addr.is_loopback:
+            return True
+        return any(
+            addr.version == net.version and addr in net
+            for net in self.trusted_proxies
+        )
+
+    def _reject_forbidden(self, request: socket.socket) -> None:
+        body = b'{"error":"LAN access disabled; open via Home Assistant Ingress or enable allow_lan_access"}'
+        try:
+            request.settimeout(0.5)
+            request.sendall(
+                b"HTTP/1.1 403 Forbidden\r\n"
+                b"Content-Type: application/json; charset=utf-8\r\n"
+                + f"Content-Length: {len(body)}\r\n".encode("ascii")
+                + b"Connection: close\r\n\r\n"
+                + body
+            )
+        except OSError:
+            pass
+        self.shutdown_request(request)
+
     def _reject_overloaded(self, request: socket.socket) -> None:
         try:
             request.settimeout(0.5)
@@ -228,6 +258,9 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
 
     def process_request(self, request: Any, client_address: Any) -> None:
         peer_ip = str(client_address[0]) if client_address else ""
+        if not self.is_allowed_peer(peer_ip):
+            self._reject_forbidden(request)
+            return
         try:
             request.settimeout(self.request_timeout)
         except OSError:
@@ -457,6 +490,24 @@ def _resolve_trusted_proxies(
     return _parse_trusted_proxies(None)
 
 
+def _resolve_allow_lan(
+    app: BridgeApp,
+    explicit: bool | None,
+) -> bool:
+    if explicit is not None:
+        return bool(explicit)
+    env_raw = os.environ.get("EXM_WEB_ALLOW_LAN", "").strip()
+    if env_raw:
+        return _parse_bool(env_raw, default=True)
+    store = getattr(app, "store", None)
+    cfg = getattr(store, "config", None) if store is not None else None
+    if isinstance(cfg, dict):
+        web_cfg = cfg.get("web")
+        if isinstance(web_cfg, dict) and "allow_lan" in web_cfg:
+            return _parse_bool(web_cfg.get("allow_lan"), default=True)
+    return True
+
+
 def create_web_server(
     app: BridgeApp,
     loop: asyncio.AbstractEventLoop,
@@ -466,6 +517,7 @@ def create_web_server(
     auth_token: str | None = None,
     token_file: str | Path | None = None,
     trusted_proxies: Iterable[str] | str | None = None,
+    allow_lan: bool | None = None,
     max_workers: int = _DEFAULT_MAX_WORKERS,
     max_per_peer: int = _DEFAULT_MAX_PER_PEER,
     request_timeout: float = _HEADER_TIMEOUT_S,
@@ -474,6 +526,7 @@ def create_web_server(
     """Create a bounded, authenticated `ThreadingHTTPServer` wired to `BridgeApp`."""
     eff_token, eff_token_path = _resolve_web_auth_token(app, auth_token, token_file=token_file)
     eff_trusted_proxies = _resolve_trusted_proxies(app, trusted_proxies)
+    eff_allow_lan = _resolve_allow_lan(app, allow_lan)
     eff_req_timeout = max(0.2, float(request_timeout))
     eff_req_deadline = max(0.2, float(request_deadline))
 
@@ -1373,6 +1426,7 @@ def create_web_server(
         auth_token=eff_token,
         auth_token_path=eff_token_path,
         trusted_proxies=eff_trusted_proxies,
+        allow_lan=eff_allow_lan,
     )
     server.daemon_threads = True
     server._sse_shutdown_evt = threading.Event()  # type: ignore[attr-defined]

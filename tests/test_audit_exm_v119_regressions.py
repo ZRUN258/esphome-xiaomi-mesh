@@ -136,7 +136,86 @@ class TestExm01WebAuthBootstrap(unittest.IsolatedAsyncioTestCase):
         self.assertIn("/data/.web_auth_token", addon_run)
         self.assertIn("0o600", addon_run)
         self.assertIn("EXM_WEB_TOKEN_FILE", addon_run)
+        self.assertIn("EXM_WEB_ALLOW_LAN", addon_run)
         self.assertIn("EXM_TRUSTED_PROXIES", addon_run)
+
+    async def test_allow_lan_false_allows_loopback_and_trusted_proxy_rejects_lan_peer(self) -> None:
+        import socket
+
+        with tempfile.TemporaryDirectory() as td:
+            app = BridgeApp(Path(td) / "config.json")
+            loop = asyncio.get_running_loop()
+
+            # Environment variable toggles allow_lan
+            with patch.dict(os.environ, {"EXM_WEB_ALLOW_LAN": "0"}, clear=False):
+                srv_env0 = create_web_server(app, loop, "127.0.0.1", 0, auth_token="secret-tok")
+                try:
+                    self.assertFalse(srv_env0.allow_lan)
+                finally:
+                    srv_env0.server_close()
+
+            with patch.dict(os.environ, {"EXM_WEB_ALLOW_LAN": "1"}, clear=False):
+                srv_env1 = create_web_server(app, loop, "127.0.0.1", 0, auth_token="secret-tok")
+                try:
+                    self.assertTrue(srv_env1.allow_lan)
+                finally:
+                    srv_env1.server_close()
+
+            srv = create_web_server(
+                app,
+                loop,
+                "127.0.0.1",
+                0,
+                auth_token="secret-tok",
+                allow_lan=False,
+            )
+            port = int(srv.server_address[1])
+            start_web_thread(srv)
+
+            def _get(path: str) -> int:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+                try:
+                    conn.request("GET", path)
+                    resp = conn.getresponse()
+                    resp.read()
+                    return resp.status
+                finally:
+                    conn.close()
+
+            try:
+                self.assertTrue(srv.is_allowed_peer("127.0.0.1"))
+                self.assertTrue(srv.is_allowed_peer("::1"))
+                self.assertTrue(srv.is_allowed_peer("172.30.32.2"))
+                self.assertTrue(srv.is_allowed_peer("::ffff:172.30.32.2"))
+                self.assertFalse(srv.is_allowed_peer("192.168.1.50"))
+                self.assertFalse(srv.is_allowed_peer("10.0.0.5"))
+                self.assertFalse(srv.is_allowed_peer(""))
+
+                # Loopback still works (200 HTML, 401 unauthenticated API)
+                self.assertEqual(await asyncio.to_thread(_get, "/"), 200)
+                self.assertEqual(await asyncio.to_thread(_get, "/api/status"), 401)
+
+                # Non-loopback, non-trusted peer rejected with HTTP 403 at process_request
+                s_srv, s_cli = socket.socketpair()
+                try:
+                    s_cli.settimeout(5.0)
+                    s_cli.sendall(b"GET / HTTP/1.1\r\nHost: 192.168.1.10:18090\r\n\r\n")
+                    srv.process_request(s_srv, ("192.168.1.50", 54321))
+                    raw = b""
+                    while True:
+                        chunk = s_cli.recv(4096)
+                        if not chunk:
+                            break
+                        raw += chunk
+                    text = raw.decode("utf-8", errors="replace")
+                    self.assertIn("403 Forbidden", text)
+                    self.assertIn("LAN access disabled", text)
+                    self.assertNotIn("<html", text.lower())
+                finally:
+                    s_cli.close()
+            finally:
+                await asyncio.to_thread(srv.shutdown)
+                srv.server_close()
 
 
 class TestExm02ReservedSpanValidation(unittest.IsolatedAsyncioTestCase):

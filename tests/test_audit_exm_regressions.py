@@ -50,8 +50,9 @@ class TestAuditExmStandAlone(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('webui:', addon_cfg)
         self.assertIn("allow_lan_access: false", addon_cfg)
         addon_run = (_REPO_ROOT / "addon" / "run.sh").read_text(encoding="utf-8")
-        self.assertIn('WEB_HOST="127.0.0.1"', addon_run)
-        self.assertIn('EXM_WEB_TOKEN', addon_run)
+        self.assertIn('WEB_HOST="0.0.0.0"', addon_run)
+        self.assertIn("EXM_WEB_ALLOW_LAN", addon_run)
+        self.assertIn("EXM_WEB_TOKEN", addon_run)
 
         with tempfile.TemporaryDirectory() as td:
             ks = KeyStore(Path(td) / "config.json")

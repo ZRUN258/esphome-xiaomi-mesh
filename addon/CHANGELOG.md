@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.10
+
+- 修复 HAOS Add-on 升级至 `1.1.9` 后开启 Ingress 网页打不开的问题：`host_network: true` 且 `allow_lan_access: false` 时改为监听 `0.0.0.0` 并通过 `EXM_WEB_ALLOW_LAN=0` 在服务端仅放行回环与 `trusted_proxies`（默认 `172.30.32.2`），局域网直连仍拒绝为 `403`，恢复 HA 侧边栏访问同时保持 LAN 隔离。
+
 ## 1.1.9
 
 - 安全与审计修复（EXM-01..05）：Web UI 支持 `0600` 令牌文件持久化与启动路径日志、受信任 HA Ingress 代理校验（默认 `172.30.32.2`）与前端登录弹窗自动交换会话重试；统一拒绝与 `0x0001` / 控制器地址 / `0x7F00..0x7FFF` 重叠的设备地址段；按配置项作用域隔离非 hub 实体 `unique_id` 并原地迁移旧注册表条目；修改 `NetKey` 或控制器地址时原子更新 `entry.unique_id`；修复 BTHome `0x3A 0x81` (`hold_release`) 与 `0x44` 跳字节长度（4 -> 2）。

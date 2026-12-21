@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.10] - 2026-12-21
+
+### Fixed
+- **修复 HAOS Add-on Ingress Web UI 无法打开（502 / 拒连）**：在 `host_network: true` 且默认 `allow_lan_access: false` 时，`hassio_supervisor`（`172.30.32.2`）需经网桥 IP `172.30.32.1` 访问 Add-on，仅绑定 `127.0.0.1` 会导致 Ingress 连接被拒绝。现改为 Add-on 监听 `0.0.0.0` 并通过 `EXM_WEB_ALLOW_LAN=0` 在 HTTP 服务端严格限制仅允许回环与 `trusted_proxies`（默认 `172.30.32.2`）访问，局域网直连仍返回 `403 Forbidden`，兼顾 Ingress 可用性与 LAN 隔离。
+
 ## [1.1.9] - 2026-12-20
 
 ### Security

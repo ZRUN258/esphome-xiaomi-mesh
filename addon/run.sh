@@ -42,11 +42,10 @@ print(f"{p} {v} {lb} {ad} {lan} {tok} {tp}")' 2>/dev/null); then
   fi
 fi
 
-if [ "${ALLOW_LAN}" = "1" ]; then
-  WEB_HOST="0.0.0.0"
-else
-  WEB_HOST="127.0.0.1"
-fi
+# Under host_network: true, hassio_supervisor (172.30.32.2) reaches the add-on
+# via the hassio Docker bridge IP (172.30.32.1), so binding 127.0.0.1 breaks HA Ingress.
+# When allow_lan_access is false, EXM_WEB_ALLOW_LAN=0 enforces loopback + trusted_proxies ACL.
+WEB_HOST="0.0.0.0"
 
 if [ -z "${WEB_TOKEN}" ]; then
   WEB_TOKEN="$(python3 -c 'import os, secrets, stat, tempfile
@@ -79,6 +78,7 @@ export EXM_CONFIG=/data/config.json
 export EXM_WEB_HOST="${WEB_HOST}"
 export EXM_WEB_PORT="${WEB_PORT}"
 export EXM_WEB_TOKEN="${WEB_TOKEN}"
+export EXM_WEB_ALLOW_LAN="${ALLOW_LAN}"
 export EXM_TRUSTED_PROXIES="${TRUSTED_PROXIES}"
 export EXM_LOG_LEVEL="${LOG_LEVEL}"
 export EXM_LOCAL_BLE="${LOCAL_BLE}"

@@ -3717,7 +3717,12 @@ class BridgeApp:
                     tok_path,
                 )
             trusted = getattr(self._web_server, "trusted_proxies", ())
-            if trusted:
+            if not getattr(self._web_server, "allow_lan", True):
+                _LOGGER.info(
+                    "Web UI LAN access disabled: only loopback and trusted proxies (%s) are accepted",
+                    ", ".join(str(n) for n in trusted) or "none",
+                )
+            elif trusted:
                 _LOGGER.info(
                     "Web UI trusting HA Ingress requests from proxy networks: %s",
                     ", ".join(str(n) for n in trusted),
