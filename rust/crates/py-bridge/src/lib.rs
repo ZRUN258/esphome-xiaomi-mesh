@@ -1220,9 +1220,245 @@ fn mesh_health_probe_timeout(
     )
 }
 
+#[pyclass(name = "EsphomeStreamCodec")]
+struct PyEsphomeStreamCodec {
+    inner: protocols_core::esphome_frame::EsphomeStreamCodec,
+}
+
+#[pymethods]
+impl PyEsphomeStreamCodec {
+    #[new]
+    #[pyo3(signature = (use_noise=false))]
+    fn new(use_noise: bool) -> Self {
+        Self {
+            inner: protocols_core::esphome_frame::EsphomeStreamCodec::new(use_noise),
+        }
+    }
+
+    fn is_noise(&self) -> bool {
+        self.inner.is_noise()
+    }
+
+    fn is_ready(&self) -> bool {
+        self.inner.is_ready()
+    }
+
+    fn start_handshake<'py>(
+        &mut self,
+        py: Python<'py>,
+        psk: &str,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let out = self
+            .inner
+            .start_handshake(psk)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(PyBytes::new_bound(py, &out))
+    }
+
+    fn complete_handshake(&mut self, chunk: &[u8]) -> PyResult<bool> {
+        self.inner
+            .complete_handshake(chunk)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    fn feed_bytes<'py>(
+        &mut self,
+        py: Python<'py>,
+        chunk: &[u8],
+    ) -> PyResult<Bound<'py, PyList>> {
+        let frames = self
+            .inner
+            .feed_bytes(chunk)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let out = PyList::empty_bound(py);
+        for (msg_type, payload) in frames {
+            let tup = PyTuple::new_bound(
+                py,
+                [
+                    msg_type.into_py(py),
+                    PyBytes::new_bound(py, &payload).into_py(py),
+                ],
+            );
+            out.append(tup)?;
+        }
+        Ok(out)
+    }
+
+    fn encode_frame<'py>(
+        &mut self,
+        py: Python<'py>,
+        msg_type: u32,
+        payload: &[u8],
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let out = self
+            .inner
+            .encode_frame(msg_type, payload)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(PyBytes::new_bound(py, &out))
+    }
+}
+
+#[pyclass(name = "TelemetryGate")]
+struct PyTelemetryGate {
+    inner: mesh_core::telemetry::TelemetryGate,
+}
+
+#[pymethods]
+impl PyTelemetryGate {
+    #[new]
+    #[pyo3(signature = (min_capacity=512, window_s=60.0))]
+    fn new(min_capacity: usize, window_s: f64) -> Self {
+        Self {
+            inner: mesh_core::telemetry::TelemetryGate::new(min_capacity, window_s),
+        }
+    }
+
+    #[getter]
+    fn window_s(&self) -> f64 {
+        self.inner.window_s()
+    }
+
+    #[setter]
+    fn set_window_s(&mut self, window_s: f64) {
+        self.inner.set_window_s(window_s);
+    }
+
+    fn should_emit(&mut self, key: &str, device_class: &str, new_val: f64, now_s: f64) -> bool {
+        self.inner.should_emit(key, device_class, new_val, now_s)
+    }
+
+    fn invalidate(&mut self, key: &str) -> bool {
+        self.inner.invalidate(key)
+    }
+
+    fn clear(&mut self) {
+        self.inner.clear();
+    }
+
+    fn stats(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let st = self.inner.stats();
+        let d = PyDict::new_bound(py);
+        d.set_item(intern!(py, "total_checks"), st.total_checks)?;
+        d.set_item(intern!(py, "emitted_writes"), st.emitted_writes)?;
+        d.set_item(intern!(py, "suppressed_writes"), st.suppressed_writes)?;
+        d.set_item(intern!(py, "active_slots"), st.active_slots)?;
+        d.set_item(intern!(py, "capacity"), st.capacity)?;
+        Ok(d.into())
+    }
+}
+
+#[pyfunction]
+#[pyo3(name = "is_mains_occupancy_model")]
+fn py_is_mains_occupancy_model(model: &str) -> bool {
+    mesh_core::classify::is_mains_occupancy_model(model)
+}
+
+#[pyfunction]
+#[pyo3(name = "is_wifi_override_model")]
+fn py_is_wifi_override_model(model: &str) -> bool {
+    mesh_core::classify::is_wifi_override_model(model)
+}
+
+#[pyfunction]
+#[pyo3(name = "is_stateless_event_or_presence_blt", signature = (did, model="", urn=""))]
+fn py_is_stateless_event_or_presence_blt(did: &str, model: &str, urn: &str) -> bool {
+    mesh_core::classify::is_stateless_event_or_presence_blt(did, model, urn)
+}
+
+#[pyfunction]
+#[pyo3(
+    name = "classify_mesh_power_source",
+    signature = (model="", category="", urn="", has_battery_service=false, has_ac_service=false, is_event_only=false)
+)]
+fn py_classify_mesh_power_source(
+    model: &str,
+    category: &str,
+    urn: &str,
+    has_battery_service: bool,
+    has_ac_service: bool,
+    is_event_only: bool,
+) -> &'static str {
+    mesh_core::classify::classify_mesh_power_source(
+        model,
+        category,
+        urn,
+        has_battery_service,
+        has_ac_service,
+        is_event_only,
+    )
+    .as_str()
+}
+
+#[pyfunction]
+#[pyo3(
+    name = "is_sleepy_mesh_device",
+    signature = (model="", category="", urn="", has_battery_only=false)
+)]
+fn py_is_sleepy_mesh_device(
+    model: &str,
+    category: &str,
+    urn: &str,
+    has_battery_only: bool,
+) -> bool {
+    mesh_core::classify::is_sleepy_mesh_device(model, category, urn, has_battery_only)
+}
+
+#[pyfunction]
+#[pyo3(
+    name = "is_sleepy_device_meta",
+    signature = (did="", model="", protocol="", urn="", extra_sleepy=false)
+)]
+fn py_is_sleepy_device_meta(
+    did: &str,
+    model: &str,
+    protocol: &str,
+    urn: &str,
+    extra_sleepy: bool,
+) -> bool {
+    mesh_core::classify::is_sleepy_device_meta(did, model, protocol, urn, extra_sleepy)
+}
+
+#[pyfunction]
+#[pyo3(name = "deadband_threshold_for_class", signature = (device_class, prev_val=0.0))]
+fn py_deadband_threshold_for_class(device_class: &str, prev_val: f64) -> Option<f64> {
+    mesh_core::classify::deadband_threshold_for_class(device_class, prev_val)
+}
+
+#[pyfunction]
+#[pyo3(name = "should_suppress_jitter", signature = (device_class, prev_val, new_val, elapsed_s, window_s=60.0))]
+fn py_should_suppress_jitter(
+    device_class: &str,
+    prev_val: f64,
+    new_val: f64,
+    elapsed_s: f64,
+    window_s: f64,
+) -> bool {
+    mesh_core::classify::should_suppress_jitter(device_class, prev_val, new_val, elapsed_s, window_s)
+}
+
+#[pyfunction]
+#[pyo3(name = "content_fingerprint_hex")]
+fn py_content_fingerprint_hex(data: &[u8]) -> String {
+    mesh_core::persist::content_fingerprint_hex(data)
+}
+
+#[pyfunction]
+#[pyo3(name = "atomic_write_if_changed", signature = (path, data, mode=None, fsync=false))]
+fn py_atomic_write_if_changed(
+    path: &str,
+    data: &[u8],
+    mode: Option<u32>,
+    fsync: bool,
+) -> PyResult<bool> {
+    mesh_core::persist::atomic_write_if_changed(std::path::Path::new(path), data, mode, fsync)
+        .map_err(|e| pyo3::exceptions::PyOSError::new_err(e.to_string()))
+}
+
 #[pymodule]
 fn xiaomi_mesh_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<MeshRuntime>()?;
+    m.add_class::<PyEsphomeStreamCodec>()?;
+    m.add_class::<PyTelemetryGate>()?;
     m.add_function(wrap_pyfunction!(native_version, m)?)?;
     m.add_function(wrap_pyfunction!(native_build_info, m)?)?;
     m.add_function(wrap_pyfunction!(s1, m)?)?;
@@ -1303,5 +1539,15 @@ fn xiaomi_mesh_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(mesh_health_percentile, m)?)?;
     m.add_function(wrap_pyfunction!(mesh_health_silence_timeout, m)?)?;
     m.add_function(wrap_pyfunction!(mesh_health_probe_timeout, m)?)?;
+    m.add_function(wrap_pyfunction!(py_is_mains_occupancy_model, m)?)?;
+    m.add_function(wrap_pyfunction!(py_is_wifi_override_model, m)?)?;
+    m.add_function(wrap_pyfunction!(py_is_stateless_event_or_presence_blt, m)?)?;
+    m.add_function(wrap_pyfunction!(py_classify_mesh_power_source, m)?)?;
+    m.add_function(wrap_pyfunction!(py_is_sleepy_mesh_device, m)?)?;
+    m.add_function(wrap_pyfunction!(py_is_sleepy_device_meta, m)?)?;
+    m.add_function(wrap_pyfunction!(py_deadband_threshold_for_class, m)?)?;
+    m.add_function(wrap_pyfunction!(py_should_suppress_jitter, m)?)?;
+    m.add_function(wrap_pyfunction!(py_content_fingerprint_hex, m)?)?;
+    m.add_function(wrap_pyfunction!(py_atomic_write_if_changed, m)?)?;
     Ok(())
 }

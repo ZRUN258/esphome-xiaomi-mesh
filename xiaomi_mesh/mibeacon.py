@@ -26,6 +26,7 @@ except ImportError:
 
 _NATIVE = load_native()
 _AES128_CCM_DECRYPT = _NATIVE.aes128_ccm_decrypt
+_BTHOME_PARSE_SERVICE_DATA = getattr(_NATIVE, "bthome_parse_service_data", None)
 _HAS_RELEVANT_BLE_AD = _NATIVE.has_relevant_ble_ad
 _PARSE_RAW_BLE_ADV = _NATIVE.parse_raw_ble_adv
 _PARSE_MIBEACON = _NATIVE.parse_mibeacon
@@ -1220,6 +1221,108 @@ def _decode_bthome_common_object(
     return None
 
 
+_NATIVE_BTHOME_BUTTON_MAP: dict[str, str] = {
+    "press": "single",
+    "double_press": "double",
+    "triple_press": "triple",
+    "long_press": "long",
+    "long_double_press": "long_double",
+    "long_triple_press": "long_triple",
+    "hold_press": "hold",
+}
+
+
+def _map_native_bthome_measurements(
+    meas_list: Sequence[tuple[int, str, str, Any, str, int | None]],
+) -> list[_EID_ITEM]:
+    out: list[_EID_ITEM] = []
+    for oid, _name, _kind, val, _unit, steps in meas_list:
+        if oid == 0x01 and isinstance(val, (int, float)):
+            _emit_bat(out, int(val))
+        elif oid in (0x02, 0x45, 0x57, 0x58) and isinstance(val, (int, float)):
+            _emit_temp(out, float(val), ndigits=2 if oid == 0x02 else 1)
+        elif oid in (0x03, 0x2E) and isinstance(val, (int, float)):
+            _emit_hum(out, float(val), ndigits=2 if oid == 0x03 else 0)
+        elif oid == 0x04 and isinstance(val, (int, float)):
+            _emit_pressure(out, float(val), ndigits=2)
+        elif oid == 0x05 and isinstance(val, (int, float)):
+            _emit_lux(out, float(val), ndigits=2)
+        elif oid == 0x06 and isinstance(val, (int, float)):
+            w_kg = round(float(val), 2)
+            if 0.0 <= w_kg <= 500.0:
+                out.append(("weight", w_kg, "sensor", _META_WEIGHT))
+        elif oid == 0x07 and isinstance(val, (int, float)):
+            w_lb = round(float(val), 2)
+            if 0.0 <= w_lb <= 1100.0:
+                out.append(("weight", w_lb, "sensor", _META_WEIGHT_LB))
+        elif oid == 0x08 and isinstance(val, (int, float)):
+            dp = round(float(val), 2)
+            if -60.0 <= dp <= 100.0:
+                out.append(("dewpoint", dp, "sensor", _META_TEMP))
+        elif oid in (0x0A, 0x4D) and isinstance(val, (int, float)):
+            out.append(("energy", round(float(val), 3), "sensor", _META_ENERGY))
+        elif oid in (0x0B, 0x5C) and isinstance(val, (int, float)):
+            out.append(("power", round(float(val), 2), "sensor", _META_POWER))
+        elif oid in (0x0C, 0x4A) and isinstance(val, (int, float)):
+            v_f = round(float(val), 3)
+            if 0.0 < v_f <= 65.0:
+                out.append(("voltage", v_f, "sensor", _META_VOLTAGE))
+        elif oid == 0x0D and isinstance(val, (int, float)):
+            pm25 = round(float(val))
+            if 0 <= pm25 <= 2000:
+                out.append(("pm25", pm25, "sensor", _META_PM25))
+        elif oid == 0x0E and isinstance(val, (int, float)):
+            pm10 = round(float(val))
+            if 0 <= pm10 <= 2000:
+                out.append(("pm10", pm10, "sensor", _META_PM10))
+        elif oid == 0x10:
+            out.append(("power_switch", "ON" if val else "OFF", "binary_sensor", _META_POWER_BIN))
+        elif oid in (0x11, 0x1A, 0x2D):
+            out.append(("opening", "ON" if val else "OFF", "binary_sensor", _META_DOOR))
+        elif oid == 0x12 and isinstance(val, (int, float)):
+            co2 = round(float(val))
+            if 200 <= co2 <= 10000:
+                out.append(("co2", co2, "sensor", _META_CO2))
+        elif oid == 0x13 and isinstance(val, (int, float)):
+            tvoc = round(float(val))
+            if 0 <= tvoc <= 65000:
+                out.append(("tvoc", tvoc, "sensor", _META_TVOC))
+        elif oid == 0x14 and isinstance(val, (int, float)):
+            moist = round(float(val), 2)
+            if 0.0 <= moist <= 100.0:
+                out.append(("soil_moisture", moist, "sensor", _META_SOIL_MOISTURE))
+        elif oid == 0x2F and isinstance(val, (int, float)):
+            moist_i = round(float(val))
+            if 0 <= moist_i <= 100:
+                out.append(("soil_moisture", moist_i, "sensor", _META_SOIL_MOISTURE))
+        elif oid == 0x15:
+            out.append(("battery_low", "ON" if val else "OFF", "binary_sensor", _META_BAT_LOW))
+        elif oid == 0x1C:
+            out.append(("gas", "ON" if val else "OFF", "binary_sensor", _META_GAS))
+        elif oid == 0x1E:
+            out.append(("light", "ON" if val else "OFF", "binary_sensor", _META_LIGHT))
+        elif oid == 0x1F:
+            out.append(("lock_open", "ON" if val else "OFF", "binary_sensor", _META_LOCK_INFO))
+        elif oid == 0x20:
+            out.append(("moisture", "ON" if val else "OFF", "binary_sensor", _META_MOISTURE))
+        elif oid in (0x21, 0x23, 0x25):
+            out.append(("occupancy", "ON" if val else "OFF", "binary_sensor", _META_OCC))
+        elif oid == 0x29:
+            out.append(("smoke", "ON" if val else "OFF", "binary_sensor", _META_SMOKE))
+        elif oid == 0x2B:
+            out.append(("tamper", "ON" if val else "OFF", "binary_sensor", _META_TAMPER))
+        elif oid == 0x2C:
+            out.append(("vibration", "ON" if val else "OFF", "binary_sensor", _META_VIBRATION))
+        elif oid == 0x3A and isinstance(val, str):
+            act = _NATIVE_BTHOME_BUTTON_MAP.get(val)
+            if act is not None:
+                out.append(("action", act, "sensor", _META_ACTION))
+        elif oid == 0x3C and isinstance(val, str) and steps and steps > 0:
+            if val in ("rotate_left", "rotate_right"):
+                out.append(("action", f"{val}_{steps}", "sensor", _META_ACTION))
+    return out
+
+
 def decode_bthome_v1_service_data(
     raw: bytes,
     mac: str,
@@ -1261,6 +1364,31 @@ def decode_bthome_v1_service_data(
             norm_mac, cnt, now, strict_v4=True, payload=ct_payload
         ):
             return None
+        if _BTHOME_PARSE_SERVICE_DATA is not None:
+            try:
+                _v, _m, _enc, _trig, _pkt, _cnt, meas = _BTHOME_PARSE_SERVICE_DATA(
+                    0x181E, raw, norm_mac, bindkey
+                )
+            except ValueError as exc:
+                if "decryption" in str(exc).lower() or "key" in str(exc).lower():
+                    return None
+                meas = None
+            if meas is not None:
+                if counter_tracker is not None and not counter_tracker.commit(
+                    norm_mac, cnt, now, strict_v4=True, payload=ct_payload
+                ):
+                    return None
+                items = _map_native_bthome_measurements(meas)
+                if items:
+                    return PassiveBleResult(
+                        mac=norm_mac,
+                        brand="BTHome",
+                        model="BTHome v1 Sensor",
+                        protocol="bthome_v1",
+                        frame_cnt=frame_cnt,
+                        items=items,
+                    )
+                return None
         nonce = _ST_NONCE_BTHOME_V1.pack(mac_be, 0x181E, cnt_bytes)
         payload = _decrypt_bthome_ccm(bindkey, nonce, ct_payload, raw[-4:])
         if payload is None:
@@ -1274,6 +1402,23 @@ def decode_bthome_v1_service_data(
             norm_mac, _passive_sig(0x181C, raw), now
         ):
             return None
+        if _BTHOME_PARSE_SERVICE_DATA is not None:
+            try:
+                _v, _m, _enc, _trig, pkt_id, _cnt, meas = _BTHOME_PARSE_SERVICE_DATA(
+                    0x181C, raw, norm_mac, None
+                )
+                items = _map_native_bthome_measurements(meas)
+                if items:
+                    return PassiveBleResult(
+                        mac=norm_mac,
+                        brand="BTHome",
+                        model="BTHome v1 Sensor",
+                        protocol="bthome_v1",
+                        frame_cnt=pkt_id,
+                        items=items,
+                    )
+            except ValueError:
+                pass
         payload = raw
 
     out: list[_EID_ITEM] = []
@@ -1373,6 +1518,32 @@ def decode_bthome_v2_service_data(
             norm_mac, cnt, now, strict_v4=True, payload=ct_payload
         ):
             return None
+        if _BTHOME_PARSE_SERVICE_DATA is not None and not has_mac:
+            try:
+                _v, _m, _enc, _trig, _pkt, _cnt, meas = _BTHOME_PARSE_SERVICE_DATA(
+                    0xFCD2, raw, norm_mac, bindkey
+                )
+            except ValueError as exc:
+                if "decryption" in str(exc).lower() or "key" in str(exc).lower():
+                    return None
+                meas = None
+            if meas is not None:
+                if counter_tracker is not None and not counter_tracker.commit(
+                    norm_mac, cnt, now, strict_v4=True, payload=ct_payload
+                ):
+                    return None
+                items = _map_native_bthome_measurements(meas)
+                if items and b"\x3a\x81" not in raw:
+                    return PassiveBleResult(
+                        mac=norm_mac,
+                        brand="BTHome",
+                        model="BTHome v2 Sensor",
+                        protocol="bthome_v2",
+                        frame_cnt=frame_cnt,
+                        items=items,
+                    )
+                if not items and b"\x3a\x81" not in raw:
+                    return None
         nonce = _ST_NONCE_BTHOME.pack(mac_be, 0xFCD2, dev_info, cnt_bytes)
         payload = _decrypt_bthome_ccm(bindkey, nonce, ct_payload, raw[-4:])
         if payload is None:
@@ -1386,6 +1557,24 @@ def decode_bthome_v2_service_data(
             norm_mac, _passive_sig(0xFCD2, raw), now
         ):
             return None
+        if _BTHOME_PARSE_SERVICE_DATA is not None and b"\x3a\x81" not in raw:
+            std_raw = (bytes([dev_info & ~0x02]) + raw[7:]) if has_mac else raw
+            try:
+                _v, _m, _enc, _trig, pkt_id, _cnt, meas = _BTHOME_PARSE_SERVICE_DATA(
+                    0xFCD2, std_raw, norm_mac, None
+                )
+                items = _map_native_bthome_measurements(meas)
+                if items:
+                    return PassiveBleResult(
+                        mac=norm_mac,
+                        brand="BTHome",
+                        model="BTHome v2 Sensor",
+                        protocol="bthome_v2",
+                        frame_cnt=pkt_id,
+                        items=items,
+                    )
+            except ValueError:
+                pass
         payload = raw[idx:]
 
     out: list[_EID_ITEM] = []

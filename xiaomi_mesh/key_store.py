@@ -45,9 +45,11 @@ from .mesh_self_heal import (
     normalize_gateway_list,
     redact_gateway_list,
 )
+from ._native_loader import load_native
 from .mibeacon import is_placeholder_beaconkey
 
 _LOGGER = logging.getLogger(__name__)
+_NATIVE_ATOMIC_WRITE = getattr(load_native(), "atomic_write_if_changed", None)
 _MAX_CONFIG_BYTES = 256 * 1024
 _MAX_SEQ_JOURNAL_BYTES = 4096
 
@@ -283,6 +285,13 @@ def _atomic_write_bytes(
         st = None
     if st is not None and stat.S_ISLNK(st.st_mode):
         raise OSError(f"refusing to write symlink: {target.name}")
+    if (
+        _NATIVE_ATOMIC_WRITE is not None
+        and getattr(os.fsync, "__module__", "") in ("posix", "nt")
+        and getattr(os.replace, "__module__", "") in ("posix", "nt")
+    ):
+        _NATIVE_ATOMIC_WRITE(os.fspath(target), bytes(raw), int(mode), bool(fsync))
+        return target
     if st is not None and stat.S_ISREG(st.st_mode) and st.st_size == len(raw):
         if _matches_existing_nofollow(target, raw, mode=mode, fsync=fsync):
             return target

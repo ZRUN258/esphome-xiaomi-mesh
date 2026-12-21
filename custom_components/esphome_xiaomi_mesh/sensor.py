@@ -504,7 +504,9 @@ class XiaomiMeshEventSensor(XiaomiMeshEntityMixin, RestoreEntity, SensorEntity):
     _attr_force_update = True
     _attr_translation_key = "event"
     _attr_icon = "mdi:radar"
-    _unrecorded_attributes = frozenset({"values", "address", "mac", "full_value"})
+    _unrecorded_attributes = XiaomiMeshEntityMixin._unrecorded_attributes | frozenset(
+        {"values", "address", "mac", "full_value"}
+    )
 
     def __init__(self, coordinator: XiaomiMeshCoordinator, dev: MeshDevice) -> None:
         self._coordinator = coordinator
@@ -564,7 +566,7 @@ class XiaomiMeshPropertySensor(XiaomiMeshEntityMixin, RestoreEntity, SensorEntit
     """Numeric/raw MIoT `siid:piid` property sensor for BLE Mesh sensors without a bundled spec."""
 
     _coalesce_window_s = _NUMERIC_SENSOR_COALESCE_S
-    _unrecorded_attributes = frozenset({"full_value"})
+    _unrecorded_attributes = XiaomiMeshEntityMixin._unrecorded_attributes | frozenset({"full_value"})
 
     def __init__(self, coordinator: XiaomiMeshCoordinator, dev: MeshDevice, siid: int, piid: int, label: str) -> None:
         self._coordinator = coordinator
@@ -612,7 +614,7 @@ class XiaomiMeshSpecSensor(XiaomiMeshEntityMixin, RestoreEntity, SensorEntity):
     """Read-only MIoT-Spec telemetry/enum sensor with HA-validated unit, device & state classes."""
 
     _coalesce_window_s = _NUMERIC_SENSOR_COALESCE_S
-    _unrecorded_attributes = frozenset({"full_value"})
+    _unrecorded_attributes = XiaomiMeshEntityMixin._unrecorded_attributes | frozenset({"full_value"})
 
     def __init__(
         self,
@@ -953,7 +955,7 @@ class XiaomiMiBeaconSensor(XiaomiMiBeaconEntityMixin, RestoreEntity, SensorEntit
     """Passive MiBeacon 0xFE95 sensor entity fed via ESPHome proxies."""
 
     _coalesce_window_s = _NUMERIC_SENSOR_COALESCE_S
-    _unrecorded_attributes = frozenset({"full_value"})
+    _unrecorded_attributes = XiaomiMiBeaconEntityMixin._unrecorded_attributes | frozenset({"full_value"})
 
     def __init__(
         self,

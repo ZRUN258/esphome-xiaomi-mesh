@@ -33,7 +33,9 @@ except ImportError:
     from ..core._native_loader import load_native
     from ..mesh._mibeacon import ParsedBleAdv, mac_int_to_str, parse_raw_ble_adv_fast
 
-_DECODE_ESPHOME_RAW_ADVS = load_native().decode_esphome_raw_advs
+_NATIVE = load_native()
+_DECODE_ESPHOME_RAW_ADVS = _NATIVE.decode_esphome_raw_advs
+_NATIVE_STREAM_CODEC = getattr(_NATIVE, "EsphomeStreamCodec", None)
 _EMPTY_DICT: MappingProxyType[int, bytes] = MappingProxyType({})
 
 _LOGGER = logging.getLogger(__name__)
@@ -743,6 +745,8 @@ class EspHomeProxyClient:
         self._writer: asyncio.StreamWriter | None = None
         self._enc_cs: NoiseCipherState | None = None
         self._dec_cs: NoiseCipherState | None = None
+        self._codec: object | None = None
+        self._rx_queue: collections.deque[tuple[int, bytes]] = collections.deque()
         self._rx_task: asyncio.Task | None = None
         self._ping_task: asyncio.Task | None = None
         self._sub_watchdog_task: asyncio.Task | None = None
@@ -777,6 +781,8 @@ class EspHomeProxyClient:
         self._peer_disconnecting = False
         self._disconnect_fired = False
         self._ble_connected_addrs.clear()
+        self._rx_queue.clear()
+        self._codec = None
         self._reader_buf = None
         self.connections_free = 0
         self.connections_limit = 0
@@ -869,11 +875,12 @@ class EspHomeProxyClient:
             rbuf = getattr(self._reader, "_buffer", None)
             self._reader_buf = rbuf if isinstance(rbuf, bytearray) else None
             configure_tcp_socket(self._writer)
+            self._enc_cs = None
+            self._dec_cs = None
+            if _NATIVE_STREAM_CODEC is not None:
+                self._codec = _NATIVE_STREAM_CODEC(bool(self.noise_psk))
             if self.noise_psk:
                 await asyncio.wait_for(self._noise_handshake(), timeout=timeout)
-            else:
-                self._enc_cs = None
-                self._dec_cs = None
 
             self._connected = True
             self._rx_task = asyncio.create_task(self._rx_loop(), name=f"esphome-rx-{self.name}")
@@ -940,6 +947,31 @@ class EspHomeProxyClient:
 
     async def _noise_handshake(self) -> None:
         assert self._reader is not None and self._writer is not None
+        codec = self._codec
+        if codec is not None:
+            try:
+                init_bytes = codec.start_handshake(self.noise_psk)  # type: ignore[attr-defined]
+            except ValueError as exc:
+                raise EspHomeApiError(str(exc)) from exc
+            self._writer.write(init_bytes)
+            await self._writer.drain()
+            while True:
+                chunk = await self._reader.read(4096)
+                if not chunk:
+                    raise EspHomeApiError("EOF during Noise handshake")
+                try:
+                    done = codec.complete_handshake(chunk)  # type: ignore[attr-defined]
+                except ValueError as exc:
+                    raise EspHomeApiError(str(exc)) from exc
+                if done:
+                    try:
+                        trailing = codec.feed_bytes(b"")  # type: ignore[attr-defined]
+                    except ValueError as exc:
+                        raise EspHomeApiError(str(exc)) from exc
+                    for mt, pl in trailing:
+                        self._rx_queue.append((int(mt), pl))
+                    return
+
         psk = decode_noise_psk(self.noise_psk)
         hs = NoiseNNpsk0Handshake(psk, initiator=True)
         msg1 = hs.write_message_1(b"")
@@ -989,6 +1021,25 @@ class EspHomeProxyClient:
 
     async def _read_packet(self) -> tuple[int, bytes | memoryview]:
         assert self._reader is not None
+        codec = self._codec
+        if codec is not None:
+            while not self._rx_queue:
+                chunk = await self._reader.read(16384)
+                if not chunk:
+                    raise asyncio.IncompleteReadError(b"", 1)
+                try:
+                    frames = codec.feed_bytes(chunk)  # type: ignore[attr-defined]
+                except ValueError as exc:
+                    raise EspHomeApiError(str(exc)) from exc
+                if len(chunk) > 4096 and self._reader_buf is not None:
+                    shrink_drained_bytearray(self._reader_buf)
+                for mt, pl in frames:
+                    self._rx_queue.append((int(mt), pl))
+            msg_type, payload = self._rx_queue.popleft()
+            if len(payload) > 65535:
+                raise EspHomeApiError(f"frame too large: {len(payload)}")
+            return msg_type, payload
+
         if self._dec_cs is not None:
             ct = await self._read_noise_raw_frame()
             plain = self._dec_cs.decrypt_with_ad(b"", ct)
@@ -1034,6 +1085,14 @@ class EspHomeProxyClient:
             raise EspHomeApiError("not connected")
         if len(payload) > 65500:
             raise EspHomeApiError(f"payload too large: {len(payload)}")
+        codec = self._codec
+        if codec is not None:
+            try:
+                wire = codec.encode_frame(int(msg_type), payload if isinstance(payload, bytes) else bytes(payload))  # type: ignore[attr-defined]
+            except ValueError as exc:
+                raise EspHomeApiError(str(exc)) from exc
+            self._writer.write(wire)
+            return
         if self._enc_cs is not None:
             data_hdr = _ST_NOISE_DATA_HDR.pack(msg_type & 0xFFFF, len(payload) & 0xFFFF)
             ct = self._enc_cs.encrypt_with_ad(b"", data_hdr if not payload else data_hdr + payload)

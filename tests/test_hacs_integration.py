@@ -1233,12 +1233,12 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         m_keys = list(manifest.keys())
         self.assertEqual(m_keys[:2], ["domain", "name"])
         self.assertEqual(m_keys[2:], sorted(m_keys[2:]), "manifest.json keys after domain/name must be sorted")
-        self.assertEqual(manifest["version"], "1.1.11")
+        self.assertEqual(manifest["version"], "1.1.12")
         self.assertEqual(manifest["dependencies"], [])
         self.assertIn("bluetooth", manifest["after_dependencies"])
-        self.assertIn('version = "1.1.11"', (root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('__version__ = "1.1.11"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
-        self.assertIn('version: "1.1.11"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
+        self.assertIn('version = "1.1.12"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('__version__ = "1.1.12"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn('version: "1.1.12"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
         deploy_mod = importlib.import_module("xiaomi_mesh.deploy_gen")
         adv_dir = root / "esphome" / "components" / "xiaomi_mesh_adv"
         for fname, embedded in deploy_mod._EMBEDDED_COMPONENT_FILES.items():
@@ -3456,8 +3456,9 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
                 }
             ),
         )
-        self.assertEqual(sn_mod.XiaomiMeshSpecSensor._unrecorded_attributes, frozenset({"full_value"}))
-        self.assertEqual(sn_mod.XiaomiMiBeaconSensor._unrecorded_attributes, frozenset({"full_value"}))
+        expected_unrec = sn_mod.XiaomiMeshEntityMixin._unrecorded_attributes | frozenset({"full_value"})
+        self.assertEqual(sn_mod.XiaomiMeshSpecSensor._unrecorded_attributes, expected_unrec)
+        self.assertEqual(sn_mod.XiaomiMiBeaconSensor._unrecorded_attributes, expected_unrec)
 
         # 3. Unconfigured neighbor passive BLE ads do not flood mibeacon_states or trigger discover=True storms
         net_key_hex = "00112233445566778899aabbccddeeff"
@@ -4408,7 +4409,7 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
             app._reserved_seq = 0
             app.reload_mesh_config()
             reserved = app._reserved_seq
-            self.assertEqual(reserved, app.mesh.seq + 256)
+            self.assertEqual(reserved, app.mesh.seq + 4096)
             app.mesh.seq += 5
             prev_raw = cfg.read_bytes()
             app._maybe_persist_mesh_state()
@@ -4494,6 +4495,72 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
                 await cc.async_unload_entry(hass, entry)
         finally:
             _restore_modules(saved)
+
+
+    async def test_v1112_mixins_telemetry_gate_jitter_and_sync_script(self) -> None:
+        from scripts.sync_shared_modules import sync_shared_modules
+        from xiaomi_mesh._native_loader import load_native
+        from xiaomi_mesh.ha_mqtt.bridge import HaMqttBridge
+
+        self.assertEqual(sync_shared_modules(check_only=True), [])
+        native = load_native()
+        self.assertIsNotNone(native)
+        self.assertTrue(hasattr(native, "EsphomeStreamCodec"))
+        self.assertTrue(hasattr(native, "TelemetryGate"))
+        self.assertTrue(hasattr(native, "atomic_write_if_changed"))
+        self.assertTrue(native.is_mains_occupancy_model("linp.sensor_occupy.es4b"))
+
+        # Coordinator domain mixin decomposition verification
+        coord_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.core.coordinator")
+        self.assertEqual(coord_mod._SEQ_BLOCK_RESERVE, 4096)
+        mro_names = {cls.__name__ for cls in coord_mod.XiaomiMeshCoordinator.__mro__}
+        self.assertTrue(
+            {
+                "CoordinatorPersistenceMixin",
+                "CoordinatorRoomProximityMixin",
+                "CoordinatorClusterHealthMixin",
+                "CoordinatorProvisioningSelfHealMixin",
+            }.issubset(mro_names)
+        )
+
+        # HaMqttBridge TelemetryGate suppresses 60s sub-threshold jitter while emitting real shifts
+        bridge = HaMqttBridge({"enabled": True, "host": "127.0.0.1", "port": 1883})
+        bridge.publish_mibeacon_reading("ble_jitter", "TH", "temperature", 24.50, "sensor", {})
+        self.assertEqual(len(bridge._queue), 1)
+        bridge.publish_mibeacon_reading("ble_jitter", "TH", "temperature", 24.52, "sensor", {})
+        self.assertEqual(len(bridge._queue), 1)
+        bridge.publish_mibeacon_reading("ble_jitter", "TH", "temperature", 24.65, "sensor", {})
+        self.assertEqual(len(bridge._queue), 2)
+
+        # HA Sensor 60s sub-threshold jitter suppression
+        const = importlib.import_module("custom_components.esphome_xiaomi_mesh.const")
+        sn_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.sensor")
+        ha_ce = sys.modules["homeassistant.config_entries"]
+        hass = _FakeHass(asyncio.get_running_loop())
+        mac = "DD:EE:FF:11:22:33"
+        entry = ha_ce.ConfigEntry(
+            "entry_v1112_jitter",
+            {const.CONF_MIBEACON_DEVICES: [{"mac": mac, "did": "ble_jitter_ha", "name": "TH", "beaconkey": ""}]},
+        )
+        coord = coord_mod.XiaomiMeshCoordinator(hass, entry)
+        temp_desc = sn_mod._MIBEACON_SENSOR_DESCRIPTIONS[0]
+        temp_ent = sn_mod.XiaomiMiBeaconSensor(coord, mac, "TH", temp_desc)
+        temp_ent.hass = hass  # type: ignore[assignment]
+        writes: list[Any] = []
+        temp_ent.async_write_ha_state = lambda: writes.append(temp_ent.native_value)  # type: ignore[method-assign]
+        temp_ent.async_get_last_state = lambda: asyncio.sleep(0, result=None)  # type: ignore[method-assign]
+        await temp_ent.async_added_to_hass()
+        coord.mibeacon_states[mac] = {"temperature": 23.0}
+        temp_ent._handle_coordinator_update()
+        self.assertEqual(writes, [23.0])
+        coord.mibeacon_states[mac]["temperature"] = 23.02
+        temp_ent._handle_coordinator_update()
+        self.assertIsNone(temp_ent._coalesce_handle)
+        self.assertEqual(writes, [23.0])
+        coord.mibeacon_states[mac]["temperature"] = 23.15
+        temp_ent._handle_coordinator_update()
+        self.assertIsNotNone(temp_ent._coalesce_handle)
+        temp_ent._cancel_coalesce()
 
 
 if __name__ == "__main__":

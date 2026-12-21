@@ -47,6 +47,9 @@ _CATALOG_LOOKUP_MODEL_URN = _NATIVE.catalog_lookup_model_urn
 _CATALOG_ALL_MODELS = _NATIVE.catalog_all_models
 _CATALOG_LOOKUP_TEMPLATE_BY_URN = _NATIVE.catalog_lookup_template_by_urn
 _CATALOG_CLEAR_CACHE = _NATIVE.catalog_clear_cache
+_NATIVE_IS_MAINS_OCCUPANCY = getattr(_NATIVE, "is_mains_occupancy_model", None)
+_NATIVE_IS_SLEEPY_MESH = getattr(_NATIVE, "is_sleepy_mesh_device", None)
+_NATIVE_ATOMIC_WRITE = getattr(_NATIVE, "atomic_write_if_changed", None)
 
 try:
     from .remote_catalog import fetch_remote_model_entry
@@ -584,10 +587,22 @@ _SLEEPY_KEYWORDS = (
 _MAINS_OCCUPANCY_MODELS = frozenset({
     "090615.sensor_occupy.mw",
     "090615.sensor_occupy.xw",
+    "ainice.sensor_occupy.rd",
+    "izq.sensor_occupy.24",
+    "izq.sensor_occupy.24n",
+    "linp.sensor_occupy.es4b",
+    "linp.sensor_occupy.es5b",
+    "linp.sensor_occupy.hb01",
+    "lumi.motion.ac01",
+    "lumi.sensor_occupy.acn01",
+    "lumi.sensor_occupy.agl1",
+    "rhj.sensor_occupy.l730a",
+    "yeelink.sensor_occupy.a",
 })
 _MAINS_OCCUPANCY_PREFIXES = (
     "linp.sensor_occupy.",
     "isa.sensor_occupy.",
+    "rhj.sensor_occupy.",
 )
 _MAINS_KEYWORDS = (
     "light",
@@ -614,15 +629,28 @@ def is_sleepy_mesh_device(
     prop_types: Iterable[str] = (),
 ) -> bool:
     """Return True for battery/sleepy Mesh devices that ignore unsolicited active RX GETs."""
-    m = str(model or "").strip().lower()
+    m_raw = str(model or "")
+    c_raw = str(category or "")
+    u_raw = str(urn or "")
+    has_bat_only = False
+    if prop_types:
+        pt_set = {str(p).strip().lower() for p in prop_types if p}
+        if "battery" in pt_set or "battery-level" in pt_set:
+            if not ({"on", "brightness", "color-temperature", "motor-control"} & pt_set):
+                has_bat_only = True
+    if _NATIVE_IS_MAINS_OCCUPANCY is not None and _NATIVE_IS_MAINS_OCCUPANCY(m_raw):
+        return False
+    if _NATIVE_IS_SLEEPY_MESH is not None and _NATIVE_IS_SLEEPY_MESH(m_raw, c_raw, u_raw, has_bat_only):
+        return True
+    m = m_raw.strip().lower()
     if m in _MAINS_OCCUPANCY_MODELS or m.startswith(_MAINS_OCCUPANCY_PREFIXES):
         return False
-    cat = str(category or "").strip().lower()
+    cat = c_raw.strip().lower()
     if cat in ("sensor", "binary_sensor", "button", "event", "lock", "remote"):
         return True
     if cat in ("light", "dimmer", "cct_light", "rgb_light", "curtain", "climate", "plug"):
         return False
-    u = str(urn or "").strip().lower()
+    u = u_raw.strip().lower()
     if ".remote." in m or ".sensor_" in m or ":remote:" in u:
         return True
     if ".wireless" in m or "_wireless" in m or "knob" in m:
@@ -631,12 +659,7 @@ def is_sleepy_mesh_device(
         return False
     if any(k in m for k in _SLEEPY_KEYWORDS) or any(k in u for k in _SLEEPY_KEYWORDS):
         return True
-    if prop_types:
-        pt_set = {str(p).strip().lower() for p in prop_types if p}
-        if "battery" in pt_set or "battery-level" in pt_set:
-            if not ({"on", "brightness", "color-temperature", "motor-control"} & pt_set):
-                return True
-    return False
+    return has_bat_only
 
 
 def clean_float(
@@ -2857,8 +2880,13 @@ class MiotSpecRegistry:
         if not payload["specs"]:
             return
         try:
+            data = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            if _NATIVE_ATOMIC_WRITE is not None:
+                _NATIVE_ATOMIC_WRITE(str(path), data, 0o600, True)
+                with self._lock:
+                    self._dirty = False
+                return
             path.parent.mkdir(parents=True, exist_ok=True)
-            data = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
             fd, tmp = tempfile.mkstemp(prefix="." + path.name + ".", dir=str(path.parent))
             fd_open = True
             try:

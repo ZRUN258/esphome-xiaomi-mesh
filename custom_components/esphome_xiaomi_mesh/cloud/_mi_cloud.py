@@ -58,6 +58,7 @@ _CLOUD_START_QR_LOGIN = _NATIVE.cloud_start_qr_login
 _CLOUD_FINISH_STS = _NATIVE.cloud_finish_sts
 _CLOUD_API_POST_RC4 = _NATIVE.cloud_api_post_rc4
 _CLOUD_POLL_LP_ONCE = _NATIVE.cloud_poll_lp_once
+_NATIVE_IS_WIFI_OVERRIDE = getattr(_NATIVE, "is_wifi_override_model", None)
 
 CLOUD_REGIONS: tuple[str, ...] = ("cn", "de", "us", "ru", "sg", "in", "i2", "tw")
 SID = "xiaomiio"
@@ -363,12 +364,18 @@ def _infer_ele_num(model: str, split_count: int = 0, model_ele_count: int = 0) -
     return 1
 
 
+def _is_wifi_override_model(model: str) -> bool:
+    if _NATIVE_IS_WIFI_OVERRIDE is not None:
+        return bool(_NATIVE_IS_WIFI_OVERRIDE(model))
+    return model.strip().lower() in _WIFI_OVERRIDE_MODELS
+
+
 def _is_mesh_device(row: dict[str, Any]) -> bool:
     did = str(row.get("did") or "").strip()
     if not did or did.startswith(("blt.", "miwifi.", "lumi.", "ir.", "group.")):
         return False
     model_low = str(row.get("model") or "").strip().lower()
-    if model_low in _WIFI_OVERRIDE_MODELS or ".virtual" in model_low:
+    if _is_wifi_override_model(model_low) or ".virtual" in model_low:
         return False
     ip = str(row.get("localip") or row.get("local_ip") or "").strip()
     if ip or row.get("bssid") or row.get("ssid"):
@@ -400,7 +407,7 @@ def _is_mibeacon_device(row: dict[str, Any]) -> bool:
     if not did or did.startswith(("miwifi.", "lumi.", "ir.", "group.")):
         return False
     model_low = str(row.get("model") or "").strip().lower()
-    if ".virtual" in model_low or model_low in _WIFI_OVERRIDE_MODELS:
+    if ".virtual" in model_low or _is_wifi_override_model(model_low):
         return False
     ip = str(row.get("localip") or row.get("local_ip") or "").strip()
     if ip or row.get("bssid") or row.get("ssid"):
@@ -428,7 +435,7 @@ def _classify_skipped_kind(row: dict[str, Any]) -> str:
         did.startswith("miwifi.")
         or has_wifi
         or pid in ("0", "8")
-        or model_low in _WIFI_OVERRIDE_MODELS
+        or _is_wifi_override_model(model_low)
         or any(tok in model_low for tok in (".wifispeaker.", ".camera.", ".router.", ".tv.", ".projector.", ".vacuum."))
     ):
         return "wifi"

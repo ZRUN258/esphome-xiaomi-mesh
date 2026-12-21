@@ -6,6 +6,7 @@ import contextlib
 import itertools
 import json
 import logging
+import math
 import os
 import re
 import selectors
@@ -17,6 +18,7 @@ import time
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from .._native_loader import load_native
 from ..mesh_crypto import MeshDevice, is_group_address
 from ..miot_spec import infer_brand_manufacturer
 from .discovery import (
@@ -55,6 +57,29 @@ from .wire import (
 
 _LOGGER = logging.getLogger(__name__)
 _ST_U16_BE = struct.Struct(">H")
+_NATIVE_TELEMETRY_GATE = getattr(load_native(), "TelemetryGate", None)
+_DEFAULT_TELEMETRY_KEYS = frozenset(
+    {
+        "temperature",
+        "humidity",
+        "illuminance",
+        "battery",
+        "pressure",
+        "power",
+        "voltage",
+        "current",
+        "co2",
+        "pm25",
+        "pm10",
+        "voc",
+        "tvoc",
+        "distance",
+        "occupancy_distance_m",
+        "soil_moisture",
+        "moisture",
+        "conductivity",
+    }
+)
 
 
 class HaMqttBridge:
@@ -90,6 +115,7 @@ class HaMqttBridge:
         self._node_ble_event_types: dict[str, list[str]] = {}
         self._node_ble_room: dict[str, str] = {}
         self._node_disc_sig: dict[str, tuple] = {}
+        self._telemetry_gate = _NATIVE_TELEMETRY_GATE(1024, 60.0) if _NATIVE_TELEMETRY_GATE is not None else None
         self._stop = threading.Event()
         self._wake_w: socket.socket | None = None
         self._thread: threading.Thread | None = None
@@ -117,6 +143,8 @@ class HaMqttBridge:
             self._node_ble_event_types.clear()
             self._node_ble_room.clear()
             self._node_disc_sig.clear()
+            if self._telemetry_gate is not None:
+                self._telemetry_gate.clear()
             enabled = bool(self._cfg.get("enabled") and self._cfg.get("host"))
         self.stop()
         if enabled:
@@ -209,6 +237,8 @@ class HaMqttBridge:
     def _requeue_all_discovery(self) -> None:
         with self._lock:
             self._last_retained_state.clear()
+            if self._telemetry_gate is not None:
+                self._telemetry_gate.clear()
             for topic, raw in self._discovery_docs.items():
                 self._pending_discovery[topic] = raw
             if self._discovery_docs:
@@ -301,6 +331,26 @@ class HaMqttBridge:
                     **eff_meta,
                 )
                 self._queue_discovery_locked(disc_key, cfg_topic, doc)
+
+            if (
+                not is_event
+                and eff_comp == "sensor"
+                and self._telemetry_gate is not None
+                and isinstance(eff_val, (int, float))
+                and not isinstance(eff_val, bool)
+                and math.isfinite(float(eff_val))
+            ):
+                dc_str = str(
+                    (dyn[2].get("device_class") if dyn is not None else None)
+                    or (meta.get("device_class") if meta else None)
+                    or ("distance" if eff_key == "occupancy_distance_m" else (eff_key if eff_key in _DEFAULT_TELEMETRY_KEYS else ""))
+                ).strip().lower()
+                if dc_str and not self._telemetry_gate.should_emit(
+                    state_topic, dc_str, float(eff_val), time.monotonic()
+                ):
+                    if self._pending_discovery:
+                        self._wake_loop()
+                    return
 
             enqueued = self._enqueue_state_locked(state_topic, str(eff_val).encode("utf-8"), retain=not is_event)
             if is_event:
@@ -780,7 +830,20 @@ class HaMqttBridge:
                         return
                     raw_val = lbl.encode("utf-8")
                 else:
-                    raw_val = str(sprop.apply_scale(value)).encode("utf-8")
+                    scaled_val = sprop.apply_scale(value)
+                    if (
+                        sprop.entity_kind == "sensor"
+                        and self._telemetry_gate is not None
+                        and sprop.device_class
+                        and isinstance(scaled_val, (int, float))
+                        and not isinstance(scaled_val, bool)
+                        and math.isfinite(float(scaled_val))
+                        and not self._telemetry_gate.should_emit(
+                            st_topic, str(sprop.device_class).lower(), float(scaled_val), time.monotonic()
+                        )
+                    ):
+                        return
+                    raw_val = str(scaled_val).encode("utf-8")
                 self._enqueue_state_locked(st_topic, raw_val, retain=True)
                 return
 
@@ -1471,6 +1534,8 @@ class HaMqttBridge:
                     if self._wake_w is wake_w:
                         self._wake_w = None
                     self._last_retained_state.clear()
+                    if self._telemetry_gate is not None:
+                        self._telemetry_gate.clear()
                 sel.close()
                 for s_close in (wake_r, wake_w, sock):
                     if s_close is not None:

@@ -274,7 +274,9 @@ class XiaomiMeshOccupancyBinarySensor(XiaomiMeshEntityMixin, RestoreEntity, Bina
 
     _attr_translation_key = "occupancy"
     _attr_device_class = BinarySensorDeviceClass.OCCUPANCY
-    _unrecorded_attributes = frozenset({"values", "last_event"})
+    _unrecorded_attributes = XiaomiMeshEntityMixin._unrecorded_attributes | frozenset(
+        {"values", "last_event"}
+    )
 
     def __init__(self, coordinator: XiaomiMeshCoordinator, dev: MeshDevice) -> None:
         self._coordinator = coordinator

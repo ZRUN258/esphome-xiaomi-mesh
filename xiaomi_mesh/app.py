@@ -89,7 +89,7 @@ from .web_ui import create_web_server, start_web_thread
 
 _LOGGER = logging.getLogger(__name__)
 _SEQ_STARTUP_STRIDE = 64
-_SEQ_BLOCK_RESERVE = 256
+_SEQ_BLOCK_RESERVE = 4096
 _MISSING = object()
 
 

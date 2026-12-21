@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from collections.abc import Callable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -14,6 +15,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from ..const import CONF_DEVICES, CONF_MIBEACON_DEVICES, DOMAIN
 from ..mesh import MeshDevice, MiotSpecProperty, infer_brand_manufacturer
+from ._native_loader import load_native
 
 if TYPE_CHECKING:
     from .coordinator import XiaomiMeshCoordinator
@@ -22,6 +24,8 @@ _K = TypeVar("_K")
 _UNSET = object()
 _NUMERIC_SENSOR_COALESCE_S = 2.0
 _DIAG_SENSOR_COALESCE_S = 5.0
+_TELEMETRY_DEADBAND_WINDOW_S = 60.0
+_NATIVE_SUPPRESS_JITTER = getattr(load_native(), "should_suppress_jitter", None)
 
 
 def typed_state_snapshot(available: bool, value: Any) -> Any:
@@ -329,6 +333,30 @@ class _CoalescedEntityMixin:
 
         now = time.monotonic()
         elapsed = now - last_ts
+        emitted_snap = getattr(self, "_last_emitted_snap", _UNSET)
+        if (
+            _NATIVE_SUPPRESS_JITTER is not None
+            and getattr(self, "_coalesce_handle", None) is None
+            and elapsed < _TELEMETRY_DEADBAND_WINDOW_S
+            and isinstance(emitted_snap, tuple)
+            and len(emitted_snap) == 3
+            and emitted_snap[0] == snap[0]
+            and isinstance(emitted_snap[2], (int, float))
+            and not isinstance(emitted_snap[2], bool)
+        ):
+            raw_dc = getattr(self, "device_class", None) or getattr(
+                getattr(self, "entity_description", None), "device_class", None
+            )
+            dc_str = str(getattr(raw_dc, "value", raw_dc) or "").strip().lower()
+            prev_f = float(emitted_snap[2])
+            new_f = float(snap[2])
+            if (
+                dc_str
+                and math.isfinite(prev_f)
+                and math.isfinite(new_f)
+                and _NATIVE_SUPPRESS_JITTER(dc_str, prev_f, new_f, elapsed, _TELEMETRY_DEADBAND_WINDOW_S)
+            ):
+                return
         if elapsed >= window:
             self._emit_state_now(snap)
             return

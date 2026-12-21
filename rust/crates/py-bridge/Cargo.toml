@@ -14,5 +14,6 @@ catalog-store = { path = "../catalog-store" }
 hex.workspace = true
 mesh-core.workspace = true
 mesh-proto.workspace = true
+protocols-core.workspace = true
 pyo3.workspace = true
 xiaomi-cloud-auth.workspace = true

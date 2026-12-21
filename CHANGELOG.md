@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.12] - 2026-12-21
+
+### Added & Changed
+- **顶层架构重构与双树零漂移同步**：将 6,339 行的 `XiaomiMeshCoordinator` 拆分为 `CoordinatorPersistenceMixin`（`_coord_persistence.py`）、`CoordinatorRoomProximityMixin`（`_coord_rooms.py`）、`CoordinatorClusterHealthMixin`（`_coord_cluster_health.py`）与 `CoordinatorProvisioningSelfHealMixin`（`_coord_provisioning.py`）四大高内聚领域模块；新增 `scripts/sync_shared_modules.py`（`--sync` / `--check`）统一维护 13 组 `xiaomi_mesh/` 与 `custom_components/` 共享模块字节级一致。
+- **高频热路径全面 Rust 化（`smarthome-core@b3a97fd`）**：在 `py-bridge` 导出并接入 `EsphomeStreamCodec`（ESPHome TCP `:6053` 原生 Noise `NNpsk0` 握手与批量帧解码）、`bthome_parse_service_data`（BTHome v1/v2 + AES-128-CCM 原生解析）、`mesh_core::classify`（零分配毫米波常电雷达/低功耗分类与供电判定）、`TelemetryGate` / `should_suppress_jitter` 及 `atomic_write_if_changed`。
+- **SSD/eMMC 硬盘磨损与资源占用治理**：SEQ 预留步长 `_SEQ_BLOCK_RESERVE` 由 `256` 提升至 `4096`（SEQ 落盘次数降低 16 倍），非紧急定时刷盘在 `.seq.json` 已落盘且元数据摘要未变时跳过重写 HA `.storage` 大 JSON；修复 `sensor.py`、`binary_sensor.py`、`event.py` 子类覆盖父类 `_unrecorded_attributes` 的继承阴影问题；在 `_CoalescedEntityMixin` 与 `HaMqttBridge` 启用 60 秒亚阈值遥测死区抑制；`KeyStore` 与 `miot_spec` 缓存接入原生 `atomic_write_if_changed` 跳过内容未变写盘。
+- **Web 控制台视觉升级**：优化吸顶毛玻璃顶栏、圆角分段标签栏、表格 `tabular-nums` 数字对齐与行悬停层次。
+
 ## [1.1.11] - 2026-12-21
 
 ### Added
