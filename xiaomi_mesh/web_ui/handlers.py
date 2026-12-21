@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import gzip
 import hmac
 import inspect
@@ -218,6 +219,11 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
     def _reject_forbidden(self, request: socket.socket) -> None:
         body = b'{"error":"LAN access disabled; open via Home Assistant Ingress or enable allow_lan_access"}'
         try:
+            # Drain any already-buffered request bytes so Linux TCP / socketpair
+            # does not emit RST (ECONNRESET) when closing the socket after sending 403.
+            request.settimeout(0.05)
+            with contextlib.suppress(OSError):
+                request.recv(4096)
             request.settimeout(0.5)
             request.sendall(
                 b"HTTP/1.1 403 Forbidden\r\n"
@@ -226,6 +232,8 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
                 + b"Connection: close\r\n\r\n"
                 + body
             )
+            with contextlib.suppress(OSError):
+                request.shutdown(socket.SHUT_WR)
         except OSError:
             pass
         self.shutdown_request(request)

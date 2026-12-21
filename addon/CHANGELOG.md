@@ -2,7 +2,8 @@
 
 ## 1.1.10
 
-- 修复 HAOS Add-on 升级至 `1.1.9` 后开启 Ingress 网页打不开的问题：`host_network: true` 且 `allow_lan_access: false` 时改为监听 `0.0.0.0` 并通过 `EXM_WEB_ALLOW_LAN=0` 在服务端仅放行回环与 `trusted_proxies`（默认 `172.30.32.2`），局域网直连仍拒绝为 `403`，恢复 HA 侧边栏访问同时保持 LAN 隔离。
+- 修复 HAOS Add-on 升级至 `1.1.9` 后开启 Ingress 网页打不开的问题：`host_network: true` 且 `allow_lan_access: false` 时改为监听 `0.0.0.0` 并通过 `EXM_WEB_ALLOW_LAN=0` 在服务端仅放行回环与 `trusted_proxies`（默认 `172.30.32.2`），局域网直连拒绝为 `403`（排空缓冲并干净半关闭连接），恢复 HA 侧边栏访问同时保持 LAN 隔离。
+- 对齐共享内核 `smarthome-core@052c122`（Round 5 安全与稳定性加固）。
 
 ## 1.1.9
 

@@ -10,7 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [1.1.10] - 2026-12-21
 
 ### Fixed
-- **修复 HAOS Add-on Ingress Web UI 无法打开（502 / 拒连）**：在 `host_network: true` 且默认 `allow_lan_access: false` 时，`hassio_supervisor`（`172.30.32.2`）需经网桥 IP `172.30.32.1` 访问 Add-on，仅绑定 `127.0.0.1` 会导致 Ingress 连接被拒绝。现改为 Add-on 监听 `0.0.0.0` 并通过 `EXM_WEB_ALLOW_LAN=0` 在 HTTP 服务端严格限制仅允许回环与 `trusted_proxies`（默认 `172.30.32.2`）访问，局域网直连仍返回 `403 Forbidden`，兼顾 Ingress 可用性与 LAN 隔离。
+- **修复 HAOS Add-on Ingress Web UI 无法打开（502 / 拒连）**：在 `host_network: true` 且默认 `allow_lan_access: false` 时，`hassio_supervisor`（`172.30.32.2`）需经网桥 IP `172.30.32.1` 访问 Add-on，仅绑定 `127.0.0.1` 会导致 Ingress 连接被拒绝。现改为 Add-on 监听 `0.0.0.0` 并通过 `EXM_WEB_ALLOW_LAN=0` 在 HTTP 服务端严格限制仅允许回环与 `trusted_proxies`（默认 `172.30.32.2`）访问，局域网直连返回 `403 Forbidden`（写入前排空缓冲并执行 `SHUT_WR` 半关闭，避免 Linux 端触发 `ECONNRESET`），兼顾 Ingress 可用性与 LAN 隔离。
+- **对齐共享内核 `smarthome-core@052c122`**：同步 Round 5 安全与稳定性加固（`tls-psk` 密钥零化、严格校验与健壮性修复）。
 
 ## [1.1.9] - 2026-12-20
 
