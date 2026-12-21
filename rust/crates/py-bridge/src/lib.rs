@@ -1,3 +1,4 @@
+#![allow(clippy::useless_conversion, clippy::type_complexity)]
 //! PyO3 `xiaomi_mesh_native` (`abi3-py312`) module exports.
 
 mod cloud;
