@@ -838,15 +838,21 @@ class XiaomiMeshCoordinator(
             dev = mesh.devices_by_did.get(device_did)
             if dev is not None:
                 dev_rssi_map = pool_snap.get("device_rssi", {})
+                tx_hist = getattr(self.pool, "_tx_diag_history", None) or getattr(self.pool, "_last_tx_proxy", {})
+                tx_rec = tx_hist.get(dev.did) if isinstance(tx_hist, dict) else None
                 snapshot["device"] = {
                     **dev.to_dict(),
                     "exposed": self.is_device_exposed(dev),
                     "learned_rules": _serialize_learned_rules(dev),
+                    "last_tx_proxy": str(tx_rec[0] or "") if isinstance(tx_rec, tuple) and len(tx_rec) >= 2 else "",
+                    "last_tx_bearer": str(tx_rec[1] or "") if isinstance(tx_rec, tuple) and len(tx_rec) >= 2 else "",
                     "device_rssi": dev_rssi_map.get(dev.did) or dev_rssi_map.get(dev.mac) or {},
                 }
         elif mibeacon_mac is not None:
             norm = mibeacon_mac.strip().upper()
             meta = self._mibeacon_keys.get(norm)
+            dev_rssi_map = pool_snap.get("device_rssi", {})
+            ble_ident = f"ble_{norm.replace(':', '').lower()}"
             snapshot["mibeacon_device"] = {
                 "mac": norm,
                 "name": str(meta.get("name") or "") if isinstance(meta, dict) else "",
@@ -856,6 +862,7 @@ class XiaomiMeshCoordinator(
                 "last_cnt": self._mibeacon_last_cnt.get(norm),
                 "state": dict(self.mibeacon_states.get(norm, {})),
                 "seen_keys": sorted(self.mibeacon_seen_keys.get(norm, ())),
+                "device_rssi": dev_rssi_map.get(ble_ident) or dev_rssi_map.get(norm) or {},
                 "unhandled_eids": dict(self._mibeacon_unhandled_eids.get(norm, {})),
             }
         else:

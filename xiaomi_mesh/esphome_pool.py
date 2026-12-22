@@ -743,6 +743,7 @@ class EspHomeProxyPool:
         self._sessions: dict[str, ActiveGattSession] = {}
         self._device_affinity: collections.OrderedDict[str, DeviceProxyAffinity] = collections.OrderedDict()
         self._last_tx_proxy: collections.OrderedDict[str, tuple[str, str]] = collections.OrderedDict()
+        self._tx_diag_history: collections.OrderedDict[str, tuple[str, str]] = collections.OrderedDict()
         self._cluster_primary: str = ""
         self._cluster_secondary: str = ""
         self._cluster_roles: dict[str, str] = {}
@@ -3268,6 +3269,7 @@ class EspHomeProxyPool:
                 hit_pk, hit_name = hit
                 if tdid:
                     put_lru(self._last_tx_proxy, tdid, (hit_pk, "adv_0x2a"), 512)
+                    put_lru(self._tx_diag_history, tdid, (hit_pk, "adv_0x2a"), 512)
                 self.mesh_tx_total += len(net_pdus)
                 return f"adv_0x2a({hit_name})"
             return None
@@ -3304,6 +3306,7 @@ class EspHomeProxyPool:
         if adv_pairs:
             if tdid:
                 put_lru(self._last_tx_proxy, tdid, (adv_pairs[0][0], "adv_0x2a"), 512)
+                put_lru(self._tx_diag_history, tdid, (adv_pairs[0][0], "adv_0x2a"), 512)
             self.mesh_tx_total += len(net_pdus)
             return f"adv_0x2a({','.join(name for _, name in adv_pairs)})"
         return None
@@ -3337,6 +3340,7 @@ class EspHomeProxyPool:
                         self._health_for(sess.proxy_key).record_gatt_tx(True)
                         if target_did:
                             put_lru(self._last_tx_proxy, target_did.strip(), (sess.proxy_key, "gatt_proxy"), 512)
+                            put_lru(self._tx_diag_history, target_did.strip(), (sess.proxy_key, "gatt_proxy"), 512)
                         sent_via.append(f"gatt_proxy({sess.ble_mac})")
                         break
                 except Exception as exc:
@@ -3367,6 +3371,7 @@ class EspHomeProxyPool:
                                 self._health_for(sess2.proxy_key).record_gatt_tx(True)
                                 if target_did:
                                     put_lru(self._last_tx_proxy, target_did.strip(), (sess2.proxy_key, "gatt_proxy"), 512)
+                                    put_lru(self._tx_diag_history, target_did.strip(), (sess2.proxy_key, "gatt_proxy"), 512)
                                 sent_via.append(f"gatt_proxy({sess2.ble_mac})")
                                 return
                         except Exception as exc:

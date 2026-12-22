@@ -1233,12 +1233,12 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         m_keys = list(manifest.keys())
         self.assertEqual(m_keys[:2], ["domain", "name"])
         self.assertEqual(m_keys[2:], sorted(m_keys[2:]), "manifest.json keys after domain/name must be sorted")
-        self.assertEqual(manifest["version"], "1.1.12")
+        self.assertEqual(manifest["version"], "1.1.13")
         self.assertEqual(manifest["dependencies"], [])
         self.assertIn("bluetooth", manifest["after_dependencies"])
-        self.assertIn('version = "1.1.12"', (root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('__version__ = "1.1.12"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
-        self.assertIn('version: "1.1.12"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
+        self.assertIn('version = "1.1.13"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('__version__ = "1.1.13"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn('version: "1.1.13"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
         deploy_mod = importlib.import_module("xiaomi_mesh.deploy_gen")
         adv_dir = root / "esphome" / "components" / "xiaomi_mesh_adv"
         for fname, embedded in deploy_mod._EMBEDDED_COMPONENT_FILES.items():
@@ -1743,15 +1743,20 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         self.assertIn("192.0.2.x", dumped)
 
         # 2. Device diagnostics for Mesh, MiBeacon, and Hub devices
+        coord.pool._tx_diag_history = {"sw_diag": ("198.51.100.55:6053", "gatt_proxy")}
         dev_mesh = SimpleNamespace(id="dm", name="Diag Switch", manufacturer="Xiaomi", model="switch", identifiers={(const.DOMAIN, "sw_diag")})
         dm_out = await diag_mod.async_get_device_diagnostics(hass, entry, dev_mesh)
         self.assertNotIn(mesh_mac, json.dumps(dm_out))
+        self.assertNotIn("198.51.100.55", json.dumps(dm_out))
         self.assertEqual(dm_out["mesh_device"]["did"], "sw_diag")
+        self.assertEqual(dm_out["mesh_device"]["last_tx_bearer"], "gatt_proxy")
+        self.assertEqual(dm_out["mesh_device"]["last_tx_proxy"], "198.51.100.x:6053")
 
         dev_mb = SimpleNamespace(id="dmb", name="Temp", manufacturer="Xiaomi", model="MiBeacon", identifiers={(const.DOMAIN, "ble_112233445566")})
         dmb_out = await diag_mod.async_get_device_diagnostics(hass, entry, dev_mb)
         self.assertNotIn(mb_mac, json.dumps(dmb_out))
         self.assertTrue(dmb_out["mibeacon_device"]["has_beaconkey"])
+        self.assertIn("device_rssi", dmb_out["mibeacon_device"])
 
         # 3. System Health registration & summary (verifies proxies_online counts list[str] cleanly)
         registered: list[Any] = []

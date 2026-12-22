@@ -46,7 +46,7 @@ _SECRET_KEY_RE = re.compile(
     r"(?i)(net_?key|app_?key|dev(?:ice)?_?key|beaconkey|bindkey|noise_?psk|psk|"
     r"token|ssecurity|passw|cookie|secret|authorization|encryption_?key)"
 )
-_IP_VALUE_KEYS = frozenset({"host", "ip", "proxy_key", "local_ip"})
+_IP_VALUE_KEYS = frozenset({"host", "ip", "proxy_key", "local_ip", "last_proxy", "last_tx_proxy"})
 _MAC_RE = re.compile(r"\b[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}\b")
 _HEX_SECRET_RE = re.compile(r"\b[0-9a-fA-F]{24,}\b")
 _IPV4_INLINE_RE = re.compile(r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9.])")
@@ -121,11 +121,18 @@ def _redact_layered(obj: Any) -> Any:
     return obj
 
 
-def _device_rssi_summary(coordinator: XiaomiMeshCoordinator, dev: Any) -> dict[str, dict[str, Any]]:
+def _device_rssi_by_keys(
+    coordinator: XiaomiMeshCoordinator, *keys: str
+) -> dict[str, dict[str, Any]]:
     raw_map = getattr(coordinator.pool, "_device_proxy_rssi", None)
     if not isinstance(raw_map, Mapping):
         return {}
-    pmap = raw_map.get(dev.did) or (raw_map.get(dev.mac) if dev.mac else None)
+    pmap = None
+    for k in keys:
+        if k:
+            pmap = raw_map.get(k) or raw_map.get(k.upper())
+            if isinstance(pmap, Mapping):
+                break
     if not isinstance(pmap, Mapping):
         return {}
     now = time.monotonic()
@@ -140,10 +147,28 @@ def _device_rssi_summary(coordinator: XiaomiMeshCoordinator, dev: Any) -> dict[s
     return out
 
 
+def _device_rssi_summary(coordinator: XiaomiMeshCoordinator, dev: Any) -> dict[str, dict[str, Any]]:
+    return _device_rssi_by_keys(coordinator, str(getattr(dev, "did", "") or ""), str(getattr(dev, "mac", "") or ""))
+
+
+def _device_last_tx(coordinator: XiaomiMeshCoordinator, did: str) -> tuple[str, str]:
+    pool = getattr(coordinator, "pool", None)
+    if pool is None or not did:
+        return "", ""
+    for attr in ("_tx_diag_history", "_last_tx_proxy"):
+        tbl = getattr(pool, attr, None)
+        if isinstance(tbl, Mapping):
+            rec = tbl.get(did)
+            if isinstance(rec, tuple) and len(rec) >= 2:
+                return str(rec[0] or ""), str(rec[1] or "")
+    return "", ""
+
+
 def _build_mesh_device_diag(coordinator: XiaomiMeshCoordinator, did: str) -> dict[str, Any] | None:
     dev = coordinator.mesh.devices_by_did.get(did)
     if dev is None:
         return None
+    last_tx_proxy, last_tx_bearer = _device_last_tx(coordinator, dev.did)
     return {
         "did": dev.did,
         "name": dev.name,
@@ -163,6 +188,8 @@ def _build_mesh_device_diag(coordinator: XiaomiMeshCoordinator, did: str) -> dic
         "last_rssi": dev.last_rssi,
         "last_bearer": dev.last_bearer,
         "last_proxy": dev.last_proxy,
+        "last_tx_bearer": last_tx_bearer,
+        "last_tx_proxy": last_tx_proxy,
         "device_rssi": _device_rssi_summary(coordinator, dev),
         "last_event": dev.last_event,
         "last_values": {f"{s}:{p}": v for (s, p), v in dev.last_values.items()},
@@ -235,6 +262,7 @@ async def async_get_device_diagnostics(
                 target_hex = ident[4:].lower()
                 for mac, meta in coordinator.mibeacon_keys.items():
                     if mac.replace(":", "").lower() == target_hex:
+                        unhandled = getattr(coordinator, "_mibeacon_unhandled_eids", {}).get(mac.upper(), {})
                         device_payload["mibeacon_device"] = {
                             "mac": mac,
                             "name": str(meta.get("name") or ""),
@@ -243,6 +271,8 @@ async def async_get_device_diagnostics(
                             and not is_placeholder_beaconkey(meta.get("beaconkey")),
                             "placeholder_beaconkey": is_placeholder_beaconkey(meta.get("beaconkey")),
                             "states": dict(coordinator.mibeacon_states.get(mac, {})),
+                            "device_rssi": _device_rssi_by_keys(coordinator, ident, mac),
+                            "unhandled_eids": dict(unhandled) if isinstance(unhandled, Mapping) else {},
                         }
                         break
             else:

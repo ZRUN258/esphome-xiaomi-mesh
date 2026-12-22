@@ -429,6 +429,9 @@ pub(crate) fn decoded_access_message_to_py(
     if let Some(pl) = msg.present_level {
         d.set_item(intern!(py, "present_level"), pl)?;
     }
+    if let Some(tl) = msg.target_level {
+        d.set_item(intern!(py, "target_level"), tl)?;
+    }
     if let Some(pli) = msg.present_lightness {
         d.set_item(intern!(py, "present_lightness"), pli)?;
     }

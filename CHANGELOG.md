@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.13] - 2026-12-22
+
+### Fixed
+- Sync `smarthome-core` (`b9fbe36`): honor SIG Mesh transition target fields (`0x8204`, `0x8208`, `0x824E`, `0x8260`, `0x8266`) inside native `MeshRuntimeCore`, expose `0x8208` `target_level`, and share `is_pct_sig_lightness_model` (`wy0*`).
+- Diagnostics (`Issue #8`): attach per-proxy `device_rssi` & `unhandled_eids` to `mibeacon_device` diagnostics and expose redacted `last_tx_proxy` / `last_tx_bearer` alongside RX `last_proxy` / `last_bearer` on `mesh_device` diagnostics.
+
 ## [1.1.12] - 2026-12-21
 
 ### Added & Changed
