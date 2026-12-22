@@ -1957,8 +1957,25 @@ class EspHomeProxyPool:
                         (1.0 - _RSSI_EWMA_ALPHA) * self._session.ema_rssi + _RSSI_EWMA_ALPHA * float(adv.rssi)
                     )
 
+        if 0x1828 in adv.service_uuids_16 and norm_adv_mac:
+            self.mesh.note_registered_seen(norm_adv_mac, now=now)
+
+        pre_frame = None
+        fe95_prov = False
+        if adv.mibeacon_raw is not None:
+            raw_mb = adv.mibeacon_raw
+            cache_mac = "" if (len(raw_mb) >= 5 and (raw_mb[0] & 0x10)) else adv.mac
+            pre_frame = _parse_mibeacon_cached(raw_mb, cache_mac)
+            if pre_frame is not None and (
+                pre_frame.is_registered
+                or pre_frame.is_encrypted
+                or (pre_frame.is_mesh and pre_frame.version == 5 and not pre_frame.is_unprov and pre_frame.mesh_ver > 0)
+            ):
+                fe95_prov = True
+                self.mesh.note_registered_seen(pre_frame.mac, now=now)
+
         # 4. 0x1827 PB-GATT / 0x2A Unprovisioned Standard SIG Mesh device
-        if adv.is_sig_unprovisioned:
+        if adv.is_sig_unprovisioned and not fe95_prov:
             prev_u = self._nearby_unprov_sig.get(adv.mac)
             sig_fields: dict[str, Any] = {"address_type": adv.address_type}
             if adv.mesh_prov_uuid or prev_u is None:
@@ -1972,7 +1989,11 @@ class EspHomeProxyPool:
                 sig_fields,
                 local_name=adv.local_name or "",
             )
-            if norm_adv_mac and norm_adv_mac in self.mesh.devices_by_mac:
+            if (
+                norm_adv_mac
+                and norm_adv_mac in self.mesh.devices_by_mac
+                and not self.mesh.has_fresh_registered(norm_adv_mac, now=now)
+            ):
                 self._emit_mesh_event(
                     {
                         "kind": "unprov_sig",
@@ -1986,13 +2007,9 @@ class EspHomeProxyPool:
         if adv.has_passive_ble:
             self.mibeacon_total += 1
             if adv.mibeacon_raw is not None:
-                raw_mb = adv.mibeacon_raw
-                cache_mac = "" if (len(raw_mb) >= 5 and (raw_mb[0] & 0x10)) else adv.mac
-                frame = _parse_mibeacon_cached(raw_mb, cache_mac)
+                frame = pre_frame
                 if frame is not None:
-                    if frame.is_registered:
-                        self.mesh.note_registered_seen(frame.mac, now=now)
-                    elif frame.is_mesh and frame.is_unprov:
+                    if not fe95_prov and frame.is_mesh and frame.is_unprov:
                         self.mesh.note_unprovisioned_seen(frame.mac, now=now)
                     dev_mb = self.mesh.devices_by_mac.get(frame.mac)
                     self._observe_device_rssi(

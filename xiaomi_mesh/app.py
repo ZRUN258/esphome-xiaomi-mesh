@@ -1362,7 +1362,20 @@ class BridgeApp:
 
     def _on_mibeacon_adv(self, proxy_key: str, adv: ParsedBleAdv) -> None:
         now = time.monotonic()
-        if adv.is_sig_unprovisioned and adv.mac:
+        has_proxy_1828 = (0x1828 in adv.service_data_16) or (0x1828 in adv.service_uuids_16)
+        if has_proxy_1828 and adv.mac:
+            self.mesh.note_registered_seen(adv.mac, now=now)
+        frame = (
+            parse_mibeacon(adv.mibeacon_raw, rssi=adv.rssi, fallback_mac=adv.mac)
+            if adv.mibeacon_raw is not None
+            else None
+        )
+        fe95_prov = False
+        if frame is not None:
+            if frame.is_registered or frame.is_encrypted or (frame.is_mesh and frame.version == 5 and not frame.is_unprov and frame.mesh_ver > 0):
+                fe95_prov = True
+                self.mesh.note_registered_seen(frame.mac, now=now)
+        if adv.is_sig_unprovisioned and adv.mac and not has_proxy_1828 and not fe95_prov:
             has_pb_gatt = (0x1827 in adv.service_data_16) or (0x1827 in adv.service_uuids_16)
             self._observe_known_device_reset(
                 adv.mac,
@@ -1374,11 +1387,8 @@ class BridgeApp:
             return
 
         if adv.mibeacon_raw is not None:
-            frame = parse_mibeacon(adv.mibeacon_raw, rssi=adv.rssi, fallback_mac=adv.mac)
             if frame is not None:
-                if frame.is_mesh and frame.is_registered:
-                    self.mesh.note_registered_seen(frame.mac, now=now)
-                if frame.is_mesh and frame.is_unprov:
+                if frame.is_mesh and frame.is_unprov and not has_proxy_1828:
                     self._observe_known_device_reset(
                         frame.mac,
                         kind="xiaomi_fe95",

@@ -1749,6 +1749,7 @@ class MeshEngine:
         if not norm:
             return
         ts = time.monotonic() if now is None else float(now)
+        self._unprov_seen_ts.pop(norm, None)
         self._registered_seen_ts[norm] = ts
         self._registered_seen_ts.move_to_end(norm)
         while len(self._registered_seen_ts) > 512:

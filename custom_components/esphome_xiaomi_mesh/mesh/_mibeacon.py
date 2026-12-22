@@ -301,6 +301,8 @@ class ParsedBleAdv:
 
     @property
     def is_sig_unprovisioned(self) -> bool:
+        if 0x1828 in self.service_data_16 or 0x1828 in self.service_uuids_16:
+            return False
         return (
             0x1827 in self.service_data_16
             or 0x1827 in self.service_uuids_16
@@ -483,18 +485,31 @@ def parse_mibeacon(raw: bytes, rssi: int = -70, fallback_mac: str = "") -> MiBea
     is_mesh = bool(info["is_mesh"])
     is_registered = bool(info["registered"])
     mesh_info = int(info["mesh_info"])
+    payload_bytes = bytes(info["payload"])
     pb_type = 0
     mesh_ver = 0
     is_unprov = False
     if version == 5 and is_mesh:
-        pb_type = mesh_info & 0x0003
-        mesh_ver = (mesh_info >> 4) & 0x000F
-        if is_registered:
-            is_unprov = False
-        elif (mesh_info & 0xFFFC) == 0:
-            is_unprov = True
-        else:
-            is_unprov = (not is_encrypted) and (((mesh_info >> 2) & 0x0003) == 0)
+        hdr_pos = 5 + (6 if (fctrl & 0x0010) else 0)
+        if (fctrl & 0x0020) and len(raw) > hdr_pos:
+            cap_b = raw[hdr_pos]
+            hdr_pos += (
+                1
+                + (2 if ((cap_b >> 3) & 0x03) == 3 else 0)
+                + ((2 if version >= 4 else 1) if (cap_b & 0x20) else 0)
+            )
+        has_mi = len(raw) >= hdr_pos + len(payload_bytes) + 2
+        if not has_mi and not (fctrl & 0x0040) and not is_encrypted and len(raw) == hdr_pos + 1:
+            mesh_info = raw[hdr_pos]
+            payload_bytes = b""
+            has_mi = True
+        if has_mi:
+            pb_type = mesh_info & 0x0003
+            mesh_ver = (mesh_info >> 4) & 0x000F
+            is_unprov = (not is_registered) and (
+                ((mesh_info & 0xFFFC) == 0)
+                or ((not is_encrypted) and (((mesh_info >> 2) & 0x0003) == 0))
+            )
 
     rval = int(rssi)
     if rval >= 0 or rval < -127:
@@ -509,7 +524,7 @@ def parse_mibeacon(raw: bytes, rssi: int = -70, fallback_mac: str = "") -> MiBea
         is_encrypted=is_encrypted,
         has_object=bool(info["has_object"]),
         is_mesh=is_mesh,
-        payload=bytes(info["payload"]),
+        payload=payload_bytes,
         rssi=rval,
         pb_type=pb_type,
         mesh_ver=mesh_ver,
